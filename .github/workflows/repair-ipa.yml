@@ -1,4 +1,4 @@
-name: Repair IPA with Zsign
+name: Repair SCInsta for SideStore
 
 on:
   workflow_dispatch:
@@ -11,20 +11,43 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download SCInsta IPA
+      - name: Download original IPA
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download input-ipa \
             --repo harjotharjot/Scinsta \
             --pattern "*.ipa" \
-            --output input.ipa
+            --output original.ipa
 
-          ls -lh input.ipa
-          file input.ipa
-          unzip -t input.ipa
+          echo "Original IPA:"
+          ls -lh original.ipa
+          file original.ipa
+          unzip -t original.ipa >/dev/null
 
-      - name: Install build dependencies
+      - name: Extract original IPA
+        run: |
+          mkdir original
+          unzip -q original.ipa -d original
+
+          APP=$(find original/Payload \
+            -maxdepth 1 \
+            -type d \
+            -name "*.app" \
+            -print \
+            -quit)
+
+          if [ -z "$APP" ]; then
+            echo "ERROR: No .app found inside Payload"
+            exit 1
+          fi
+
+          echo "Found:"
+          echo "$APP"
+
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Install Zsign requirements
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -32,20 +55,20 @@ jobs:
             g++ \
             make \
             pkg-config \
-            libssl-dev
+            libssl-dev \
+            zip \
+            unzip
 
       - name: Build Zsign
         run: |
-          git clone https://github.com/khcrysalis/Zsign-Package.git zsign
+          git clone https://github.com/zhlynn/zsign.git
 
           cd zsign/build/linux
           make clean
           make
 
-          find ../../ -type f -name zsign -perm -111 -print
+          cd "$GITHUB_WORKSPACE"
 
-      - name: Locate Zsign
-        run: |
           ZSIGN=$(find "$GITHUB_WORKSPACE/zsign" \
             -type f \
             -name zsign \
@@ -53,31 +76,101 @@ jobs:
             | head -1)
 
           if [ -z "$ZSIGN" ]; then
-            echo "ERROR: zsign executable not found"
+            echo "ERROR: Zsign executable not found"
             exit 1
           fi
 
-          echo "Found Zsign: $ZSIGN"
+          echo "Zsign:"
+          "$ZSIGN" -v || true
+
           echo "ZSIGN=$ZSIGN" >> "$GITHUB_ENV"
 
-      - name: Repair IPA using Zsign
+      - name: Repair extracted app with Zsign
         run: |
+          mkdir zsign-output
+
           "$ZSIGN" \
             -a \
             -f \
-            -o SCInsta-repaired-zsign.ipa \
-            input.ipa
+            -z 9 \
+            -o zsign-output/repaired-temp.ipa \
+            "$APP"
 
-      - name: Verify repaired IPA
+          echo "Temporary Zsign output:"
+          ls -lh zsign-output/repaired-temp.ipa
+          file zsign-output/repaired-temp.ipa
+          unzip -t zsign-output/repaired-temp.ipa >/dev/null
+
+      - name: Extract repaired app
         run: |
-          ls -lh SCInsta-repaired-zsign.ipa
-          file SCInsta-repaired-zsign.ipa
-          unzip -t SCInsta-repaired-zsign.ipa
+          mkdir final
 
-      - name: Upload repaired IPA
+          unzip -q \
+            zsign-output/repaired-temp.ipa \
+            -d final
+
+          REPAIRED_APP=$(find final/Payload \
+            -maxdepth 1 \
+            -type d \
+            -name "*.app" \
+            -print \
+            -quit)
+
+          if [ -z "$REPAIRED_APP" ]; then
+            echo "ERROR: Zsign output contains no .app"
+            exit 1
+          fi
+
+          echo "Repaired app:"
+          echo "$REPAIRED_APP"
+
+          # Remove Zsign cache if one was created
+          find final \
+            -name ".zsign_cache" \
+            -exec rm -rf {} + 2>/dev/null || true
+
+      - name: Build clean standard IPA
+        run: |
+          cd final
+
+          # Build the IPA ourselves.
+          # The root of the archive will be Payload/
+          zip \
+            -qry \
+            -9 \
+            ../SCInsta-SideStore-Fixed.ipa \
+            Payload
+
+          cd ..
+
+      - name: Validate IPA structure
+        run: |
+          echo "Final IPA:"
+          ls -lh SCInsta-SideStore-Fixed.ipa
+          file SCInsta-SideStore-Fixed.ipa
+
+          unzip -t SCInsta-SideStore-Fixed.ipa >/dev/null
+
+          echo ""
+          echo "Top of IPA:"
+          unzip -Z1 SCInsta-SideStore-Fixed.ipa | head -20
+
+          APP_COUNT=$(unzip -Z1 SCInsta-SideStore-Fixed.ipa \
+            | grep -E '^Payload/[^/]+\.app/Info\.plist$' \
+            | wc -l)
+
+          if [ "$APP_COUNT" -lt 1 ]; then
+            echo "ERROR: Final IPA does not have standard Payload/*.app/Info.plist structure"
+            exit 1
+          fi
+
+          echo ""
+          echo "IPA structure is valid."
+
+      - name: Upload fixed IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SCInsta-repaired-zsign
-          path: SCInsta-repaired-zsign.ipa
+          name: SCInsta-SideStore-Fixed
+          path: SCInsta-SideStore-Fixed.ipa
           if-no-files-found: error
           compression-level: 0
