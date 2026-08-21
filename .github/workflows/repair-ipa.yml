@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: "Direct download URL to IPA"
+        description: "Direct GitHub Release asset URL for the IPA"
         required: true
         type: string
 
@@ -19,6 +19,13 @@ jobs:
         run: |
           curl -L --fail --retry 3 "$IPA_URL" -o input.ipa
 
+          echo "Downloaded file:"
+          ls -lh input.ipa
+          file input.ipa
+
+          echo "Testing IPA archive:"
+          unzip -t input.ipa
+
       - name: Extract IPA
         run: |
           mkdir work
@@ -27,24 +34,30 @@ jobs:
           APP=$(find work/Payload -maxdepth 1 -type d -name "*.app" -print -quit)
 
           if [ -z "$APP" ]; then
-            echo "Could not find .app inside Payload"
+            echo "ERROR: Could not find an .app inside Payload"
             exit 1
           fi
 
+          echo "Found app: $APP"
           echo "APP=$APP" >> "$GITHUB_ENV"
 
-      - name: Remove existing signatures
+      - name: Remove old signature folders
         run: |
           find "$APP" -type d -name "_CodeSignature" -prune -exec rm -rf {} +
 
-      - name: Repair Mach-O signatures
+      - name: Repair Mach-O binaries
         run: |
           find "$APP" -type f -print0 | while IFS= read -r -d '' FILE; do
             if file "$FILE" | grep -q "Mach-O"; then
-              echo "Signing: $FILE"
+              echo "Repairing: $FILE"
 
               codesign --remove-signature "$FILE" 2>/dev/null || true
-              codesign --force --sign - --timestamp=none "$FILE"
+
+              codesign \
+                --force \
+                --sign - \
+                --timestamp=none \
+                "$FILE"
             fi
           done
 
@@ -57,20 +70,41 @@ jobs:
             -print0 | while IFS= read -r -d '' BUNDLE; do
 
             echo "Signing bundle: $BUNDLE"
-            codesign --force --sign - --timestamp=none "$BUNDLE"
+
+            codesign \
+              --force \
+              --sign - \
+              --timestamp=none \
+              "$BUNDLE"
           done
 
       - name: Sign main app
         run: |
-          codesign --force --sign - --timestamp=none "$APP"
+          codesign \
+            --force \
+            --sign - \
+            --timestamp=none \
+            "$APP"
 
-      - name: Repack IPA
+      - name: Verify app
+        run: |
+          codesign --verify --deep --verbose=2 "$APP" || true
+
+      - name: Repack repaired IPA
         run: |
           cd work
-          ditto -c -k --keepParent Payload ../SCInsta-repaired.ipa
+          zip -qry ../SCInsta-repaired.ipa Payload
+          cd ..
+
+          echo "Repaired IPA:"
+          ls -lh SCInsta-repaired.ipa
+          file SCInsta-repaired.ipa
+          unzip -t SCInsta-repaired.ipa
 
       - name: Upload repaired IPA
         uses: actions/upload-artifact@v4
         with:
           name: SCInsta-repaired
           path: SCInsta-repaired.ipa
+          if-no-files-found: error
+          compression-level: 0
