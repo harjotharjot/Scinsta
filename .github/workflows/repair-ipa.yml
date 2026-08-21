@@ -1,4 +1,4 @@
-name: Repair IPA for SideStore
+name: Repair IPA with Zsign
 
 on:
   workflow_dispatch:
@@ -8,10 +8,10 @@ permissions:
 
 jobs:
   repair:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Download IPA from GitHub Release
+      - name: Download SCInsta IPA
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -20,98 +20,64 @@ jobs:
             --pattern "*.ipa" \
             --output input.ipa
 
-          echo "Downloaded file:"
           ls -lh input.ipa
           file input.ipa
-
-          echo "Testing IPA:"
           unzip -t input.ipa
 
-      - name: Extract IPA
+      - name: Install build dependencies
         run: |
-          mkdir work
-          ditto -x -k input.ipa work
+          sudo apt-get update
+          sudo apt-get install -y \
+            git \
+            g++ \
+            make \
+            pkg-config \
+            libssl-dev
 
-          APP=$(find work/Payload -maxdepth 1 -type d -name "*.app" -print -quit)
+      - name: Build Zsign
+        run: |
+          git clone https://github.com/khcrysalis/Zsign-Package.git zsign
 
-          if [ -z "$APP" ]; then
-            echo "ERROR: Could not find an .app inside Payload"
+          cd zsign/build/linux
+          make clean
+          make
+
+          find ../../ -type f -name zsign -perm -111 -print
+
+      - name: Locate Zsign
+        run: |
+          ZSIGN=$(find "$GITHUB_WORKSPACE/zsign" \
+            -type f \
+            -name zsign \
+            -perm -111 \
+            | head -1)
+
+          if [ -z "$ZSIGN" ]; then
+            echo "ERROR: zsign executable not found"
             exit 1
           fi
 
-          echo "Found app: $APP"
-          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "Found Zsign: $ZSIGN"
+          echo "ZSIGN=$ZSIGN" >> "$GITHUB_ENV"
 
-      - name: Remove old signature folders
+      - name: Repair IPA using Zsign
         run: |
-          find "$APP" \
-            -type d \
-            -name "_CodeSignature" \
-            -prune \
-            -exec rm -rf {} +
+          "$ZSIGN" \
+            -a \
+            -f \
+            -o SCInsta-repaired-zsign.ipa \
+            input.ipa
 
-      - name: Repair Mach-O binaries
+      - name: Verify repaired IPA
         run: |
-          find "$APP" -type f -print0 | while IFS= read -r -d '' FILE; do
-            if file "$FILE" | grep -q "Mach-O"; then
-              echo "Repairing: $FILE"
-
-              codesign --remove-signature "$FILE" 2>/dev/null || true
-
-              codesign \
-                --force \
-                --sign - \
-                --timestamp=none \
-                "$FILE"
-            fi
-          done
-
-      - name: Sign nested bundles
-        run: |
-          find "$APP" -depth \
-            \( \
-              -type d -name "*.framework" \
-              -o -type d -name "*.appex" \
-              -o -type d -name "*.xpc" \
-            \) \
-            -print0 | while IFS= read -r -d '' BUNDLE; do
-
-            echo "Signing bundle: $BUNDLE"
-
-            codesign \
-              --force \
-              --sign - \
-              --timestamp=none \
-              "$BUNDLE"
-          done
-
-      - name: Sign main app
-        run: |
-          codesign \
-            --force \
-            --sign - \
-            --timestamp=none \
-            "$APP"
-
-      - name: Verify repaired app
-        run: |
-          codesign --verify --deep --verbose=2 "$APP" || true
-
-      - name: Repack repaired IPA
-        run: |
-          cd work
-          zip -qry ../SCInsta-repaired.ipa Payload
-          cd ..
-
-          echo "Repaired IPA:"
-          ls -lh SCInsta-repaired.ipa
-          file SCInsta-repaired.ipa
-          unzip -t SCInsta-repaired.ipa
+          ls -lh SCInsta-repaired-zsign.ipa
+          file SCInsta-repaired-zsign.ipa
+          unzip -t SCInsta-repaired-zsign.ipa
 
       - name: Upload repaired IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SCInsta-repaired
-          path: SCInsta-repaired.ipa
+          name: SCInsta-repaired-zsign
+          path: SCInsta-repaired-zsign.ipa
           if-no-files-found: error
           compression-level: 0
