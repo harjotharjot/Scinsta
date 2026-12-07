@@ -3,19 +3,23 @@
 #import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <simd/simd.h>
 #import <math.h>
 #import <string.h>
 
 // Experimental scene renderer. No visible composition until an independent
 // full-page pixel comparison has passed. All data remains on device.
-typedef struct { CGAffineTransform ctm,tm,tlm; CGRect clip; double r,g,b,a,size,tc,tw,tz,leading,rise; int mode; } GState;
+typedef struct { CGAffineTransform ctm,tm,tlm; CGRect clip; double r,g,b,a,size,tc,tw,tz,leading,rise; int mode,cs; } GState;
 @interface NFSceneFont:NSObject
 @property(nonatomic) CTFontRef font;
 @property(nonatomic,strong) NSData *cidMap;
 @property(nonatomic,strong) NSDictionary<NSNumber*,NSNumber*> *widths;
 @property(nonatomic) double defaultWidth;
-@property(nonatomic) BOOL identity;
+@property(nonatomic) BOOL identity,simple;
+@property(nonatomic,strong) NSDictionary<NSNumber*,NSString*> *differences;
+@property(nonatomic,strong) NSString *encoding;
+@property(nonatomic) NSInteger firstChar;
 @end
 @implementation NFSceneFont
 -(void)dealloc{if(_font)CFRelease(_font);}
@@ -35,6 +39,8 @@ typedef struct { CGAffineTransform ctm,tm,tlm; CGRect clip; double r,g,b,a,size,
 @public GState g; CGMutablePathRef path; BOOL pendingClip,rectOnly,inText;
 }
 @property(nonatomic,strong) NFSceneFont *font;
+@property(nonatomic,strong) id fillSpace;
+@property(nonatomic,strong) NSMutableDictionary *spaceCache;
 @property(nonatomic,strong) NSMutableDictionary *fonts;
 @property(nonatomic,strong) NSMutableArray *stack,*fills;
 @property(nonatomic,strong) NSMutableDictionary<NSString*,NSNumber*> *unsupported,*fontInfo;
@@ -44,7 +50,7 @@ typedef struct { CGAffineTransform ctm,tm,tlm; CGRect clip; double r,g,b,a,size,
 @implementation NFScene
 -(instancetype)init{if((self=[super init])){
   path=CGPathCreateMutable();g.ctm=g.tm=g.tlm=CGAffineTransformIdentity;g.clip=CGRectInfinite;g.a=1;g.tz=1;
-  _fonts=[NSMutableDictionary dictionary];_stack=[NSMutableArray array];_fills=[NSMutableArray array];_unsupported=[NSMutableDictionary dictionary];_fontInfo=[NSMutableDictionary dictionary];
+  _fonts=[NSMutableDictionary dictionary];_spaceCache=[NSMutableDictionary dictionary];_stack=[NSMutableArray array];_fills=[NSMutableArray array];_unsupported=[NSMutableDictionary dictionary];_fontInfo=[NSMutableDictionary dictionary];
 }return self;}
 -(void)dealloc{CGPathRelease(path);}
 @end
@@ -81,12 +87,12 @@ static void strokeP(CGPDFScannerRef sc,void*p){(void)sc;note(S(p),@"stroke");fin
 static void bothP(CGPDFScannerRef sc,void*p){(void)sc;note(S(p),@"stroke");finish(S(p),YES,NO);}
 static void bothE(CGPDFScannerRef sc,void*p){(void)sc;note(S(p),@"stroke");finish(S(p),YES,YES);}
 static void clipP(CGPDFScannerRef sc,void*p){(void)sc;S(p)->pendingClip=YES;}
-static void saveG(CGPDFScannerRef sc,void*p){(void)sc;NFScene*s=S(p);if(s.stack.count>=128){s.bad=YES;return;}[s.stack addObject:@[[NSData dataWithBytes:&s->g length:sizeof(GState)],s.font?:NSNull.null]];}
-static void restoreG(CGPDFScannerRef sc,void*p){(void)sc;NFScene*s=S(p);NSArray*a=s.stack.lastObject;if(!a){s.bad=YES;return;}[a[0] getBytes:&s->g length:sizeof(GState)];s.font=a[1]==NSNull.null?nil:a[1];[s.stack removeLastObject];}
+static void saveG(CGPDFScannerRef sc,void*p){(void)sc;NFScene*s=S(p);if(s.stack.count>=128){s.bad=YES;return;}[s.stack addObject:@[[NSData dataWithBytes:&s->g length:sizeof(GState)],s.font?:NSNull.null,s.fillSpace?:NSNull.null]];}
+static void restoreG(CGPDFScannerRef sc,void*p){(void)sc;NFScene*s=S(p);NSArray*a=s.stack.lastObject;if(!a){s.bad=YES;return;}[a[0] getBytes:&s->g length:sizeof(GState)];s.font=a[1]==NSNull.null?nil:a[1];s.fillSpace=a[2]==NSNull.null?nil:a[2];[s.stack removeLastObject];}
 static void matrixG(CGPDFScannerRef sc,void*p){NFScene*s=S(p);CGPDFReal v[6];if(!nums(sc,v,6)){s.bad=YES;return;}s->g.ctm=CGAffineTransformConcat(CGAffineTransformMake(v[0],v[1],v[2],v[3],v[4],v[5]),s->g.ctm);}
 static double unit(double x){return fmax(0,fmin(1,x));}
-static void gray(CGPDFScannerRef sc,void*p){NFScene*s=S(p);CGPDFReal v[1];if(!nums(sc,v,1)){s.bad=YES;return;}s->g.r=s->g.g=s->g.b=unit(v[0]);}
-static void rgb(CGPDFScannerRef sc,void*p){NFScene*s=S(p);CGPDFReal v[3];if(!nums(sc,v,3)){s.bad=YES;return;}s->g.r=unit(v[0]);s->g.g=unit(v[1]);s->g.b=unit(v[2]);}
+static void gray(CGPDFScannerRef sc,void*p){NFScene*s=S(p);CGPDFReal v[1];if(!nums(sc,v,1)){s.bad=YES;return;}s->g.r=s->g.g=s->g.b=unit(v[0]);s->g.cs=1;s.fillSpace=nil;}
+static void rgb(CGPDFScannerRef sc,void*p){NFScene*s=S(p);CGPDFReal v[3];if(!nums(sc,v,3)){s.bad=YES;return;}s->g.r=unit(v[0]);s->g.g=unit(v[1]);s->g.b=unit(v[2]);s->g.cs=3;s.fillSpace=nil;}
 static void drain(CGPDFScannerRef sc){CGPDFObjectRef o;for(unsigned i=0;i<4096&&CGPDFScannerPopObject(sc,&o);i++){}}
 static void ignore(CGPDFScannerRef sc,void*p){(void)p;drain(sc);}
 static void unknown(CGPDFScannerRef sc,void*p){note(S(p),@"unsupported_graphics_or_xobject");drain(sc);}
@@ -94,6 +100,53 @@ static CGPDFDictionaryRef resource(CGPDFScannerRef sc,const char*category,const 
   CGPDFObjectRef o=CGPDFContentStreamGetResource(CGPDFScannerGetContentStream(sc),category,name);
   CGPDFDictionaryRef d=NULL;if(o)CGPDFObjectGetValue(o,kCGPDFObjectTypeDictionary,&d);return d;
 }
+static CGColorSpaceRef colorSpaceObject(CGPDFObjectRef o){
+  const char*name=NULL;if(!o)return NULL;
+  if(CGPDFObjectGetValue(o,kCGPDFObjectTypeName,&name)){
+    if(!strcmp(name,"DeviceRGB"))return CGColorSpaceCreateDeviceRGB();
+    if(!strcmp(name,"DeviceGray"))return CGColorSpaceCreateDeviceGray();
+    if(!strcmp(name,"DeviceCMYK"))return CGColorSpaceCreateDeviceCMYK();
+    return NULL;
+  }
+  CGPDFArrayRef a=NULL;if(!CGPDFObjectGetValue(o,kCGPDFObjectTypeArray,&a)||!CGPDFArrayGetName(a,0,&name))return NULL;
+  if(!strcmp(name,"ICCBased")){
+    CGPDFStreamRef stream=NULL;if(!CGPDFArrayGetStream(a,1,&stream))return NULL;
+    CGPDFDataFormat format;CFDataRef data=CGPDFStreamCopyData(stream,&format);
+    CGColorSpaceRef space=data?CGColorSpaceCreateWithICCData(data):NULL;if(data)CFRelease(data);return space;
+  }
+  return NULL;
+}
+static CGColorSpaceRef deviceSpace(int n){return n==1?CGColorSpaceCreateDeviceGray():n==3?CGColorSpaceCreateDeviceRGB():n==4?CGColorSpaceCreateDeviceCMYK():NULL;}
+static void setColor(NFScene*s,CGColorSpaceRef space,const CGPDFReal*v,unsigned n){
+  if(!space||CGColorSpaceGetNumberOfComponents(space)!=n||n>4){note(s,@"color_space_invalid");return;}
+  CGFloat components[5]={0,0,0,0,1};for(unsigned i=0;i<n;i++)components[i]=v[i];components[n]=1;
+  CGColorRef c=CGColorCreate(space,components);CGColorSpaceRef target=CGColorSpaceCreateDeviceRGB();
+  CGColorRef rgb=c?CGColorCreateCopyByMatchingToColorSpace(target,kCGRenderingIntentDefault,c,NULL):NULL;
+  if(rgb&&CGColorGetNumberOfComponents(rgb)==4){const CGFloat*x=CGColorGetComponents(rgb);s->g.r=unit(x[0]);s->g.g=unit(x[1]);s->g.b=unit(x[2]);}
+  else note(s,@"color_conversion_failed");
+  if(c)CGColorRelease(c);if(rgb)CGColorRelease(rgb);CGColorSpaceRelease(target);
+}
+static void cs(CGPDFScannerRef sc,void*p){
+  NFScene*s=S(p);const char*n=NULL;if(!CGPDFScannerPopName(sc,&n)){s.bad=YES;return;}
+  CGColorSpaceRef space=NULL;
+  if(!strcmp(n,"DeviceRGB"))space=deviceSpace(3);
+  else if(!strcmp(n,"DeviceGray"))space=deviceSpace(1);
+  else if(!strcmp(n,"DeviceCMYK"))space=deviceSpace(4);
+  else {CGPDFObjectRef o=CGPDFContentStreamGetResource(CGPDFScannerGetContentStream(sc),"ColorSpace",n);
+    NSValue*k=[NSValue valueWithPointer:o];id cached=s.spaceCache[k];
+    if(cached)space=(CGColorSpaceRef)CFRetain((__bridge CFTypeRef)cached);
+    else{space=colorSpaceObject(o);if(space)s.spaceCache[k]=(__bridge id)space;}}
+  if(!space){s->g.cs=-1;s.fillSpace=nil;note(s,[NSString stringWithFormat:@"color_space_unsupported:%s",n]);return;}
+  s->g.cs=(int)CGColorSpaceGetNumberOfComponents(space);s.fillSpace=CFBridgingRelease(space);
+  CGPDFReal v[4]={0,0,0,1};setColor(s,(__bridge CGColorSpaceRef)s.fillSpace,v,(unsigned)s->g.cs);
+}
+static void scn(CGPDFScannerRef sc,void*p){
+  NFScene*s=S(p);int n=s->g.cs?s->g.cs:1;CGPDFReal v[4];
+  if(n<1||n>4||!nums(sc,v,n)){note(s,@"fill_components_unsupported");drain(sc);return;}
+  CGColorSpaceRef space=s.fillSpace?(__bridge CGColorSpaceRef)s.fillSpace:deviceSpace(n);
+  setColor(s,space,v,n);if(!s.fillSpace&&space)CGColorSpaceRelease(space);
+}
+static void cmyk(CGPDFScannerRef sc,void*p){NFScene*s=S(p);CGPDFReal v[4];if(!nums(sc,v,4)){s.bad=YES;return;}CGColorSpaceRef space=deviceSpace(4);setColor(s,space,v,4);CGColorSpaceRelease(space);s->g.cs=4;s.fillSpace=nil;}
 static void gs(CGPDFScannerRef sc,void*p){
   NFScene*s=S(p);const char*n=NULL;if(!CGPDFScannerPopName(sc,&n)){s.bad=YES;return;}
   CGPDFDictionaryRef d=resource(sc,"ExtGState",n);if(!d){note(s,@"missing_extgstate");return;}
@@ -112,6 +165,32 @@ static NFSceneFont *loadFont(NFScene*s,CGPDFDictionaryRef d){
   if(!d){note(s,@"font_resource_missing");return nil;}
   NSString*type=dictName(d,"Subtype"),*enc=dictName(d,"Encoding");
   count(s.fontInfo,[NSString stringWithFormat:@"%@ / %@",type,enc]);
+  if([type isEqualToString:@"TrueType"]){
+    CGPDFDictionaryRef descriptor=NULL,encoding=NULL;CGPDFDictionaryGetDictionary(d,"FontDescriptor",&descriptor);
+    NSData*bytes=streamBytes(descriptor,"FontFile2");if(!bytes.length||bytes.length>16*1024*1024){note(s,@"simple_font_program_missing");return nil;}
+    CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)bytes);CGFontRef cg=provider?CGFontCreateWithDataProvider(provider):NULL;if(provider)CGDataProviderRelease(provider);
+    if(!cg){note(s,@"simple_font_program_invalid");return nil;}
+    CTFontRef ct=CTFontCreateWithGraphicsFont(cg,1,NULL,NULL);CGFontRelease(cg);if(!ct){note(s,@"simple_font_coretext_failed");return nil;}
+    NFSceneFont*f=[NFSceneFont new];f.font=ct;f.simple=YES;
+    NSMutableDictionary*diff=[NSMutableDictionary dictionary];
+    if(CGPDFDictionaryGetDictionary(d,"Encoding",&encoding)){
+      enc=dictName(encoding,"BaseEncoding");
+      CGPDFArrayRef a=NULL;if(CGPDFDictionaryGetArray(encoding,"Differences",&a)){
+        CGPDFInteger code=-1;
+        for(size_t i=0;i<CGPDFArrayGetCount(a);i++){const char*n=NULL;CGPDFInteger x;
+          if(CGPDFArrayGetInteger(a,i,&x))code=x;
+          else if(CGPDFArrayGetName(a,i,&n)&&code>=0&&code<=255){diff[@(code++)]=[NSString stringWithUTF8String:n];}
+          else note(s,@"simple_font_differences_invalid");
+        }
+      }
+    }
+    f.encoding=enc;f.differences=diff;
+    CGPDFInteger first=0;CGPDFDictionaryGetInteger(d,"FirstChar",&first);f.firstChar=first;
+    CGPDFReal missing=0;if(descriptor)CGPDFDictionaryGetNumber(descriptor,"MissingWidth",&missing);f.defaultWidth=missing;
+    CGPDFArrayRef widths=NULL;NSMutableDictionary*w=[NSMutableDictionary dictionary];
+    if(CGPDFDictionaryGetArray(d,"Widths",&widths))for(size_t i=0;i<CGPDFArrayGetCount(widths)&&i<256;i++){CGPDFReal v;if(CGPDFArrayGetNumber(widths,i,&v))w[@(first+i)]=@(v);}
+    f.widths=w;return f;
+  }
   if(![type isEqualToString:@"Type0"]||![enc isEqualToString:@"Identity-H"]){note(s,@"font_encoding_unsupported");return nil;}
   CGPDFArrayRef descendants=NULL;CGPDFDictionaryRef cid=NULL,descriptor=NULL;
   if(!CGPDFDictionaryGetArray(d,"DescendantFonts",&descendants)||!CGPDFArrayGetDictionary(descendants,0,&cid)){note(s,@"font_descendant_missing");return nil;}
@@ -161,20 +240,35 @@ static void show(NFScene*s,CGPDFStringRef str){
   if(!s.font){note(s,@"text_without_supported_font");return;}
   if(s->g.mode!=0&&s->g.mode!=3){note(s,@"text_render_mode");return;}
   const unsigned char*b=CGPDFStringGetBytePtr(str);size_t n=CGPDFStringGetLength(str);
-  if(n&1){note(s,@"odd_cid_string");return;}
-  if(n>65536||s.glyphs+n/2>20000){s.limited=YES;return;}
-  for(size_t i=0;i<n;i+=2){
-    unsigned cid=(b[i]<<8)|b[i+1],gid=cid;
-    if(!s.font.identity){const unsigned char*m=s.font.cidMap.bytes;if(cid*2+1>=s.font.cidMap.length){note(s,@"cid_map_range");continue;}gid=(m[cid*2]<<8)|m[cid*2+1];}
+  unsigned step=s.font.simple?1:2;
+  if(n%step){note(s,@"odd_cid_string");return;}
+  if(n>65536||s.glyphs+n/step>20000){s.limited=YES;return;}
+  for(size_t i=0;i<n;i+=step){
+    unsigned cid=step==1?b[i]:(b[i]<<8)|b[i+1],gid=cid;
+    if(s.font.simple){
+      NSString*name=s.font.differences[@(cid)];CGGlyph glyph=0;
+      if(name){CGFontRef cg=CTFontCopyGraphicsFont(s.font.font,NULL);glyph=CGFontGetGlyphWithGlyphName(cg,(__bridge CFStringRef)name);CGFontRelease(cg);}
+      if(!glyph&&!name){
+        NSStringEncoding encoding=[s.font.encoding isEqualToString:@"WinAnsiEncoding"]?NSWindowsCP1252StringEncoding:NSMacOSRomanStringEncoding;
+        unsigned char ch=(unsigned char)cid;NSString*unicode=[[NSString alloc]initWithBytes:&ch length:1 encoding:encoding];
+        if(unicode.length==1){UniChar c=[unicode characterAtIndex:0];CTFontGetGlyphsForCharacters(s.font.font,&c,&glyph,1);}
+      }
+      // A missing encoding on an embedded symbolic font may use the code
+      // as a glyph ID. This is a hypothesis, not a guarantee; the complete
+      // reference-image gate prevents unverified output from appearing.
+      if(!glyph&&[s.font.encoding isEqualToString:@"missing"]&&cid<CTFontGetGlyphCount(s.font.font))glyph=(CGGlyph)cid;
+      gid=glyph;
+      if(!gid&&cid!=0){note(s,@"simple_glyph_missing");}
+    }else if(!s.font.identity){const unsigned char*m=s.font.cidMap.bytes;if(cid*2+1>=s.font.cidMap.length){note(s,@"cid_map_range");continue;}gid=(m[cid*2]<<8)|m[cid*2+1];}
     if(gid>=CTFontGetGlyphCount(s.font.font)){note(s,@"glyph_range");continue;}
     double w=s.font.widths[@(cid)]?s.font.widths[@(cid)].doubleValue:s.font.defaultWidth;
     if(s->g.mode==0){
       CGAffineTransform t=CGAffineTransformMake(s->g.size*s->g.tz,0,0,s->g.size,0,s->g.rise);
       t=CGAffineTransformConcat(CGAffineTransformConcat(t,s->g.tm),s->g.ctm);
       CGPathRef glyph=CTFontCreatePathForGlyph(s.font.font,(CGGlyph)gid,&t);
-      if(glyph){addFill(s,glyph,NO);CGPathRelease(glyph);}else if(gid!=0&&w!=0)note(s,@"empty_glyph_outline");
+      if(glyph){addFill(s,glyph,NO);CGPathRelease(glyph);}else if(gid!=0&&w!=0&&cid!=32)note(s,@"empty_glyph_outline");
     }
-    advance(s,(w/1000*s->g.size+s->g.tc)*s->g.tz);s.glyphs++;
+    advance(s,(w/1000*s->g.size+s->g.tc+(s.font.simple&&cid==32?s->g.tw:0))*s->g.tz);s.glyphs++;
   }
 }
 static void tj(CGPDFScannerRef sc,void*p){CGPDFStringRef str=NULL;if(CGPDFScannerPopString(sc,&str))show(S(p),str);else S(p).bad=YES;}
@@ -186,10 +280,10 @@ static void scan(CGPDFPageRef page,NFScene*s){
 #define OP(n,f) CGPDFOperatorTableSetCallback(t,n,f)
   OP("m",move);OP("l",line);OP("c",curve);OP("v",cv);OP("y",cy);OP("h",closeP);OP("re",rectP);
   OP("f",fillP);OP("F",fillP);OP("f*",fillE);OP("n",endP);OP("S",strokeP);OP("s",strokeP);OP("B",bothP);OP("b",bothP);OP("B*",bothE);OP("b*",bothE);
-  OP("W",clipP);OP("W*",clipP);OP("q",saveG);OP("Q",restoreG);OP("cm",matrixG);OP("g",gray);OP("rg",rgb);OP("gs",gs);
+  OP("W",clipP);OP("W*",clipP);OP("q",saveG);OP("Q",restoreG);OP("cm",matrixG);OP("g",gray);OP("rg",rgb);OP("gs",gs);OP("cs",cs);OP("sc",scn);OP("scn",scn);OP("k",cmyk);
   OP("BT",bt);OP("ET",et);OP("Tf",tf);OP("Tm",tm);OP("Td",td);OP("TD",tD);OP("T*",tstar);OP("Tj",tj);OP("TJ",tJ);OP("'",quote);OP("\"",dquote);
   OP("Tc",tc);OP("Tw",tw);OP("Tz",tz);OP("TL",tl);OP("Ts",ts);OP("Tr",trMode);
-  const char*unsupported[]={"Do","BI","ID","EI","sh","k","cs","sc","scn"};
+  const char*unsupported[]={"Do","BI","ID","EI","sh"};
   for(unsigned i=0;i<sizeof(unsupported)/sizeof(*unsupported);i++)OP(unsupported[i],unknown);
   const char*ignored[]={"G","RG","K","CS","SC","SCN","w","J","j","M","d","ri","i","MP","DP","BMC","BDC","EMC","BX","EX"};
   for(unsigned i=0;i<sizeof(ignored)/sizeof(*ignored);i++)OP(ignored[i],ignore);
@@ -203,7 +297,7 @@ static void scan(CGPDFPageRef page,NFScene*s){
 // Winding triangles, model-space vertices. Subdivision tolerance is specified
 // in page points based on the maximum tested pixel scale.
 typedef struct {__unsafe_unretained NSMutableData* data;CGPoint a,last;double tol;BOOL open,bad;} Mesh;
-static void edge(Mesh*m,CGPoint p){if(m->data.length>=8*300000){m->bad=YES;return;}vector_float2 v[3]={{0,0},{m->last.x,m->last.y},{p.x,p.y}};[m->data appendBytes:v length:sizeof(v)];m->last=p;}
+static void edge(Mesh*m,CGPoint p){if(m->data.length>=8*300000){m->bad=YES;return;}vector_float2 v[3]={{m->a.x,m->a.y},{m->last.x,m->last.y},{p.x,p.y}};[m->data appendBytes:v length:sizeof(v)];m->last=p;}
 static CGPoint mid(CGPoint a,CGPoint b){return CGPointMake((a.x+b.x)*.5,(a.y+b.y)*.5);}
 static double dist(CGPoint p,CGPoint a,CGPoint b){double x=b.x-a.x,y=b.y-a.y,l=x*x+y*y;if(l<1e-24)return hypot(p.x-a.x,p.y-a.y);double t=fmax(0,fmin(1,((p.x-a.x)*x+(p.y-a.y)*y)/l));return hypot(p.x-a.x-t*x,p.y-a.y-t*y);}
 static void cubic(Mesh*m,CGPoint a,CGPoint b,CGPoint c,CGPoint d,int depth){if(m->bad)return;if(depth>=16||fmax(dist(b,a,d),dist(c,a,d))<=m->tol){edge(m,d);return;}CGPoint ab=mid(a,b),bc=mid(b,c),cd=mid(c,d),abc=mid(ab,bc),bcd=mid(bc,cd),z=mid(abc,bcd);cubic(m,a,ab,abc,z,depth+1);cubic(m,z,bcd,cd,d,depth+1);}
@@ -312,4 +406,104 @@ NSString* NFMetalSceneProbePDF(NSData*pdf){
   // separately logged. No image or document content exported.
   for(int i=0;i<3;i++)@autoreleasepool{(void)render(g,s,box,w,h,r);}
   [r appendString:@"Offscreen diagnostic; not a live renderer. Unsupported operations and whole-page differences prevent visible replacement.\n"];CGPDFDocumentRelease(d);return r;
+}
+
+@interface NFLiveScene:NSObject
+@property(nonatomic,strong) NFSceneGPU *gpu;
+@property(nonatomic,strong) NFScene *scene;
+@property(nonatomic) CGRect box;
+@property(nonatomic) double maxScale;
+@property(nonatomic) BOOL busy;
+@end
+@implementation NFLiveScene
+@end
+static BOOL strictCompare(NSData*a,NSData*b,NSUInteger w,NSUInteger h,double *err,double *iou){
+  if(a.length!=w*h*4||b.length!=w*h*4)return NO;
+  const uint8_t*x=a.bytes,*y=b.bytes;double sum=0,ink=0;uint64_t both=0,either=0;
+  for(NSUInteger i=0;i<w*h;i++){unsigned d=0,p=0,q=0;for(unsigned j=0;j<3;j++){d+=abs((int)x[i*4+j]-(int)y[i*4+j]);p+=255-x[i*4+j];q+=255-y[i*4+j];}sum+=d;ink+=MAX(p,q);both+=p>96&&q>96;either+=p>96||q>96;}
+  *err=ink?sum/ink:0;*iou=either?(double)both/either:1;
+  // Reject wrong colors, missing text and blank-output agreement. The error
+  // is normalized by foreground ink, not dominated by a white background.
+  return *err<=.035&&*iou>=.965&&ink>0;
+}
+id NFBuildLiveScene(NSData*pdf,double desiredScale,NSString**report){
+  NSMutableString*r=[NSMutableString string];if(!pdf.length||pdf.length>32*1024*1024){if(report)*report=@"capture unavailable";return nil;}
+  CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)pdf);
+  CGPDFDocumentRef doc=provider?CGPDFDocumentCreateWithProvider(provider):NULL;if(provider)CGDataProviderRelease(provider);
+  if(!doc){if(report)*report=@"PDF parse failed";return nil;}
+  CGPDFPageRef page=CGPDFDocumentGetPage(doc,1);if(!page){CGPDFDocumentRelease(doc);return nil;}
+  CGRect box=CGPDFPageGetBoxRect(page,kCGPDFMediaBox);NFScene*s=[NFScene new];scan(page,s);
+  [r appendFormat:@"fills=%lu glyphs=%lu curves=%lu unsupported=%@\n",(unsigned long)s.fills.count,(unsigned long)s.glyphs,(unsigned long)s.curves,s.unsupported];
+  if(s.bad||s.limited||s.unsupported.count||!s.fills.count||box.size.width<=0||box.size.height<=0){
+    CGPDFDocumentRelease(doc);if(report)*report=[r copy];return nil;
+  }
+  NFSceneGPU*g=gpu(r);if(!g){CGPDFDocumentRelease(doc);if(report)*report=r;return nil;}
+  double maxScale=fmax(8,fmin(64,desiredScale*4)),tol=.035/maxScale;NSUInteger bytes=0;
+  for(NFSceneFill*f in s.fills){
+    @autoreleasepool{NSMutableData*data=[NSMutableData data];Mesh m={.data=data,.tol=tol};CGPathApply(f.path,&m,elem);closeM(&m);
+      if(m.bad||bytes+data.length>32*1024*1024){CGPDFDocumentRelease(doc);if(report)*report=@"mesh limit";return nil;}
+      if(data.length){f.buffer=[g.device newBufferWithBytes:data.bytes length:data.length options:MTLResourceStorageModeShared];if(!f.buffer){CGPDFDocumentRelease(doc);if(report)*report=@"mesh allocation failed";return nil;}f.vertices=data.length/sizeof(vector_float2);bytes+=data.length;}
+    }
+  }
+  // Validate both whole-page fit and a higher scale, using independent PDF
+  // rasterization. Do not expose any partial scene.
+  BOOL passed=YES;
+  for(unsigned i=0;i<2;i++){
+    @autoreleasepool{
+      double k=(i?2600.0:1500.0)/MAX(box.size.width,box.size.height);
+      NSUInteger w=MAX(1,(NSUInteger)ceil(box.size.width*k)),h=MAX(1,(NSUInteger)ceil(box.size.height*k));
+      NSData*a=render(g,s,box,w,h,r),*b=cpu(s,page,box,w,h,YES);double error=1,iou=0;
+      BOOL ok=strictCompare(a,b,w,h,&error,&iou);
+      [r appendFormat:@"gate %lux%lu error %.6f iou %.6f pass %d\n",(unsigned long)w,(unsigned long)h,error,iou,ok];passed&=ok;
+    }
+  }
+  CGPDFDocumentRelease(doc);if(report)*report=[r copy];if(!passed)return nil;
+  NFLiveScene*live=[NFLiveScene new];live.gpu=g;live.scene=s;live.box=box;live.maxScale=maxScale;return live;
+}
+CAMetalLayer *NFNewSceneLayer(id scene){
+  NFLiveScene*s=scene;CAMetalLayer*l=[CAMetalLayer layer];l.device=s.gpu.device;l.pixelFormat=MTLPixelFormatBGRA8Unorm;l.framebufferOnly=YES;l.opaque=YES;
+  l.maximumDrawableCount=3;l.allowsNextDrawableTimeout=YES;l.presentsWithTransaction=YES;
+  CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();l.colorspace=cs;CGColorSpaceRelease(cs);
+  return l;
+}
+// Main-thread only, one current frame at a time. Render directly into a
+// display drawable with a view-dependent transform. No CPU readback, bitmap
+// enlargement or native-tile wait in this path.
+BOOL NFPresentScene(id scene,CAMetalLayer*l,CGRect modelRect,CGRect captureRect,double sx,double sy,BOOL first){
+  NFLiveScene*s=scene;NFSceneGPU*g=s.gpu;
+  if(!s||s.busy||sx>s.maxScale||sy>s.maxScale)return NO;
+  NSUInteger w=(NSUInteger)ceil(modelRect.size.width*sx),h=(NSUInteger)ceil(modelRect.size.height*sy);
+  if(w<1||h<1||w>4096||h>4096||w*(double)h>8000000)return NO;
+  CGRect page=CGRectMake(modelRect.origin.x-captureRect.origin.x+s.box.origin.x,
+    s.box.origin.y+captureRect.size.height-(CGRectGetMaxY(modelRect)-captureRect.origin.y),
+    modelRect.size.width,modelRect.size.height);
+  if(!CGRectContainsRect(CGRectInset(s.box,-.01,-.01),page))return NO;
+  l.drawableSize=CGSizeMake(w,h);
+  id<CAMetalDrawable>drawable=[l nextDrawable];if(!drawable)return NO;
+  id<MTLTexture>out=drawable.texture;
+  if(out.width!=w||out.height!=h)return NO;
+  // Allocate only on size change; for Apple GPUs memoryless multisample and
+  // stencil attachments live in tile memory and are discarded after resolve.
+  id<MTLTexture>color=g.samples>1?tex(g,MTLPixelFormatBGRA8Unorm,w,h,g.samples,MTLStorageModeMemoryless):out;
+  id<MTLTexture>st=tex(g,MTLPixelFormatStencil8,w,h,g.samples,MTLStorageModeMemoryless);
+  if(!color||!st)return NO;
+  MTLRenderPassDescriptor*p=[MTLRenderPassDescriptor renderPassDescriptor];p.colorAttachments[0].texture=color;p.colorAttachments[0].loadAction=MTLLoadActionClear;p.colorAttachments[0].clearColor=MTLClearColorMake(1,1,1,1);
+  p.colorAttachments[0].storeAction=g.samples>1?MTLStoreActionMultisampleResolve:MTLStoreActionStore;if(g.samples>1)p.colorAttachments[0].resolveTexture=out;
+  p.stencilAttachment.texture=st;p.stencilAttachment.loadAction=MTLLoadActionClear;p.stencilAttachment.clearStencil=0;p.stencilAttachment.storeAction=MTLStoreActionDontCare;
+  id<MTLCommandBuffer>cmd=[g.queue commandBuffer];id<MTLRenderCommandEncoder>e=[cmd renderCommandEncoderWithDescriptor:p];if(!e)return NO;
+  [e setCullMode:MTLCullModeNone];[e setFrontFacingWinding:MTLWindingCounterClockwise];[e setStencilReferenceValue:0];
+  vector_float4 t={2/page.size.width,2/page.size.height,-1-2*page.origin.x/page.size.width,-1-2*page.origin.y/page.size.height},ident={1,1,0,0};
+  const vector_float2 quad[]={{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};
+  for(NFSceneFill*f in s.scene.fills){
+    if(!f.buffer||!f.vertices)continue;MTLScissorRect clip;
+    CGRect b=CGRectIntersection(CGRectInset(f.bounds,-1,-1),f.clip);if(!scissor(b,page,w,h,&clip))continue;
+    [e setScissorRect:clip];[e setRenderPipelineState:g.winding];[e setDepthStencilState:f.eo?g.parity:g.nonzero];[e setVertexBuffer:f.buffer offset:0 atIndex:0];[e setVertexBytes:&t length:sizeof(t) atIndex:1];
+    vector_float4 c=f.color;[e setFragmentBytes:&c length:sizeof(c) atIndex:0];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:f.vertices];
+    [e setRenderPipelineState:g.paint];[e setDepthStencilState:g.resolve];[e setVertexBytes:quad length:sizeof(quad) atIndex:0];[e setVertexBytes:&ident length:sizeof(ident) atIndex:1];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+  }
+  [e endEncoding];s.busy=YES;
+  [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> b){dispatch_async(dispatch_get_main_queue(),^{s.busy=NO;});}];
+  [cmd commit];[cmd waitUntilScheduled]; // CA transaction synchronization, not GPU completion.
+  if(cmd.status==MTLCommandBufferStatusError){s.busy=NO;return NO;}
+  l.frame=modelRect;[drawable present];return YES;
 }
