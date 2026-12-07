@@ -7,6 +7,7 @@
 #import <stdint.h>
 #import <dlfcn.h>
 #import <stdio.h>
+#import <os/lock.h>
 
 // Noteful 1.5.3 V4 only. Native page draw ABI reconstructed from ARM64.
 static uintptr_t slide;
@@ -29,7 +30,7 @@ static uint32_t diagFrame;
 static BOOL capturing, exporting;
 static CFTimeInterval epoch;
 static NSInteger initStatus;
-static uint64_t counts[64];
+static uint64_t counts[80];
 static NSString *const eventNames[] = {
  @"unused",@"init_attempt",@"signature_mismatch",@"class_missing",@"metadata_missing",@"initialized",
  @"tick",@"scan",@"found_layer",@"container_missing",@"container_parent",@"dark_mode",
@@ -41,7 +42,7 @@ static NSString *const eventNames[] = {
  @"cover_reused",@"cooldown",@"frame_budget",@"image_size_limit",@"draw_begin",@"callback",
  @"draw_end",@"callback_missing",@"image_not_opaque",@"cover_installed",@"cover_presentation",
  @"cover_removed",@"frame_end",@"record_start",@"record_stop",@"layer_class_other",@"payload_ok",
- @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed"
+ @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
@@ -63,9 +64,20 @@ typedef struct {
   int resultCode;
 } DrawPayload;
 extern void NFDrawThunk(void);
+extern void NFReadSnapshot(void *fn, void *box, void **result);
 extern void NFInvokePage(void *fn, void *storage, void *ctx, void *ctxWitness,
                          void *metadata, void *pageWitness, CGRect rect);
 __asm__(".text\n"
+".p2align 2\n"
+".private_extern _NFReadSnapshot\n"
+"_NFReadSnapshot:\n"
+"stp x20,x30,[sp,#-16]!\n"
+"mov x16,x0\n"
+"mov x20,x1\n"
+"mov x8,x2\n"
+"blr x16\n"
+"ldp x20,x30,[sp],#16\n"
+"ret\n"
 ".p2align 2\n"
 ".private_extern _NFDrawThunk\n"
 "_NFDrawThunk:\n"
@@ -177,6 +189,51 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
   if(!opaqueImage(image.CGImage)){payload->resultCode=43;return nil;}
   payload->resultCode=0;return image;
 }
+// This is the same lock-protected optional display-page-representation
+// accessor used in the native page draw at 0x100a41ff4..0x100a42010.
+// Returned Swift class reference is owned; keep it alive across each job
+// and while the cover is visible, avoiding address-reuse false matches.
+@interface NFContentToken:NSObject
+@property(nonatomic) void *rep;
+@end
+@implementation NFContentToken
+-(void)dealloc { if(_rep)((void(*)(void *))NFADDR(0x10138e240))(_rep); }
+@end
+static NFContentToken *contentToken(DrawPayload *p){
+  if(!p||!p->storage[0]||*(uint32_t *)NFADDR(0x10124676c)!=0xd100c3ff)return nil;
+  void *page=*(void **)(p->storage[0]+0x10);
+  if(!page)return nil;
+  void *box=*(void **)((uintptr_t)page+0x48);
+  if(!box)return nil;
+  void *snapshot=NULL;
+  NFReadSnapshot((void *)NFADDR(0x10124676c),box,&snapshot);
+  if(!snapshot){
+    snapshot=*(void **)((uintptr_t)page+0x30);
+    if(snapshot)((void *(*)(void *))NFADDR(0x10138e258))(snapshot);
+  }
+  if(!snapshot)return nil;
+  NFContentToken *token=[NFContentToken new];token.rep=snapshot;return token;
+}
+typedef struct {
+  CGRect rect;
+  CGFloat sx,sy;
+  CFTimeInterval requested;
+  uint64_t number;
+  BOOL queued,cancelled;
+} ViewportMailbox;
+static os_unfair_lock mailboxLock=OS_UNFAIR_LOCK_INIT;
+static ViewportMailbox mailbox;
+static BOOL updateMailbox(uint64_t number,CGRect rect,CGFloat sx,CGFloat sy){
+  if(!os_unfair_lock_trylock(&mailboxLock))return NO;
+  BOOL ok=mailbox.queued&&!mailbox.cancelled&&mailbox.number==number;
+  if(ok){mailbox.rect=rect;mailbox.sx=sx;mailbox.sy=sy;mailbox.requested=CACurrentMediaTime();}
+  os_unfair_lock_unlock(&mailboxLock);return ok;
+}
+static void cancelMailbox(uint64_t number){
+  if(!os_unfair_lock_trylock(&mailboxLock))return;
+  if(mailbox.number==number&&mailbox.queued)mailbox.cancelled=YES;
+  os_unfair_lock_unlock(&mailboxLock);
+}
 @interface NFViewportState:NSObject
 @property(nonatomic,weak) UIWindow *window;
 @property(nonatomic,strong) CALayer *cover;
@@ -190,13 +247,17 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
 @property(nonatomic) double logVelocity;
 @property(nonatomic) BOOL pending;
 @property(nonatomic) uintptr_t requestedPage;
-@property(nonatomic) uint64_t requestedRevision;
+@property(nonatomic) uint64_t requestedRevision, pendingNumber;
+@property(nonatomic,strong) NFContentToken *coverToken,*pendingToken;
+@property(nonatomic) uint64_t previewRevision;
 @end
 @implementation NFViewportState
 @end
 static void clear(NFViewportState *s) {
   if(s.cover)ev(46,s.cover.superlayer,0,0,0,0);
-  [s.cover removeFromSuperlayer];s.cover=nil;s.page=0;s.coverSX=s.coverSY=0;s.generation++;s.changed=0;
+  if(s.pending)cancelMailbox(s.pendingNumber);
+  if(s.cover||s.pending){s.generation++;}
+  [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;s.coverSX=s.coverSY=0;s.changed=0;
 }
 static void collect(CALayer *l,UIWindow *window,unsigned *limit) {
   if(!l||!*limit||l.hidden||l.opacity<0.01)return;
@@ -222,7 +283,7 @@ static dispatch_queue_t nativeQueue(CALayer *l){
   if(!isQueue||q==(id)dispatch_get_main_queue())return nil;
   return (dispatch_queue_t)q;
 }
-static uint64_t revisionFor(CALayer *l){
+static uint64_t previewRevisionFor(CALayer *l){
   uint64_t r=0;void *p=field(l,0x101b64cd0,8);if(p)memcpy(&r,p,8);return r;
 }
 static BOOL zoomFlag(CALayer *l) {
@@ -310,7 +371,7 @@ static double coverageFraction(CGRect available,CGRect target){
 static double coverDensity(NFViewportState *s,CGFloat sx,CGFloat sy){
   return s.cover?fmin(s.coverSX/sx,s.coverSY/sy):0;
 }
-static void installCover(NFViewportState *s,CALayer *l,CALayer *container,UIImage *image,CGRect rect,uintptr_t page,uint64_t revision){
+static void installCover(NFViewportState *s,CALayer *l,CALayer *container,UIImage *image,CGRect rect,uintptr_t page,NFContentToken *token){
   CALayer *cover=s.cover?:[CALayer layer];
   [CATransaction begin];[CATransaction setDisableActions:YES];
   cover.name=@"NFCurrentViewport";cover.frame=rect;cover.contents=(__bridge id)image.CGImage;
@@ -320,20 +381,24 @@ static void installCover(NFViewportState *s,CALayer *l,CALayer *container,UIImag
   cover.opaque=YES;cover.zPosition=container.zPosition;cover.masksToBounds=YES;
   if(cover.superlayer!=l)[l insertSublayer:cover above:container];
   [CATransaction commit];
-  s.cover=cover;s.rect=rect;s.page=page;s.revision=revision;s.installed=CACurrentMediaTime();successes++;
+  s.cover=cover;s.rect=rect;s.page=page;s.coverToken=token;s.installed=CACurrentMediaTime();successes++;
 }
-static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect rect,CGFloat sx,CGFloat sy,dispatch_queue_t queue){
+static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect rect,CGFloat sx,CGFloat sy,dispatch_queue_t queue,NFContentToken *token){
   // The page is a native Swift class existential. Retain its object explicitly
   // until completion; metadata and witness table are image-static.
   typedef void *(*RetainFn)(void *);
   typedef void (*ReleaseFn)(void *);
   void *object=(void *)payload.storage[0];
   ((RetainFn)NFADDR(0x10138e258))(object);
-  uint64_t generation=s.generation,rev=revisionFor(l),number=++jobNumber;
+  uint64_t generation=s.generation,number=++jobNumber;
   uintptr_t page=payload.storage[0];
-  s.pending=YES;s.requestedPage=page;s.requestedRevision=rev;jobInFlight=YES;
+  s.pending=YES;s.requestedPage=page;s.pendingToken=token;s.pendingNumber=number;jobInFlight=YES;
   CFTimeInterval submitted=CACurrentMediaTime();
-  ev(57,l,number,rect.size.width*sx,rect.size.height*sy,rev);
+  // Worker cannot have begun this job yet: publish once before dispatch.
+  os_unfair_lock_lock(&mailboxLock);
+  mailbox=(ViewportMailbox){rect,sx,sy,submitted,number,YES,NO};
+  os_unfair_lock_unlock(&mailboxLock);
+  ev(57,l,number,rect.size.width*sx,rect.size.height*sy,previewRevisionFor(l));
   __weak CALayer *weakLayer=l;
   dispatch_async(queue,^{
     @autoreleasepool {
@@ -341,20 +406,28 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
       // drawing callback and retained page payload as the proven V2 path.
       DrawPayload p=payload;
       CFTimeInterval started=CACurrentMediaTime();
-      UIImage *image=renderPage(&p,rect,sx,sy);
+      os_unfair_lock_lock(&mailboxLock);
+      ViewportMailbox request=mailbox;
+      mailbox.queued=NO;
+      os_unfair_lock_unlock(&mailboxLock);
+      BOOL cancelled=request.cancelled||request.number!=number;
+      CGRect drawRect=request.rect;
+      UIImage *image=cancelled?nil:renderPage(&p,drawRect,request.sx,request.sy);
       double work=CACurrentMediaTime()-started;
       double wait=started-submitted;
       BOOL called=p.called;
       int result=p.resultCode;
       double drawMs=p.drawMs;
       dispatch_async(dispatch_get_main_queue(),^{
-        jobInFlight=NO;s.pending=NO;
+        jobInFlight=NO;s.pending=NO;s.pendingToken=nil;
         ((ReleaseFn)NFADDR(0x10138e240))(object);
         CALayer *layer=weakLayer;
         ev(59,layer,number,wait*1000,work*1000,(CACurrentMediaTime()-submitted)*1000);
+        ev(65,layer,number,(started-request.requested)*1000,request.sx,request.sy);
+        if(cancelled){ev(68,layer,number,0,0,0);return;}
         if(called)ev(40,layer,0,0,0,0);
         ev(41,layer,drawMs,image?CGImageGetWidth(image.CGImage):0,image?CGImageGetHeight(image.CGImage):0,called);
-        renderLatency=fmax(.012,fmin(.15,.8*renderLatency+.2*(wait+work)));
+        renderLatency=fmax(.012,fmin(.15,.8*renderLatency+.2*(work+fmax(0,started-request.requested))));
         if(!image){
           failures++;ev(63,layer,result,number,0,0);
           if(result)ev(result,layer,0,0,0,0);
@@ -362,15 +435,16 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
         }
         if(!layer||generation!=s.generation||[states objectForKey:layer]!=s||
            !s.changed||CACurrentMediaTime()-s.changed>.40||
-           CACurrentMediaTime()-submitted>.25){
+           CACurrentMediaTime()-request.requested>.25){
           ev(60,layer,1,number,0,0);return;
         }
-        if(revisionFor(layer)!=rev){ev(62,layer,rev,revisionFor(layer),number,0);return;}
         DrawPayload current={0};
         if(!payloadFor(layer,&current)||current.storage[0]!=page||
            memcmp(current.audio,payload.audio,sizeof(payload.audio))){
           ev(60,layer,2,number,0,0);return;
         }
+        NFContentToken *currentToken=contentToken(&current);
+        if(!currentToken||currentToken.rep!=token.rep){ev(62,layer,0,0,number,0);return;}
         id c=objectField(layer,0x101b64ca8);
         CALayer *container=[c isKindOfClass:CALayer.class]?c:nil;
         CGRect wanted;CGFloat cx,cy;
@@ -381,9 +455,9 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
         // Reject obsolete work rather than blindly replacing the current frame.
         // An earlier viewport is usable if it still substantially covers the
         // live viewport and remains sharper than the previous accepted cover.
-        double fraction=coverageFraction(rect,wanted);
-        double density=fmin(CGImageGetWidth(image.CGImage)/(rect.size.width*cx),
-                            CGImageGetHeight(image.CGImage)/(rect.size.height*cy));
+        double fraction=coverageFraction(drawRect,wanted);
+        double density=fmin(CGImageGetWidth(image.CGImage)/(drawRect.size.width*cx),
+                            CGImageGetHeight(image.CGImage)/(drawRect.size.height*cy));
         double oldFraction=s.cover?coverageFraction(s.rect,wanted):0;
         double oldDensity=coverDensity(s,cx,cy);
         if(fraction<.90||density<.70||
@@ -395,7 +469,7 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
           ev(60,layer,5,number,fraction,density);return;
         }
         CFTimeInterval installStart=CACurrentMediaTime();
-        installCover(s,layer,container,image,rect,page,rev);
+        installCover(s,layer,container,image,drawRect,page,token);
         ev(44,layer,CGImageGetWidth(image.CGImage),CGImageGetHeight(image.CGImage),(CACurrentMediaTime()-installStart)*1000,density);
       });
     }
@@ -451,25 +525,27 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
     }
     DrawPayload payload={0};
     if(!payloadFor(l,&payload)){clear(s);continue;}
-    uint64_t rev=revisionFor(l);
-    if((s.cover&&(s.page!=payload.storage[0]||s.revision!=rev))||
-       (s.pending&&(s.requestedPage!=payload.storage[0]||s.requestedRevision!=rev))){
-      ev(62,l,s.revision,rev,0,0);
-      [s.cover removeFromSuperlayer];s.cover=nil;s.page=0;s.generation++;
+    uint64_t preview=previewRevisionFor(l);
+    if(preview!=s.previewRevision){ev(67,l,s.previewRevision,preview,0,0);s.previewRevision=preview;}
+    NFContentToken *token=contentToken(&payload);
+    if(!token){ev(66,l,0,0,0,0);clear(s);continue;}
+    if((s.cover&&(s.page!=payload.storage[0]||s.coverToken.rep!=token.rep))||
+       (s.pending&&s.pendingToken&&(s.requestedPage!=payload.storage[0]||s.pendingToken.rep!=token.rep))){
+      ev(62,l,0,0,0,0);
+      if(s.pending){cancelMailbox(s.pendingNumber);s.pendingToken=nil;}
+      [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;s.generation++;
     }
     // Retain usable, page-aligned coverage during in-flight work; no fixed
     // 300ms cooldown. Remove only if it is obsolete, too stale or offscreen.
     if(s.cover){
       double fraction=coverageFraction(s.rect,r),density=coverDensity(s,sx,sy);
       if(fraction<.10||density<.45||now-s.installed>.30){
-        [s.cover removeFromSuperlayer];s.cover=nil;s.page=0;ev(46,l,fraction,density,0,0);
+        [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;ev(46,l,fraction,density,0,0);
       }else if(fraction>=.995&&density>=.995){
         ev(35,l,fraction,density,0,0);continue;
       }else ev(61,l,fraction,density,0,0);
     }
-    if(jobInFlight){ev(58,l,0,0,0,0);continue;}
-    dispatch_queue_t queue=nativeQueue(l);
-    if(!queue){ev(56,l,0,0,0,0);continue;}
+    
     // A bounded, latency-aware overscan covers geometry drift during ONE
     // in-flight draw. This is not a tile-cache or multi-resolution expansion.
     double factor=exp(fmax(0,s.logVelocity)*fmin(.05,renderLatency));
@@ -479,8 +555,16 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
     if(!validRect(drawRect))drawRect=r;
     double dsx=sx*factor,dsy=sy*factor;
     if(ceil(drawRect.size.width*dsx)*ceil(drawRect.size.height*dsy)>10000000){drawRect=r;dsx=sx;dsy=sy;}
+    if(jobInFlight){
+      if(s.pending&&s.pendingToken.rep==token.rep&&s.requestedPage==payload.storage[0]&&updateMailbox(s.pendingNumber,drawRect,dsx,dsy))
+        ev(64,l,s.pendingNumber,dsx,dsy,0);
+      else ev(58,l,0,0,0,0);
+      continue;
+    }
+    dispatch_queue_t queue=nativeQueue(l);
+    if(!queue){ev(56,l,0,0,0,0);continue;}
     ev(39,l,drawRect.size.width*dsx,drawRect.size.height*dsy,dsx,dsy);
-    submitViewport(l,s,payload,drawRect,dsx,dsy,queue);
+    submitViewport(l,s,payload,drawRect,dsx,dsy,queue,token);
     rendered++;
   }
   ev(47,nil,(CACurrentMediaTime()-now)*1000,rendered,successes,failures);
@@ -512,7 +596,7 @@ static __weak UIWindow *hostWindow;
 static UIButton *diagButton;
 static UILabel *diagLabel;
 static NSUInteger startSuccess, startFailure;
-static uint64_t initialCounts[64];
+static uint64_t initialCounts[80];
 @interface NFViewportDiagWindow:UIWindow
 @end
 @implementation NFViewportDiagWindow
@@ -530,7 +614,7 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  return [NSString stringWithFormat:@"Async | draws %lu | layers %lu",(unsigned long)successes,(unsigned long)states.count];
+  return [NSString stringWithFormat:@"V4 | draws %lu | layers %lu",(unsigned long)successes,(unsigned long)states.count];
 }
 @implementation NFViewportDiagControl
 -(void)toggle:(UIButton *)sender {
@@ -548,8 +632,8 @@ static NSString *statusText(void){
   [sender setTitle:@"Exporting..." forState:UIControlStateNormal];
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
-  uint64_t summary[64];memcpy(summary,counts,sizeof(summary));
-  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 3 async,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
+  uint64_t summary[80];memcpy(summary,counts,sizeof(summary));
+  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 4 latest viewport,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
   [header appendString:@"time_s,frame,event,layer,a,b,c,d\n"];
@@ -566,7 +650,7 @@ static NSString *statusText(void){
       ok=fclose(file)==0;
     }
     dispatch_async(dispatch_get_main_queue(),^{
-      exporting=NO;[diagButton setTitle:@"Viewport trace 3" forState:UIControlStateNormal];
+      exporting=NO;[diagButton setTitle:@"Viewport trace 4" forState:UIControlStateNormal];
       if(!ok){diagLabel.text=@"Export failed";return;}
       UIViewController *vc=hostWindow.rootViewController;
       while(vc.presentedViewController)vc=vc.presentedViewController;
