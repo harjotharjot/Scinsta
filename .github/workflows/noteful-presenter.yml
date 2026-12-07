@@ -1,0 +1,25 @@
+name: Noteful Presenter 16x9
+on:
+  push:
+    branches: [noteful-presenter-build]
+    paths: ['noteful-presenter/NFPresenter.m']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile iOS device library
+        run: |
+          mkdir -p out
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -dynamiclib -O2 -Wall -Wextra -Wno-deprecated-declarations -install_name @rpath/NFPresenter.dylib -framework Foundation -framework UIKit -framework QuartzCore -o out/NFPresenter.dylib noteful-presenter/NFPresenter.m
+          xcrun otool -l out/NFPresenter.dylib
+          xcrun otool -L out/NFPresenter.dylib
+          shasum -a 256 out/NFPresenter.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Noteful-Presenter16x9
+          path: out/NFPresenter.dylib
+          retention-days: 7
