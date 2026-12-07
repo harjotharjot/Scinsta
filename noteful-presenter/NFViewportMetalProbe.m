@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <math.h>
@@ -22,6 +23,14 @@ static BOOL jobInFlight;
 static uint64_t jobNumber;
 static double renderLatency=.035;
 extern NSString *NFMetalSceneProbePDF(NSData *pdf);
+extern id NFBuildLiveScene(NSData *pdf,CGImageRef nativeImage,double desiredScale,NSString **report);
+extern CAMetalLayer *NFNewSceneLayer(id scene);
+extern BOOL NFPresentScene(id scene,CAMetalLayer *layer,CGRect modelRect,CGRect captureRect,double sx,double sy,BOOL first);
+extern BOOL NFLiveSceneFailed(id scene);
+static BOOL liveBuilding;
+static NSUInteger metalAccepted,metalRejected,metalFrames,metalMisses;
+static NSString *lastMetalReport;
+static NSString *metalStatus=@"Waiting for page";
 static BOOL probeRequested,probeBusy;
 static CFTimeInterval probeRequestedAt;
 static UIButton *probeButton;
@@ -48,7 +57,7 @@ static NSString *const eventNames[] = {
  @"cover_reused",@"cooldown",@"frame_budget",@"image_size_limit",@"draw_begin",@"callback",
  @"draw_end",@"callback_missing",@"image_not_opaque",@"cover_installed",@"cover_presentation",
  @"cover_removed",@"frame_end",@"record_start",@"record_stop",@"layer_class_other",@"payload_ok",
- @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled"
+ @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled",@"metal_build",@"metal_accepted",@"metal_rejected",@"metal_present",@"metal_miss",@"metal_invalidated"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
@@ -256,9 +265,24 @@ static void cancelMailbox(uint64_t number){
 @property(nonatomic) uint64_t requestedRevision, pendingNumber;
 @property(nonatomic,strong) NFContentToken *coverToken,*pendingToken;
 @property(nonatomic) uint64_t previewRevision;
+@property(nonatomic,strong) id liveScene;
+@property(nonatomic,strong) CAMetalLayer *liveLayer;
+@property(nonatomic,strong) NFContentToken *liveToken,*attemptToken;
+@property(nonatomic,strong) NSData *liveStyle,*attemptStyle;
+@property(nonatomic) uintptr_t livePage,attemptPage;
+@property(nonatomic) CGRect captureRect,metalRect;
+@property(nonatomic) CGFloat metalSX,metalSY;
+@property(nonatomic) CFTimeInterval stableSince;
+@property(nonatomic) BOOL metalVisible;
+
 @end
 @implementation NFViewportState
 @end
+static void dropMetal(NFViewportState *s,BOOL forgetAttempt){
+  if(s.liveScene||s.liveLayer)ev(74,s.liveLayer.superlayer,0,0,0,0);
+  [s.liveLayer removeFromSuperlayer];s.liveLayer=nil;s.liveScene=nil;s.liveToken=nil;s.liveStyle=nil;s.livePage=0;s.metalVisible=NO;
+  if(forgetAttempt){s.attemptToken=nil;s.attemptStyle=nil;s.attemptPage=0;s.stableSince=0;}
+}
 static void clear(NFViewportState *s) {
   if(s.cover)ev(46,s.cover.superlayer,0,0,0,0);
   if(s.pending)cancelMailbox(s.pendingNumber);
@@ -439,7 +463,7 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
           if(result)ev(result,layer,0,0,0,0);
           return;
         }
-        if(!layer||generation!=s.generation||[states objectForKey:layer]!=s||
+        if(!layer||s.metalVisible||generation!=s.generation||[states objectForKey:layer]!=s||
            !s.changed||CACurrentMediaTime()-s.changed>.40||
            CACurrentMediaTime()-request.requested>.25){
           ev(60,layer,1,number,0,0);return;
@@ -504,6 +528,79 @@ static NSData *captureVectorPage(DrawPayload payload,CGRect rect,CGFloat sx,CGFl
   }
   if(diagnostic)*diagnostic=[NSString stringWithFormat:@"capture_ms=%.3f\nnative_callback=%d\nviewport_model_width=%.4f\nviewport_model_height=%.4f\nsource_scale=%.4f\n",(CACurrentMediaTime()-start)*1000,p->called,rect.size.width,rect.size.height,MAX(sx,sy)];
   return p->called?data:nil;
+}
+static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect r,CGFloat sx,CGFloat sy,BOOL zoom,CFTimeInterval now){
+  DrawPayload payload={0};
+  if(!payloadFor(l,&payload)){dropMetal(s,YES);return NO;}
+  NFContentToken *token=contentToken(&payload);
+  if(!token){dropMetal(s,YES);return NO;}
+  NSData *style=[NSData dataWithBytes:payload.audio length:sizeof(payload.audio)];
+  uintptr_t page=payload.storage[0];
+  if(s.liveScene&&(s.livePage!=page||s.liveToken.rep!=token.rep||![s.liveStyle isEqual:style]||!CGRectEqualToRect(s.captureRect,l.bounds)))dropMetal(s,YES);
+  if(s.liveScene&&NFLiveSceneFailed(s.liveScene)){
+    metalStatus=@"Metal command failed; fallback";dropMetal(s,NO);metalRejected++;
+  }
+  if(s.liveScene){
+    BOOL exact=s.metalVisible&&sameRect(s.metalRect,r,sx,sy)&&fabs(s.metalSX/sx-1)<.0003&&fabs(s.metalSY/sy-1)<.0003;
+    if(exact)return YES;
+    if(!s.liveLayer){
+      s.liveLayer=NFNewSceneLayer(s.liveScene);s.liveLayer.name=@"NFDirectMetalViewport";s.liveLayer.opacity=0;
+      s.liveLayer.frame=r;s.liveLayer.zPosition=container.zPosition;
+      [CATransaction begin];[CATransaction setDisableActions:YES];[l insertSublayer:s.liveLayer above:container];[CATransaction commit];
+    }
+    CFTimeInterval start=CACurrentMediaTime();[CATransaction begin];[CATransaction setDisableActions:YES];
+    BOOL ok=NFPresentScene(s.liveScene,s.liveLayer,r,s.captureRect,sx,sy,!s.metalVisible);
+    if(ok){
+      s.liveLayer.opacity=1;s.metalVisible=YES;s.metalRect=r;s.metalSX=sx;s.metalSY=sy;
+      if(s.pending){cancelMailbox(s.pendingNumber);s.generation++;}
+      [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;
+      metalFrames++;metalStatus=@"Metal ACTIVE";
+      ev(72,l,(CACurrentMediaTime()-start)*1000,r.size.width*sx,r.size.height*sy,0);
+    }else{
+      metalMisses++;ev(73,l,(CACurrentMediaTime()-start)*1000,sx,sy,0);
+      s.liveLayer.opacity=0;s.metalVisible=NO;
+    }
+    [CATransaction commit];
+    if(ok)return YES;
+  }
+  if(s.attemptPage==page&&s.attemptToken.rep==token.rep&&[s.attemptStyle isEqual:style])return NO;
+  if(zoom){s.stableSince=0;return NO;}
+  if(!s.stableSince){s.stableSince=now;return NO;}
+  if(now-s.stableSince<.18||liveBuilding||jobInFlight)return NO;
+  CGRect full=l.bounds;if(!validRect(full)||full.size.width>10000||full.size.height>10000)return NO;
+  dispatch_queue_t q=nativeQueue(l);if(!q)return NO;
+  s.attemptPage=page;s.attemptToken=token;s.attemptStyle=style;liveBuilding=YES;jobInFlight=YES;
+  metalStatus=@"Validating vector page";ev(69,l,full.size.width,full.size.height,0,0);
+  void*object=(void*)page;((void*(*)(void*))NFADDR(0x10138e258))(object);
+  double scale=fmin(2,1500.0/MAX(full.size.width,full.size.height));double desired=MAX(sx,sy);
+  __weak CALayer *weakLayer=l;
+  dispatch_async(q,^{
+    @autoreleasepool{
+      NSString *info=nil;NSData *pdf=captureVectorPage(payload,full,desired,desired,&info);
+      DrawPayload bitmap=payload;bitmap.called=NO;UIImage *reference=renderPage(&bitmap,full,scale,scale);
+      dispatch_async(dispatch_get_main_queue(),^{jobInFlight=NO;((void(*)(void*))NFADDR(0x10138e240))(object);});
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        @autoreleasepool{
+          NSString *report=nil;id scene=NFBuildLiveScene(pdf,reference.CGImage,desired,&report);
+          NSString *result=[NSString stringWithFormat:@"%@\n%@",info?:@"capture info missing",report?:@"build failed"];
+          dispatch_async(dispatch_get_main_queue(),^{
+            liveBuilding=NO;lastMetalReport=result;
+            CALayer *layer=weakLayer;DrawPayload current={0};
+            if(!layer||[states objectForKey:layer]!=s||!payloadFor(layer,&current))return;
+            NFContentToken *currentToken=contentToken(&current);
+            if(!currentToken||currentToken.rep!=token.rep||current.storage[0]!=page||memcmp(current.audio,payload.audio,sizeof(payload.audio))||!CGRectEqualToRect(layer.bounds,full)){
+              metalStatus=@"Content changed; retry";return;
+            }
+            if(scene){
+              s.liveScene=scene;s.livePage=page;s.liveToken=token;s.liveStyle=style;s.captureRect=full;
+              metalAccepted++;metalStatus=@"Metal validated";ev(70,layer,0,0,0,0);
+            }else{metalRejected++;metalStatus=@"Metal rejected; V4 fallback";ev(71,layer,0,0,0,0);}
+          });
+        }
+      });
+    }
+  });
+  return NO;
 }
 static void tryProbe(void){
   if(!probeRequested||probeBusy||jobInFlight)return;
@@ -574,10 +671,10 @@ static void tryProbe(void){
     id candidate=objectField(l,0x101b64ca8);
     CALayer *container=[candidate isKindOfClass:CALayer.class]?candidate:nil;
     CGRect r;CGFloat sx,sy;
-    if(!container){ev(9,l,0,0,0,0);clear(s);continue;}
-    if(container.superlayer!=l){ev(10,l,0,0,0,0);clear(s);continue;}
-    if(w.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark){ev(11,l,0,0,0,0);clear(s);continue;}
-    if(!actualViewport(l,container,w,&r,&sx,&sy)){clear(s);continue;}
+    if(!container){ev(9,l,0,0,0,0);dropMetal(s,YES);clear(s);continue;}
+    if(container.superlayer!=l){ev(10,l,0,0,0,0);dropMetal(s,YES);clear(s);continue;}
+    if(w.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark){ev(11,l,0,0,0,0);dropMetal(s,YES);clear(s);continue;}
+    if(!actualViewport(l,container,w,&r,&sx,&sy)){dropMetal(s,YES);clear(s);continue;}
     if(s.cover){
       CALayer *p=s.cover.presentationLayer;
       ev(45,l,p!=nil,p.contents!=nil,p.opacity,s.cover.superlayer==l);
@@ -593,6 +690,7 @@ static void tryProbe(void){
     s.lastSample=now;s.sx=sx;s.sy=sy;
     BOOL zoom=zoomFlag(l)||scaleChanged;
     if(zoom)s.changed=now;
+    if(handleMetal(l,s,container,r,sx,sy,zoom,now))continue;
     if(!zoom&&(!s.changed||now-s.changed>.40)){ev(22,l,scaleChanged,zoomFlag(l),now-s.changed,0);clear(s);continue;}
     if(!zoom&&nativeCoverage(container,s.cover,r,sx,sy)){
       ev(23,l,0,0,0,0);clear(s);continue;
@@ -689,10 +787,10 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  return [NSString stringWithFormat:@"V4 + Scene probe | %lu | %lu",(unsigned long)successes,(unsigned long)states.count];
+  return [NSString stringWithFormat:@"%@ | %lu",metalStatus,(unsigned long)metalFrames];
 }
 static void completeProbe(NSString *report){
-  [probeButton setTitle:@"Scene probe" forState:UIControlStateNormal];probeButton.enabled=YES;
+  [probeButton setTitle:@"Metal report" forState:UIControlStateNormal];probeButton.enabled=YES;
   NSString *name=[NSString stringWithFormat:@"NFMetalScene-%lld.txt",(long long)NSDate.date.timeIntervalSince1970];
   NSURL *url=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
   NSError *error=nil;BOOL ok=[report writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:&error];
@@ -708,9 +806,8 @@ static void completeProbe(NSString *report){
 @implementation NFViewportDiagControl
 -(void)probe:(UIButton *)sender {
   if(probeRequested||probeBusy||capturing||exporting)return;
-  if(initStatus!=5){completeProbe(@"Native renderer did not initialize.\n");return;}
-  probeRequested=YES;probeRequestedAt=CACurrentMediaTime();
-  sender.enabled=NO;[sender setTitle:@"Starting..." forState:UIControlStateNormal];
+  NSString *r=[NSString stringWithFormat:@"NF Live Metal status\n%@\naccepted=%lu rejected=%lu presented=%lu missed=%lu\n%@",metalStatus,(unsigned long)metalAccepted,(unsigned long)metalRejected,(unsigned long)metalFrames,(unsigned long)metalMisses,lastMetalReport?:@"No scene validated yet"];
+  completeProbe(r);
 }
 -(void)toggle:(UIButton *)sender {
   if(exporting||probeRequested||probeBusy)return;
@@ -728,9 +825,10 @@ static void completeProbe(NSString *report){
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
   uint64_t summary[80];memcpy(summary,counts,sizeof(summary));
-  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 4 latest viewport,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
+  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport live Metal 1,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
+  [header appendFormat:@"# metal_accepted=%lu,rejected=%lu,presented=%lu,missed=%lu\n",(unsigned long)metalAccepted,(unsigned long)metalRejected,(unsigned long)metalFrames,(unsigned long)metalMisses];
   [header appendString:@"time_s,frame,event,layer,a,b,c,d\n"];
   NSString *prefix=[header copy];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
@@ -745,7 +843,7 @@ static void completeProbe(NSString *report){
       ok=fclose(file)==0;
     }
     dispatch_async(dispatch_get_main_queue(),^{
-      exporting=NO;[diagButton setTitle:@"Viewport trace 4" forState:UIControlStateNormal];
+      exporting=NO;[diagButton setTitle:@"Viewport trace" forState:UIControlStateNormal];
       if(!ok){diagLabel.text=@"Export failed";return;}
       UIViewController *vc=hostWindow.rootViewController;
       while(vc.presentedViewController)vc=vc.presentedViewController;
@@ -793,7 +891,7 @@ static void attachDiag(void){
   probeButton.translatesAutoresizingMaskIntoConstraints=NO;probeButton.backgroundColor=[UIColor colorWithRed:.13 green:.26 blue:.22 alpha:.96];probeButton.layer.cornerRadius=9;
   probeButton.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
   [probeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-  [probeButton setTitle:probeBusy?@"GPU test...":probeRequested?@"Starting...":@"Scene probe" forState:UIControlStateNormal];
+  [probeButton setTitle:probeBusy?@"GPU test...":probeRequested?@"Starting...":@"Metal report" forState:UIControlStateNormal];
   probeButton.enabled=!probeBusy&&!probeRequested;
   [probeButton addTarget:diagControl action:@selector(probe:) forControlEvents:UIControlEventTouchUpInside];
   [vc.view addSubview:diagButton];[vc.view addSubview:diagLabel];[vc.view addSubview:probeButton];
