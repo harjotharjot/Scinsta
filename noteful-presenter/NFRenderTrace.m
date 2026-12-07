@@ -26,7 +26,7 @@ static CFTimeInterval startTime, lastScan;
 static NSHashTable<CALayer *> *tiles;
 static Class tileClass, drawableClass;
 static IMP oldContents;
-static CADisplayLink *link;
+static CADisplayLink *traceDisplayLink;
 static UIButton *button;
 static __weak UIWindow *controlWindow;
 static int64_t readInt(CALayer *l, const char *name, BOOL isBool) {
@@ -167,7 +167,7 @@ static void exportTrace(void){
 @implementation NFTraceController
 - (void)tick:(CADisplayLink *)d {
   if(!active)return;
-  if(count>=CAP){active=NO;[link invalidate];link=nil;exportTrace();return;}
+  if(count>=CAP){active=NO;[traceDisplayLink invalidate];traceDisplayLink=nil;exportTrace();return;}
   frameNo++;
   if(d.timestamp-lastScan>.35){
     lastScan=d.timestamp;[tiles removeAllObjects];
@@ -179,14 +179,14 @@ static void exportTrace(void){
 }
 - (void)toggle:(UIButton *)sender {
   if(exporting)return;
-  if(active){active=NO;[link invalidate];link=nil;[sender setTitle:@"Export..." forState:UIControlStateNormal];exportTrace();return;}
+  if(active){active=NO;[traceDisplayLink invalidate];traceDisplayLink=nil;[sender setTitle:@"Export..." forState:UIControlStateNormal];exportTrace();return;}
   if(!tileClass){[sender setTitle:@"No tile class" forState:UIControlStateNormal];return;}
   count=0;frameNo=0;lastScan=-1000;atomic_store(&droppedOffMain,0);
   [tiles removeAllObjects];startTime=CACurrentMediaTime();active=YES;
   [sender setTitle:@"Stop trace" forState:UIControlStateNormal];
-  link=[CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-  link.preferredFramesPerSecond=60;
-  [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+  traceDisplayLink=[CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+  traceDisplayLink.preferredFramesPerSecond=60;
+  [traceDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 @end
 static void attachControl(void){
