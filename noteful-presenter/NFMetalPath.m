@@ -29,20 +29,20 @@
 -(instancetype)init{if((self=[super init])){_path=CGPathCreateMutable();_transform=CGAffineTransformIdentity;_stack=[NSMutableArray array];_samples=[NSMutableArray array];_scanOK=YES;}return self;}
 -(void)dealloc{if(_path)CGPathRelease(_path);}
 @end
-static NFVectorAudit *audit(void *p){return (__bridge NFVectorAudit *)p;}
+static NFVectorAudit *nfAudit(void *p){return (__bridge NFVectorAudit *)p;}
 static void clearPath(NFVectorAudit *a){if(a.path)CGPathRelease(a.path);a.path=CGPathCreateMutable();}
 static BOOL operands(CGPDFScannerRef s,CGPDFReal *v,unsigned n){
   for(unsigned i=n;i>0;i--)if(!CGPDFScannerPopNumber(s,&v[i-1])||!isfinite(v[i-1]))return NO;
   return YES;
 }
 static CGPoint pt(NFVectorAudit *a,double x,double y){return CGPointApplyAffineTransform(CGPointMake(x,y),a.transform);}
-static void addMove(CGPDFScannerRef s,void *p){NFVectorAudit*a=audit(p);CGPDFReal v[2];if(!operands(s,v,2)){a.scanOK=NO;return;}CGPoint q=pt(a,v[0],v[1]);CGPathMoveToPoint(a.path,NULL,q.x,q.y);}
-static void addLine(CGPDFScannerRef s,void *p){NFVectorAudit*a=audit(p);CGPDFReal v[2];if(!operands(s,v,2)){a.scanOK=NO;return;}CGPoint q=pt(a,v[0],v[1]);CGPathAddLineToPoint(a.path,NULL,q.x,q.y);a.lines++;}
-static void addCubic(CGPDFScannerRef s,void *p){NFVectorAudit*a=audit(p);CGPDFReal v[6];if(!operands(s,v,6)){a.scanOK=NO;return;}CGPoint x=pt(a,v[0],v[1]),y=pt(a,v[2],v[3]),z=pt(a,v[4],v[5]);CGPathAddCurveToPoint(a.path,NULL,x.x,x.y,y.x,y.y,z.x,z.y);a.curves++;}
-static void addV(CGPDFScannerRef s,void *p){NFVectorAudit*a=audit(p);CGPDFReal v[4];if(!operands(s,v,4)){a.scanOK=NO;return;}CGPoint x=CGPathGetCurrentPoint(a.path),y=pt(a,v[0],v[1]),z=pt(a,v[2],v[3]);CGPathAddCurveToPoint(a.path,NULL,x.x,x.y,y.x,y.y,z.x,z.y);a.curves++;}
-static void addY(CGPDFScannerRef s,void *p){NFVectorAudit*a=audit(p);CGPDFReal v[4];if(!operands(s,v,4)){a.scanOK=NO;return;}CGPoint x=pt(a,v[0],v[1]),z=pt(a,v[2],v[3]);CGPathAddCurveToPoint(a.path,NULL,x.x,x.y,z.x,z.y,z.x,z.y);a.curves++;}
-static void closePath(CGPDFScannerRef s,void*p){(void)s;CGPathCloseSubpath(audit(p).path);}
-static void rectangle(CGPDFScannerRef s,void*p){NFVectorAudit*a=audit(p);CGPDFReal v[4];if(!operands(s,v,4)){a.scanOK=NO;return;}CGRect r=CGRectMake(v[0],v[1],v[2],v[3]);CGPathAddRect(a.path,&(CGAffineTransform){a.transform.a,a.transform.b,a.transform.c,a.transform.d,a.transform.tx,a.transform.ty},r);}
+static void addMove(CGPDFScannerRef s,void *p){NFVectorAudit*a=nfAudit(p);CGPDFReal v[2];if(!operands(s,v,2)){a.scanOK=NO;return;}CGPoint q=pt(a,v[0],v[1]);CGPathMoveToPoint(a.path,NULL,q.x,q.y);}
+static void addLine(CGPDFScannerRef s,void *p){NFVectorAudit*a=nfAudit(p);CGPDFReal v[2];if(!operands(s,v,2)){a.scanOK=NO;return;}CGPoint q=pt(a,v[0],v[1]);CGPathAddLineToPoint(a.path,NULL,q.x,q.y);a.lines++;}
+static void addCubic(CGPDFScannerRef s,void *p){NFVectorAudit*a=nfAudit(p);CGPDFReal v[6];if(!operands(s,v,6)){a.scanOK=NO;return;}CGPoint x=pt(a,v[0],v[1]),y=pt(a,v[2],v[3]),z=pt(a,v[4],v[5]);CGPathAddCurveToPoint(a.path,NULL,x.x,x.y,y.x,y.y,z.x,z.y);a.curves++;}
+static void addV(CGPDFScannerRef s,void *p){NFVectorAudit*a=nfAudit(p);CGPDFReal v[4];if(!operands(s,v,4)){a.scanOK=NO;return;}CGPoint x=CGPathGetCurrentPoint(a.path),y=pt(a,v[0],v[1]),z=pt(a,v[2],v[3]);CGPathAddCurveToPoint(a.path,NULL,x.x,x.y,y.x,y.y,z.x,z.y);a.curves++;}
+static void addY(CGPDFScannerRef s,void *p){NFVectorAudit*a=nfAudit(p);CGPDFReal v[4];if(!operands(s,v,4)){a.scanOK=NO;return;}CGPoint x=pt(a,v[0],v[1]),z=pt(a,v[2],v[3]);CGPathAddCurveToPoint(a.path,NULL,x.x,x.y,z.x,z.y,z.x,z.y);a.curves++;}
+static void closePath(CGPDFScannerRef s,void*p){(void)s;CGPathCloseSubpath(nfAudit(p).path);}
+static void rectangle(CGPDFScannerRef s,void*p){NFVectorAudit*a=nfAudit(p);CGPDFReal v[4];if(!operands(s,v,4)){a.scanOK=NO;return;}CGRect r=CGRectMake(v[0],v[1],v[2],v[3]);CGPathAddRect(a.path,&(CGAffineTransform){a.transform.a,a.transform.b,a.transform.c,a.transform.d,a.transform.tx,a.transform.ty},r);}
 static void countCurves(void *p,const CGPathElement*e){if(e->type==kCGPathElementAddQuadCurveToPoint||e->type==kCGPathElementAddCurveToPoint)(*(NSUInteger*)p)++;}
 static void filled(NFVectorAudit*a,BOOL eo,BOOL stroke){
   a.fills++;if(stroke)a.strokes++;
@@ -58,22 +58,22 @@ static void filled(NFVectorAudit*a,BOOL eo,BOOL stroke){
   }
   clearPath(a);
 }
-static void fill(CGPDFScannerRef s,void*p){(void)s;filled(audit(p),NO,NO);}
-static void fillEO(CGPDFScannerRef s,void*p){(void)s;filled(audit(p),YES,NO);}
-static void both(CGPDFScannerRef s,void*p){(void)s;filled(audit(p),NO,YES);}
-static void bothEO(CGPDFScannerRef s,void*p){(void)s;filled(audit(p),YES,YES);}
+static void fill(CGPDFScannerRef s,void*p){(void)s;filled(nfAudit(p),NO,NO);}
+static void fillEO(CGPDFScannerRef s,void*p){(void)s;filled(nfAudit(p),YES,NO);}
+static void both(CGPDFScannerRef s,void*p){(void)s;filled(nfAudit(p),NO,YES);}
+static void bothEO(CGPDFScannerRef s,void*p){(void)s;filled(nfAudit(p),YES,YES);}
 static void closeBoth(CGPDFScannerRef s,void*p){closePath(s,p);both(s,p);}
 static void closeBothEO(CGPDFScannerRef s,void*p){closePath(s,p);bothEO(s,p);}
-static void stroke(CGPDFScannerRef s,void*p){(void)s;NFVectorAudit*a=audit(p);a.strokes++;clearPath(a);}
-static void endPath(CGPDFScannerRef s,void*p){(void)s;clearPath(audit(p));}
-static void save(CGPDFScannerRef s,void*p){(void)s;NFVectorAudit*a=audit(p);if(a.stack.count>=128){a.scanOK=NO;return;}[a.stack addObject:[NSValue valueWithCGAffineTransform:a.transform]];}
-static void restore(CGPDFScannerRef s,void*p){(void)s;NFVectorAudit*a=audit(p);if(!a.stack.count){a.scanOK=NO;return;}a.transform=a.stack.lastObject.CGAffineTransformValue;[a.stack removeLastObject];}
-static void matrix(CGPDFScannerRef s,void*p){NFVectorAudit*a=audit(p);CGPDFReal v[6];if(!operands(s,v,6)){a.scanOK=NO;return;}a.transform=CGAffineTransformConcat(CGAffineTransformMake(v[0],v[1],v[2],v[3],v[4],v[5]),a.transform);}
-static void clip(CGPDFScannerRef s,void*p){(void)s;audit(p).clips++;}
+static void stroke(CGPDFScannerRef s,void*p){(void)s;NFVectorAudit*a=nfAudit(p);a.strokes++;clearPath(a);}
+static void endPath(CGPDFScannerRef s,void*p){(void)s;clearPath(nfAudit(p));}
+static void save(CGPDFScannerRef s,void*p){(void)s;NFVectorAudit*a=nfAudit(p);if(a.stack.count>=128){a.scanOK=NO;return;}[a.stack addObject:[NSValue valueWithCGAffineTransform:a.transform]];}
+static void restore(CGPDFScannerRef s,void*p){(void)s;NFVectorAudit*a=nfAudit(p);if(!a.stack.count){a.scanOK=NO;return;}a.transform=a.stack.lastObject.CGAffineTransformValue;[a.stack removeLastObject];}
+static void matrix(CGPDFScannerRef s,void*p){NFVectorAudit*a=nfAudit(p);CGPDFReal v[6];if(!operands(s,v,6)){a.scanOK=NO;return;}a.transform=CGAffineTransformConcat(CGAffineTransformMake(v[0],v[1],v[2],v[3],v[4],v[5]),a.transform);}
+static void clip(CGPDFScannerRef s,void*p){(void)s;nfAudit(p).clips++;}
 static void drain(CGPDFScannerRef s){CGPDFObjectRef obj;for(unsigned i=0;i<512&&CGPDFScannerPopObject(s,&obj);i++){}}
-static void textOp(CGPDFScannerRef s,void*p){audit(p).text++;drain(s);}
-static void imageOp(CGPDFScannerRef s,void*p){audit(p).images++;drain(s);}
-static void graphicsOp(CGPDFScannerRef s,void*p){audit(p).graphics++;drain(s);}
+static void textOp(CGPDFScannerRef s,void*p){nfAudit(p).text++;drain(s);}
+static void imageOp(CGPDFScannerRef s,void*p){nfAudit(p).images++;drain(s);}
+static void graphicsOp(CGPDFScannerRef s,void*p){nfAudit(p).graphics++;drain(s);}
 static void ignoreOp(CGPDFScannerRef s,void*p){(void)p;drain(s);}
 static CGPDFOperatorTableRef table(void);
 static void scanStream(CGPDFContentStreamRef stream,NFVectorAudit*a){
@@ -82,7 +82,7 @@ static void scanStream(CGPDFContentStreamRef stream,NFVectorAudit*a){
   if(s)CGPDFScannerRelease(s);CGPDFOperatorTableRelease(t);
 }
 static void xobject(CGPDFScannerRef s,void*p){
-  NFVectorAudit*a=audit(p);const char *name=NULL;if(!CGPDFScannerPopName(s,&name)){a.scanOK=NO;return;}
+  NFVectorAudit*a=nfAudit(p);const char *name=NULL;if(!CGPDFScannerPopName(s,&name)){a.scanOK=NO;return;}
   CGPDFContentStreamRef parent=CGPDFScannerGetContentStream(s);
   CGPDFObjectRef object=CGPDFContentStreamGetResource(parent,"XObject",name);
   CGPDFStreamRef stream=NULL;
@@ -174,7 +174,7 @@ static NFMetalPathEngine *engine(NSMutableString *report){
   NFMetalPathEngine*e=[NFMetalPathEngine new];e.device=MTLCreateSystemDefaultDevice();
   if(!e.device){[report appendString:@"metal_device=unavailable\n"];return nil;}
   e.queue=[e.device newCommandQueue];e.samples=[e.device supportsTextureSampleCount:4]?4:1;
-  NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 nf_vertex(uint i [[vertex_id]],const device float2 *p [[buffer(0)]],constant float4 &t [[buffer(1)]]){return float4(p[i]*t.xy+t.zw,0,1);}\nfragment half4 nf_fragment(){return half4(1);}\n";
+  NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\nstruct NFOut { float4 position [[position]]; };\nvertex NFOut nf_vertex(uint i [[vertex_id]],const device float2 *p [[buffer(0)]],constant float4 &t [[buffer(1)]]){NFOut o; o.position=float4(p[i]*t.xy+t.zw,0,1);return o;}\nfragment half4 nf_fragment(){return half4(1);}\n";
   NSError*error=nil;id<MTLLibrary>lib=[e.device newLibraryWithSource:source options:nil error:&error];
   if(!lib){[report appendFormat:@"metal_library_error=%@\n",error.localizedDescription];return nil;}
   MTLRenderPipelineDescriptor*d=[MTLRenderPipelineDescriptor new];
