@@ -37,6 +37,11 @@ static NSMutableArray<NSString *> *metalReports;
 static NSUInteger visibleMetal,visibleFallback,zoomMetalTicks,zoomFallbackTicks;
 static NSUInteger metalMissReasons[16],metalRetained,metalScaleInvalidations;
 static double maxLiveZoom,maxMetalMainMs;
+static NSUInteger invalidationReasons[8],suspendedScenes,editCount,editEpoch;
+static BOOL penDown,directSession,directMulti,directMoved,directSuppressed;
+static CGPoint directStart;
+static CFTimeInterval editUntil;
+static IMP originalSendEvent;
 static NSUInteger peakVisibleMetal,peakVisibleFallback;
 static NSString *metalStatus=@"Waiting for page";
 static BOOL probeRequested,probeBusy;
@@ -280,6 +285,8 @@ static void cancelMailbox(uint64_t number){
 @property(nonatomic) uintptr_t livePage,attemptPage;
 @property(nonatomic) CGRect captureRect,metalRect;
 @property(nonatomic) CGFloat metalSX,metalSY;
+@property(nonatomic) CGSize metalDrawableSize;
+@property(nonatomic) CFTimeInterval retryAfter;
 @property(nonatomic) CFTimeInterval stableSince;
 @property(nonatomic) BOOL metalVisible;
 @property(nonatomic) NSUInteger liveFrames,liveMisses,liveExact;
@@ -290,16 +297,72 @@ static void cancelMailbox(uint64_t number){
 @end
 @implementation NFViewportState
 @end
+static void suspendMetal(NFViewportState *s){
+  if(s.liveLayer){[CATransaction begin];[CATransaction setDisableActions:YES];[s.liveLayer removeFromSuperlayer];[CATransaction commit];s.liveLayer=nil;s.metalVisible=NO;suspendedScenes++;}
+}
 static void dropMetal(NFViewportState *s,BOOL forgetAttempt){
   if(s.liveScene||s.liveLayer)ev(74,s.liveLayer.superlayer,0,0,0,0);
   [s.liveLayer removeFromSuperlayer];s.liveLayer=nil;s.liveScene=nil;s.liveToken=nil;s.liveStyle=nil;s.livePage=0;s.metalVisible=NO;
-  if(forgetAttempt){s.attemptToken=nil;s.attemptStyle=nil;s.attemptPage=0;s.stableSince=0;s.metalAttemptRejected=NO;}
+  if(forgetAttempt){s.attemptToken=nil;s.attemptStyle=nil;s.attemptPage=0;s.stableSince=0;s.retryAfter=0;s.metalAttemptRejected=NO;}
 }
 static void clear(NFViewportState *s) {
   if(s.cover)ev(46,s.cover.superlayer,0,0,0,0);
   if(s.pending)cancelMailbox(s.pendingNumber);
   if(s.cover||s.pending){s.generation++;}
   [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;s.coverSX=s.coverSY=0;s.changed=0;
+}
+// Observe input before UIKit forwards it. Never consume or rewrite an event.
+// Native ink is authoritative: no captured-page overlay may mask a new stroke.
+static void hideForInput(BOOL invalidate){
+  [CATransaction begin];[CATransaction setDisableActions:YES];
+  for(CALayer*l in states.keyEnumerator.allObjects){
+    NFViewportState*s=[states objectForKey:l];
+    if(invalidate){dropMetal(s,YES);s.generation++;}
+    else suspendMetal(s);
+    clear(s);
+  }
+  [CATransaction commit];
+}
+static BOOL editBlocked(void){return penDown||directSuppressed||CACurrentMediaTime()<editUntil;}
+static void beginEdit(void){
+  editEpoch++;editCount++;editUntil=CACurrentMediaTime()+.45;hideForInput(YES);
+}
+static void nfSendEvent(UIWindow*self,SEL cmd,UIEvent*event){
+  if(NSThread.isMainThread&&event.type==UIEventTypeTouches&&[self.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]){
+    NSUInteger direct=0;BOOL pencil=NO,pencilBegan=NO,hadDirect=NO;
+    CGPoint point=CGPointZero;
+    for(UITouch*t in event.allTouches){
+      if(t.window!=self)continue;
+      BOOL active=t.phase!=UITouchPhaseEnded&&t.phase!=UITouchPhaseCancelled;
+      if(t.type==UITouchTypePencil){if(active)pencil=YES;if(t.phase==UITouchPhaseBegan)pencilBegan=YES;}
+      else if(t.type==UITouchTypeDirect){hadDirect=YES;if(active){direct++;point=[t locationInView:self];}}
+    }
+    if(pencilBegan||(!penDown&&pencil)){beginEdit();}
+    if(penDown&&!pencil){editUntil=CACurrentMediaTime()+.45;}
+    // A touch event in another window should not prematurely end an active pen.
+    BOOL includesPencil=NO;for(UITouch*t in event.allTouches)if(t.window==self&&t.type==UITouchTypePencil){includesPencil=YES;break;}
+    if(includesPencil)penDown=pencil;
+    if(penDown)editUntil=CACurrentMediaTime()+.45;
+    if(hadDirect&&!penDown){
+      if(direct&&!directSession){directSession=YES;directMulti=direct>=2;directMoved=NO;directStart=point;}
+      if(direct>=2){
+        if(!directMulti&&directMoved){beginEdit();}
+        directMulti=YES;directSuppressed=NO;
+      }else if(direct==1&&!directMulti){
+        if(hypot(point.x-directStart.x,point.y-directStart.y)>2)directMoved=YES;
+        if(!directSuppressed){directSuppressed=YES;hideForInput(NO);}
+      }else if(!direct&&directSession){
+        if(!directMulti){beginEdit();} // even a stationary tap can make an ink dot
+        directSession=directMulti=directMoved=directSuppressed=NO;
+      }
+    }
+  }
+  ((void(*)(id,SEL,UIEvent*))originalSendEvent)(self,cmd,event);
+}
+static void installInputGuard(void){
+  if(originalSendEvent)return;
+  Method m=class_getInstanceMethod(UIWindow.class,@selector(sendEvent:));
+  if(m)originalSendEvent=method_setImplementation(m,(IMP)nfSendEvent);
 }
 static void collect(CALayer *l,UIWindow *window,unsigned *limit) {
   if(!l||!*limit||l.hidden||l.opacity<0.01)return;
@@ -543,14 +606,17 @@ static NSData *captureVectorPage(DrawPayload payload,CGRect rect,CGFloat sx,CGFl
 }
 static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect r,CGFloat sx,CGFloat sy,BOOL zoom,CFTimeInterval now){
   DrawPayload payload={0};
-  if(!payloadFor(l,&payload)){dropMetal(s,YES);return NO;}
+  if(!payloadFor(l,&payload)){invalidationReasons[1]++;suspendMetal(s);return NO;}
   NFContentToken *token=contentToken(&payload);
-  if(!token){dropMetal(s,YES);return NO;}
+  if(!token){invalidationReasons[2]++;suspendMetal(s);return NO;}
   NSData *style=[NSData dataWithBytes:payload.audio length:sizeof(payload.audio)];
   uintptr_t page=payload.storage[0];
-  if(s.liveScene&&(s.livePage!=page||s.liveToken.rep!=token.rep||![s.liveStyle isEqual:style]||!CGRectEqualToRect(s.captureRect,l.bounds)))dropMetal(s,YES);
+  if(s.liveScene){
+    unsigned reason=s.livePage!=page?3:s.liveToken.rep!=token.rep?4:![s.liveStyle isEqual:style]?5:!CGRectEqualToRect(s.captureRect,l.bounds)?6:0;
+    if(reason){invalidationReasons[reason]++;ev(74,l,reason,sx,sy,0);dropMetal(s,YES);}
+  }
   if(s.liveScene&&NFLiveSceneFailed(s.liveScene)){
-    metalStatus=@"Metal command failed; fallback";dropMetal(s,NO);metalRejected++;
+    metalStatus=@"Metal command failed; fallback";invalidationReasons[7]++;dropMetal(s,YES);s.retryAfter=now+2;metalRejected++;
   }
   if(s.liveScene){
     BOOL exact=s.metalVisible&&sameRect(s.metalRect,r,sx,sy)&&fabs(s.metalSX/sx-1)<.0003&&fabs(s.metalSY/sy-1)<.0003;
@@ -563,7 +629,7 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
     CFTimeInterval start=CACurrentMediaTime();[CATransaction begin];[CATransaction setDisableActions:YES];
     BOOL ok=NFPresentScene(s.liveScene,s.liveLayer,r,s.captureRect,sx,sy,!s.metalVisible);
     if(ok){
-      s.liveLayer.opacity=1;s.metalVisible=YES;s.metalRect=r;s.metalSX=sx;s.metalSY=sy;
+      s.liveLayer.opacity=1;s.metalVisible=YES;s.metalRect=r;s.metalSX=sx;s.metalSY=sy;s.metalDrawableSize=s.liveLayer.drawableSize;
       if(s.pending){cancelMailbox(s.pendingNumber);s.generation++;}
       [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;
       metalFrames++;s.liveFrames++;metalStatus=@"Metal ACTIVE";maxLiveZoom=fmax(maxLiveZoom,MAX(sx,sy));maxMetalMainMs=fmax(maxMetalMainMs,(CACurrentMediaTime()-start)*1000);
@@ -575,7 +641,7 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
       // Only retain the preceding frame if it covers the entire current
       // viewport and still has at least physical-pixel density. Never
       // stretch an inadequate drawable to claim success.
-      double density=fmin(s.liveLayer.drawableSize.width/(s.metalRect.size.width*sx),s.liveLayer.drawableSize.height/(s.metalRect.size.height*sy));
+      double density=fmin(s.metalDrawableSize.width/(s.metalRect.size.width*sx),s.metalDrawableSize.height/(s.metalRect.size.height*sy));
       if(s.metalVisible&&CGRectContainsRect(s.metalRect,r)&&density>=1.0){
         metalRetained++;[CATransaction commit];return YES;
       }
@@ -584,20 +650,21 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
     [CATransaction commit];
     if(ok)return YES;
   }
+  if(now<s.retryAfter)return NO;
   if(s.attemptPage==page&&s.attemptToken.rep==token.rep&&[s.attemptStyle isEqual:style])return NO;
   if(zoom){s.stableSince=0;return NO;}
   if(!s.stableSince){s.stableSince=now;return NO;}
   if(now-s.stableSince<.18||liveBuilding||jobInFlight)return NO;
   CGRect full=l.bounds;if(!validRect(full)||full.size.width>10000||full.size.height>10000)return NO;
   dispatch_queue_t q=nativeQueue(l);if(!q)return NO;
-  s.attemptPage=page;s.attemptToken=token;s.attemptStyle=style;s.metalAttemptRejected=NO;liveBuilding=YES;jobInFlight=YES;static uint64_t nextMetalId=0;s.metalId=++nextMetalId;uint64_t sceneId=s.metalId;
+  s.attemptPage=page;s.attemptToken=token;s.attemptStyle=style;s.metalAttemptRejected=NO;liveBuilding=YES;jobInFlight=YES;static uint64_t nextMetalId=0;s.metalId=++nextMetalId;uint64_t sceneId=s.metalId;NSUInteger buildEditEpoch=editEpoch;
   metalStatus=@"Validating vector page";ev(69,l,full.size.width,full.size.height,0,0);
   void*object=(void*)page;((void*(*)(void*))NFADDR(0x10138e258))(object);
   double scale=fmin(2,1500.0/MAX(full.size.width,full.size.height));double desired=MAX(sx,sy);
   __weak CALayer *weakLayer=l;
   dispatch_async(q,^{
     @autoreleasepool{
-      NSString *info=nil;NSData *pdf=captureVectorPage(payload,full,desired,desired,&info);
+      NSString *info=nil;NSData *pdf=captureVectorPage(payload,full,scale,scale,&info);
       DrawPayload bitmap=payload;bitmap.called=NO;UIImage *reference=renderPage(&bitmap,full,scale,scale);
       dispatch_async(dispatch_get_main_queue(),^{jobInFlight=NO;((void(*)(void*))NFADDR(0x10138e240))(object);});
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -609,11 +676,12 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
             if(!metalReports)metalReports=[NSMutableArray array];
             [metalReports addObject:[NSString stringWithFormat:@"scene %llu build_result=%@\n%@",(unsigned long long)sceneId,scene?@"validated":@"rejected",result]];
             if(metalReports.count>12)[metalReports removeObjectAtIndex:0];
+            if(buildEditEpoch!=editEpoch||editBlocked()||s.metalId!=sceneId){s.attemptToken=nil;s.attemptPage=0;return;}
             CALayer *layer=weakLayer;DrawPayload current={0};
             if(!layer||[states objectForKey:layer]!=s||!payloadFor(layer,&current))return;
             NFContentToken *currentToken=contentToken(&current);
             if(!currentToken||currentToken.rep!=token.rep||current.storage[0]!=page||memcmp(current.audio,payload.audio,sizeof(payload.audio))||!CGRectEqualToRect(layer.bounds,full)){
-              metalStatus=@"Content changed; retry";return;
+              metalStatus=@"Content changed; retry";s.attemptToken=nil;s.attemptPage=0;return;
             }
             if(scene){
               s.liveFrames=s.liveMisses=s.liveExact=0;s.metalAttemptRejected=NO;
@@ -698,10 +766,11 @@ static void tryProbe(void){
     id candidate=objectField(l,0x101b64ca8);
     CALayer *container=[candidate isKindOfClass:CALayer.class]?candidate:nil;
     CGRect r;CGFloat sx,sy;
-    if(!container){ev(9,l,0,0,0,0);dropMetal(s,YES);clear(s);continue;}
-    if(container.superlayer!=l){ev(10,l,0,0,0,0);dropMetal(s,YES);clear(s);continue;}
+    if(!container){ev(9,l,0,0,0,0);suspendMetal(s);clear(s);continue;}
+    if(container.superlayer!=l){ev(10,l,0,0,0,0);suspendMetal(s);clear(s);continue;}
     if(w.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark){ev(11,l,0,0,0,0);dropMetal(s,YES);clear(s);continue;}
-    if(!actualViewport(l,container,w,&r,&sx,&sy)){dropMetal(s,YES);clear(s);continue;}
+    if(!actualViewport(l,container,w,&r,&sx,&sy)){suspendMetal(s);clear(s);continue;}
+    if(editBlocked()){suspendMetal(s);clear(s);visibleFallback++;continue;}
     if(s.cover){
       CALayer *p=s.cover.presentationLayer;
       ev(45,l,p!=nil,p.contents!=nil,p.opacity,s.cover.superlayer==l);
@@ -791,7 +860,7 @@ static void start(void) {
   if(!drawableClass||![drawableClass isSubclassOfClass:CALayer.class]){initStatus=3;ev(3,nil,0,0,0,0);return;}
   pageMetadata=((void *(*)(void))NFADDR(0x100a42368))();
   if(!pageMetadata){initStatus=4;ev(4,nil,0,0,0,0);return;}
-  states=[NSMapTable weakToStrongObjectsMapTable];controller=[NFViewportController new];
+  states=[NSMapTable weakToStrongObjectsMapTable];installInputGuard();controller=[NFViewportController new];
   displayLink=[CADisplayLink displayLinkWithTarget:controller selector:@selector(tick:)];
   displayLink.preferredFrameRateRange=CAFrameRateRangeMake(60,120,120);
   [displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -823,6 +892,7 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
+  if(editBlocked())return @"Native ink editing";
   if(visibleMetal&&visibleFallback)return [NSString stringWithFormat:@"Metal %lu | fallback %lu",(unsigned long)visibleMetal,(unsigned long)visibleFallback];
   if(visibleMetal)return [NSString stringWithFormat:@"Metal ACTIVE | %lu",(unsigned long)metalFrames];
   if(liveBuilding)return @"Validating vector page";
@@ -846,6 +916,8 @@ static void completeProbe(NSString *report){
 -(void)probe:(UIButton *)sender {
   if(probeRequested||probeBusy||capturing||exporting)return;
   NSMutableString *r=[NSMutableString stringWithFormat:@"NF Live Metal V3 status\n%@\naccepted=%lu rejected=%lu submitted=%lu missed=%lu retained=%lu\nvisible_metal=%lu visible_fallback=%lu peak_metal=%lu peak_fallback=%lu\nzoom_metal_ticks=%lu zoom_fallback_ticks=%lu max_live_zoom=%.4f max_main_ms=%.4f\n",statusText(),(unsigned long)metalAccepted,(unsigned long)metalRejected,(unsigned long)metalFrames,(unsigned long)metalMisses,(unsigned long)metalRetained,(unsigned long)visibleMetal,(unsigned long)visibleFallback,(unsigned long)peakVisibleMetal,(unsigned long)peakVisibleFallback,(unsigned long)zoomMetalTicks,(unsigned long)zoomFallbackTicks,maxLiveZoom,maxMetalMainMs];
+  [r appendFormat:@"input_guard=%d edits=%lu epoch=%lu suspended=%lu\n",originalSendEvent!=NULL,(unsigned long)editCount,(unsigned long)editEpoch,(unsigned long)suspendedScenes];
+  for(unsigned i=1;i<8;i++)[r appendFormat:@"invalidate,%u,%lu\n",i,(unsigned long)invalidationReasons[i]];
   const char*reasons[]={"unknown","busy","gpu_error","zoom_limit","drawable_limit","geometry_outside","next_drawable","drawable_size","attachment","encoder","submit_error"};
   for(unsigned i=0;i<sizeof(reasons)/sizeof(*reasons);i++)[r appendFormat:@"miss,%s,%lu\n",reasons[i],(unsigned long)metalMissReasons[i]];
   for(CALayer*l in states.keyEnumerator.allObjects){
