@@ -29,6 +29,16 @@ static IMP oldContents;
 static CADisplayLink *traceDisplayLink;
 static UIButton *button;
 static __weak UIWindow *controlWindow;
+static UIWindow *traceWindow;
+static void resolveHooks(void);
+@interface NFTraceWindow : UIWindow
+@end
+@implementation NFTraceWindow
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)event {
+    UIView *hit=[super hitTest:p withEvent:event];
+    return (hit && (hit==button || [hit isDescendantOfView:button]))?hit:nil;
+}
+@end
 static int64_t readInt(CALayer *l, const char *name, BOOL isBool) {
   Ivar iv=class_getInstanceVariable(object_getClass(l),name);
   if(!iv)return -1;
@@ -152,13 +162,13 @@ static void exportTrace(void){
       ok=fclose(f)==0;
     }
     dispatch_async(dispatch_get_main_queue(),^{
-      exporting=NO;[button setTitle:@"Trace" forState:UIControlStateNormal];
+      exporting=NO;[button setTitle:@"Trace v2" forState:UIControlStateNormal];
       UIViewController *vc=controlWindow.rootViewController;
       while(vc.presentedViewController)vc=vc.presentedViewController;
       if(ok&&vc){
         UIActivityViewController *share=[[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-        share.popoverPresentationController.sourceView=button;
-        share.popoverPresentationController.sourceRect=button.bounds;
+        share.popoverPresentationController.sourceView=vc.view;
+        share.popoverPresentationController.sourceRect=CGRectMake(CGRectGetMidX(vc.view.bounds),CGRectGetMaxY(vc.view.bounds)-50,1,1);
         [vc presentViewController:share animated:YES completion:nil];
       } else NSLog(@"[NFTrace] export failed");
     });
@@ -180,6 +190,7 @@ static void exportTrace(void){
 - (void)toggle:(UIButton *)sender {
   if(exporting)return;
   if(active){active=NO;[traceDisplayLink invalidate];traceDisplayLink=nil;[sender setTitle:@"Export..." forState:UIControlStateNormal];exportTrace();return;}
+  resolveHooks();
   if(!tileClass){[sender setTitle:@"No tile class" forState:UIControlStateNormal];return;}
   count=0;frameNo=0;lastScan=-1000;atomic_store(&droppedOffMain,0);
   [tiles removeAllObjects];startTime=CACurrentMediaTime();active=YES;
@@ -189,44 +200,87 @@ static void exportTrace(void){
   [traceDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 @end
-static void attachControl(void){
-  UIWindow *w=nil;
-  for(UIWindow *candidate in allWindows()){
-    if(candidate.isKeyWindow && candidate.windowScene.screen==UIScreen.mainScreen){w=candidate;break;}
+static Class layerClass(NSString *swiftName,const char *mangled) {
+  Class c=NSClassFromString(swiftName);
+  if(!c)c=objc_lookUpClass(mangled);
+  return c && [c isSubclassOfClass:CALayer.class]?c:Nil;
+}
+static void resolveHooks(void) {
+  if(!drawableClass)drawableClass=layerClass(@"NotesKit.DrawableTiledLayer","_TtC8NotesKit18DrawableTiledLayer");
+  if(!tileClass)tileClass=layerClass(@"NotesKit.TileLayer","_TtC8NotesKit9TileLayer");
+  if(!tileClass||oldContents)return;
+  SEL sel=@selector(setContents:);Method m=class_getInstanceMethod(tileClass,sel);
+  if(!m)return;
+  IMP prior=method_getImplementation(m);
+  if(prior==(IMP)setContentsTrace)return;
+  oldContents=prior;
+  if(!class_addMethod(tileClass,sel,(IMP)setContentsTrace,method_getTypeEncoding(m))){
+    unsigned int n=0;Method *own=class_copyMethodList(tileClass,&n);BOOL found=NO;
+    for(unsigned int i=0;i<n;i++)if(method_getName(own[i])==sel){found=YES;break;}
+    free(own);
+    if(found)method_setImplementation(m,(IMP)setContentsTrace);else oldContents=NULL;
   }
-  if(!w||w==controlWindow)return;
-  [button removeFromSuperview];controlWindow=w;
+}
+static void attachControl(void){
+  UIWindow *w=nil; UIWindowScene *scene=nil;
+  for(UIScene *candidate in UIApplication.sharedApplication.connectedScenes){
+    if(![candidate isKindOfClass:UIWindowScene.class] ||
+      ![candidate.session.role isEqualToString:UIWindowSceneSessionRoleApplication] ||
+      candidate.activationState==UISceneActivationStateUnattached ||
+      candidate.activationState==UISceneActivationStateBackground)continue;
+    UIWindowScene *ws=(UIWindowScene *)candidate;
+    for(UIWindow *cw in ws.windows){
+      if(cw==traceWindow||cw.hidden||!cw.rootViewController||cw.alpha<0.01)continue;
+      if(!w || cw.isKeyWindow){w=cw;scene=ws;}
+      if(cw.isKeyWindow)break;
+    }
+    if(w.isKeyWindow)break;
+  }
+  if(!w||!scene)return;
+  controlWindow=w;
+  if(traceWindow.windowScene==scene&&!traceWindow.hidden)return;
+  traceWindow.hidden=YES;
+  NFTraceWindow *overlay=[[NFTraceWindow alloc] initWithWindowScene:scene];
+  overlay.frame=scene.coordinateSpace.bounds;
+  overlay.backgroundColor=UIColor.clearColor;
+  overlay.windowLevel=UIWindowLevelStatusBar+10;
+  UIViewController *vc=[UIViewController new];
+  vc.view.backgroundColor=UIColor.clearColor;
+  overlay.rootViewController=vc;
   button=[UIButton buttonWithType:UIButtonTypeSystem];
-  button.frame=CGRectMake(12,MAX(24,w.safeAreaInsets.top)+8,86,30);
-  button.autoresizingMask=UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleBottomMargin;
-  button.backgroundColor=[UIColor colorWithWhite:0.1 alpha:0.85];
-  button.layer.cornerRadius=6;
+  button.translatesAutoresizingMaskIntoConstraints=NO;
+  button.backgroundColor=[UIColor colorWithRed:0.10 green:0.16 blue:0.25 alpha:0.95];
+  button.layer.cornerRadius=9;
   [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-  button.titleLabel.font=[UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-  [button setTitle:active?@"Stop trace":@"Trace" forState:UIControlStateNormal];
+  button.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  [button setTitle:active?@"Stop trace":@"Trace v2" forState:UIControlStateNormal];
   [button addTarget:controller action:@selector(toggle:) forControlEvents:UIControlEventTouchUpInside];
-  [w addSubview:button];
+  [vc.view addSubview:button];
+  [NSLayoutConstraint activateConstraints:@[
+    [button.trailingAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.trailingAnchor constant:-18],
+    [button.bottomAnchor constraintEqualToAnchor:vc.view.safeAreaLayoutGuide.bottomAnchor constant:-100],
+    [button.widthAnchor constraintEqualToConstant:114],
+    [button.heightAnchor constraintEqualToConstant:42]
+  ]];
+  traceWindow=overlay;overlay.hidden=NO;
+  NSLog(@"[NFTrace v2] control installed; tile=%@ setter=%d",tileClass,oldContents!=NULL);
 }
 __attribute__((constructor))static void installTrace(void){
   dispatch_async(dispatch_get_main_queue(),^{
     controller=[NFTraceController new];
     tiles=[NSHashTable weakObjectsHashTable];
-    tileClass=NSClassFromString(@"NotesKit.TileLayer");
-    drawableClass=NSClassFromString(@"NotesKit.DrawableTiledLayer");
-    if(!tileClass||![tileClass isSubclassOfClass:CALayer.class]){tileClass=nil;return;}
-    if(drawableClass&&![drawableClass isSubclassOfClass:CALayer.class])drawableClass=nil;
-    SEL sel=@selector(setContents:);Method m=class_getInstanceMethod(tileClass,sel);
-    if(m){
-      oldContents=method_getImplementation(m);
-      if(!class_addMethod(tileClass,sel,(IMP)setContentsTrace,method_getTypeEncoding(m))){
-        // class_addMethod failed: only replace if the method is owned by TileLayer.
-        unsigned int n=0;Method *own=class_copyMethodList(tileClass,&n);BOOL found=NO;
-        for(unsigned int i=0;i<n;i++)if(method_getName(own[i])==sel){found=YES;break;}
-        free(own);
-        if(found)method_setImplementation(m,(IMP)setContentsTrace);else oldContents=NULL;
-      }
-    }
-    [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note){attachControl();}];
-    attachControl();
+    // UI creation is not contingent on resolving any private class.
+    NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
+    for(NSString *notification in @[UIApplicationDidBecomeActiveNotification,UISceneDidActivateNotification,UIWindowDidBecomeKeyNotification])
+      [nc addObserverForName:notification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note){
+        resolveHooks();attachControl();
+      }];
+    resolveHooks();attachControl();
+    // Retry when SideStore/UIKit starts the scene after the dylib constructor.
+    NSTimer *timer=[NSTimer timerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *timer){
+      if(!tileClass||!oldContents||!drawableClass)resolveHooks();
+      attachControl();
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
   });
 }
