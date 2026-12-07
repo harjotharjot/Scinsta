@@ -20,6 +20,8 @@ typedef struct { CGAffineTransform ctm,tm,tlm; CGRect clip; double r,g,b,a,size,
 @property(nonatomic,strong) NSDictionary<NSNumber*,NSString*> *differences;
 @property(nonatomic,strong) NSString *encoding;
 @property(nonatomic) NSInteger firstChar;
+@property(nonatomic,strong) NSData *cmap;
+@property(nonatomic) uint32_t flags;
 @end
 @implementation NFSceneFont
 -(void)dealloc{if(_font)CFRelease(_font);}
@@ -100,8 +102,24 @@ static CGPDFDictionaryRef resource(CGPDFScannerRef sc,const char*category,const 
   CGPDFObjectRef o=CGPDFContentStreamGetResource(CGPDFScannerGetContentStream(sc),category,name);
   CGPDFDictionaryRef d=NULL;if(o)CGPDFObjectGetValue(o,kCGPDFObjectTypeDictionary,&d);return d;
 }
-static CGColorSpaceRef colorSpaceObject(CGPDFObjectRef o){
-  const char*name=NULL;if(!o)return NULL;
+static BOOL arrayNumbers(CGPDFDictionaryRef d,const char*k,CGFloat*out,size_t n){
+  CGPDFArrayRef a=NULL;if(!CGPDFDictionaryGetArray(d,k,&a)||CGPDFArrayGetCount(a)!=n)return NO;
+  for(size_t i=0;i<n;i++){CGPDFReal v;if(!CGPDFArrayGetNumber(a,i,&v)||!isfinite(v))return NO;out[i]=v;}return YES;
+}
+static NSString *colorDescription(CGPDFObjectRef o){
+  if(!o)return @"missing_resource";const char*n=NULL;CGPDFArrayRef a=NULL;
+  if(CGPDFObjectGetValue(o,kCGPDFObjectTypeName,&n))return [NSString stringWithUTF8String:n];
+  if(CGPDFObjectGetValue(o,kCGPDFObjectTypeArray,&a)&&CGPDFArrayGetName(a,0,&n)){
+    if(!strcmp(n,"ICCBased")){
+      CGPDFStreamRef st=NULL;CGPDFInteger components=0;
+      if(CGPDFArrayGetStream(a,1,&st))CGPDFDictionaryGetInteger(CGPDFStreamGetDictionary(st),"N",&components);
+      return [NSString stringWithFormat:@"ICCBased/%ld",(long)components];
+    }
+    return [NSString stringWithUTF8String:n];
+  }return [NSString stringWithFormat:@"object_type_%d",(int)CGPDFObjectGetType(o)];
+}
+static CGColorSpaceRef colorSpaceObjectDepth(CGPDFObjectRef o,unsigned depth){
+  const char*name=NULL;if(!o||depth>4)return NULL;
   if(CGPDFObjectGetValue(o,kCGPDFObjectTypeName,&name)){
     if(!strcmp(name,"DeviceRGB"))return CGColorSpaceCreateDeviceRGB();
     if(!strcmp(name,"DeviceGray"))return CGColorSpaceCreateDeviceGray();
@@ -112,10 +130,42 @@ static CGColorSpaceRef colorSpaceObject(CGPDFObjectRef o){
   if(!strcmp(name,"ICCBased")){
     CGPDFStreamRef stream=NULL;if(!CGPDFArrayGetStream(a,1,&stream))return NULL;
     CGPDFDataFormat format;CFDataRef data=CGPDFStreamCopyData(stream,&format);
-    CGColorSpaceRef space=data?CGColorSpaceCreateWithICCData(data):NULL;if(data)CFRelease(data);return space;
+    CGColorSpaceRef space=data?CGColorSpaceCreateWithICCData(data):NULL;if(data)CFRelease(data);
+    if(space)return space;
+    // PDF specifies Alternate when the embedded profile is unusable.
+    CGPDFDictionaryRef d=CGPDFStreamGetDictionary(stream);CGPDFObjectRef alt=NULL;
+    if(CGPDFDictionaryGetObject(d,"Alternate",&alt))return colorSpaceObjectDepth(alt,depth+1);
+    CGPDFInteger n=0;if(CGPDFDictionaryGetInteger(d,"N",&n)){
+      if(n==1)return CGColorSpaceCreateDeviceGray();if(n==3)return CGColorSpaceCreateDeviceRGB();if(n==4)return CGColorSpaceCreateDeviceCMYK();
+    }return NULL;
+  }
+  if(!strcmp(name,"CalGray")||!strcmp(name,"CalRGB")||!strcmp(name,"Lab")){
+    CGPDFDictionaryRef d=NULL;if(!CGPDFArrayGetDictionary(a,1,&d))return NULL;
+    CGFloat white[3],black[3]={0,0,0};
+    if(!arrayNumbers(d,"WhitePoint",white,3)||white[0]<=0||white[1]<=0||white[2]<=0)return NULL;
+    arrayNumbers(d,"BlackPoint",black,3);
+    if(!strcmp(name,"CalGray")){CGPDFReal gamma=1;CGPDFDictionaryGetNumber(d,"Gamma",&gamma);return gamma>0?CGColorSpaceCreateCalibratedGray(white,black,gamma):NULL;}
+    if(!strcmp(name,"CalRGB")){
+      CGFloat gamma[3]={1,1,1},matrix[9]={1,0,0,0,1,0,0,0,1};
+      arrayNumbers(d,"Gamma",gamma,3);arrayNumbers(d,"Matrix",matrix,9);
+      return CGColorSpaceCreateCalibratedRGB(white,black,gamma,matrix);
+    }
+    CGFloat range[4]={-100,100,-100,100};arrayNumbers(d,"Range",range,4);
+    return CGColorSpaceCreateLab(white,black,range);
+  }
+  if(!strcmp(name,"Indexed")||!strcmp(name,"I")){
+    CGPDFObjectRef base=NULL;CGPDFInteger high=0;if(!CGPDFArrayGetObject(a,1,&base)||!CGPDFArrayGetInteger(a,2,&high)||high<0||high>255)return NULL;
+    CGColorSpaceRef b=colorSpaceObjectDepth(base,depth+1);if(!b)return NULL;
+    size_t needed=(high+1)*CGColorSpaceGetNumberOfComponents(b);const unsigned char*bytes=NULL;size_t len=0;CFDataRef data=NULL;
+    CGPDFStringRef str=NULL;CGPDFStreamRef stream=NULL;
+    if(CGPDFArrayGetString(a,3,&str)){bytes=CGPDFStringGetBytePtr(str);len=CGPDFStringGetLength(str);}
+    else if(CGPDFArrayGetStream(a,3,&stream)){CGPDFDataFormat format;data=CGPDFStreamCopyData(stream,&format);if(data){bytes=CFDataGetBytePtr(data);len=CFDataGetLength(data);}}
+    CGColorSpaceRef result=bytes&&len>=needed?CGColorSpaceCreateIndexed(b,(size_t)high,bytes):NULL;
+    if(data)CFRelease(data);CGColorSpaceRelease(b);return result;
   }
   return NULL;
 }
+static CGColorSpaceRef colorSpaceObject(CGPDFObjectRef o){return colorSpaceObjectDepth(o,0);}
 static CGColorSpaceRef deviceSpace(int n){return n==1?CGColorSpaceCreateDeviceGray():n==3?CGColorSpaceCreateDeviceRGB():n==4?CGColorSpaceCreateDeviceCMYK():NULL;}
 static void setColor(NFScene*s,CGColorSpaceRef space,const CGPDFReal*v,unsigned n){
   if(!space||CGColorSpaceGetNumberOfComponents(space)!=n||n>4){note(s,@"color_space_invalid");return;}
@@ -135,7 +185,7 @@ static void cs(CGPDFScannerRef sc,void*p){
   else {CGPDFObjectRef o=CGPDFContentStreamGetResource(CGPDFScannerGetContentStream(sc),"ColorSpace",n);
     NSValue*k=[NSValue valueWithPointer:o];id cached=s.spaceCache[k];
     if(cached)space=(CGColorSpaceRef)CFRetain((__bridge CFTypeRef)cached);
-    else{space=colorSpaceObject(o);if(space)s.spaceCache[k]=(__bridge id)space;}}
+    else{space=colorSpaceObject(o);count(s.fontInfo,[NSString stringWithFormat:@"colorspace %s / %@",n,colorDescription(o)]);if(space)s.spaceCache[k]=(__bridge id)space;}}
   if(!space){s->g.cs=-1;s.fillSpace=nil;note(s,[NSString stringWithFormat:@"color_space_unsupported:%s",n]);return;}
   s->g.cs=(int)CGColorSpaceGetNumberOfComponents(space);s.fillSpace=CFBridgingRelease(space);
   CGPDFReal v[4]={0,0,0,1};setColor(s,(__bridge CGColorSpaceRef)s.fillSpace,v,(unsigned)s->g.cs);
@@ -172,6 +222,8 @@ static NFSceneFont *loadFont(NFScene*s,CGPDFDictionaryRef d){
     if(!cg){note(s,@"simple_font_program_invalid");return nil;}
     CTFontRef ct=CTFontCreateWithGraphicsFont(cg,1,NULL,NULL);CGFontRelease(cg);if(!ct){note(s,@"simple_font_coretext_failed");return nil;}
     NFSceneFont*f=[NFSceneFont new];f.font=ct;f.simple=YES;
+    f.cmap=CFBridgingRelease(CTFontCopyTable(ct,kCTFontTableCmap,kCTFontTableOptionNoOptions));
+    CGPDFInteger flags=0;if(descriptor)CGPDFDictionaryGetInteger(descriptor,"Flags",&flags);f.flags=(uint32_t)flags;
     NSMutableDictionary*diff=[NSMutableDictionary dictionary];
     if(CGPDFDictionaryGetDictionary(d,"Encoding",&encoding)){
       enc=dictName(encoding,"BaseEncoding");
@@ -185,6 +237,7 @@ static NFSceneFont *loadFont(NFScene*s,CGPDFDictionaryRef d){
       }
     }
     f.encoding=enc;f.differences=diff;
+    count(s.fontInfo,[NSString stringWithFormat:@"simple font %@ / flags %u / cmap bytes %lu / differences %lu / glyph count %lu",enc,f.flags,(unsigned long)f.cmap.length,(unsigned long)diff.count,(unsigned long)CTFontGetGlyphCount(ct)]);
     CGPDFInteger first=0;CGPDFDictionaryGetInteger(d,"FirstChar",&first);f.firstChar=first;
     CGPDFReal missing=0;if(descriptor)CGPDFDictionaryGetNumber(descriptor,"MissingWidth",&missing);f.defaultWidth=missing;
     CGPDFArrayRef widths=NULL;NSMutableDictionary*w=[NSMutableDictionary dictionary];
@@ -236,6 +289,68 @@ static void tstar(CGPDFScannerRef sc,void*p){(void)sc;NFScene*s=S(p);shift(s,0,-
 VAL(tc,tc,1) VAL(tw,tw,1) VAL(tz,tz,.01) VAL(tl,leading,1) VAL(ts,rise,1) VAL(trMode,mode,1)
 #undef VAL
 static void advance(NFScene*s,double dx){s->g.tm=CGAffineTransformConcat(CGAffineTransformMakeTranslation(dx,0),s->g.tm);}
+static uint16_t u16(const uint8_t*p){return (uint16_t)((p[0]<<8)|p[1]);}
+static uint32_t u32(const uint8_t*p){return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];}
+static uint16_t lookupCmap(const uint8_t*p,size_t n,uint32_t code){
+  if(n<4)return 0;uint16_t format=u16(p);
+  if(format==0){return n>=262&&u16(p+2)>=262&&code<256?p[6+code]:0;}
+  if(format==6){if(n<10)return 0;size_t len=u16(p+2),first=u16(p+6),count=u16(p+8);
+    if(len>n||len<10||count>(len-10)/2||code<first||code-first>=count)return 0;return u16(p+10+2*(code-first));}
+  if(format==4){
+    if(n<16||code>65535)return 0;size_t len=u16(p+2),seg=u16(p+6)/2;
+    if(len>n||len<16||!seg||seg>(len-16)/8)return 0;
+    size_t ends=14,starts=16+2*seg,deltas=starts+2*seg,ranges=deltas+2*seg;
+    for(size_t i=0;i<seg;i++){uint16_t end=u16(p+ends+2*i),start=u16(p+starts+2*i);
+      if(code>end)continue;if(code<start)return 0;uint16_t delta=u16(p+deltas+2*i),range=u16(p+ranges+2*i);
+      if(!range)return (uint16_t)(code+delta);
+      size_t offset=ranges+2*i+range+2*(code-start);if(offset+2>len)return 0;
+      uint16_t g=u16(p+offset);return g?(uint16_t)(g+delta):0;
+    }return 0;
+  }
+  if(format==12||format==13){
+    if(n<16)return 0;uint32_t len=u32(p+4),count=u32(p+12);if(len>n||len<16||count>(len-16)/12)return 0;
+    uint32_t lo=0,hi=count;
+    while(lo<hi){uint32_t mid=lo+(hi-lo)/2;const uint8_t*g=p+16+12*(size_t)mid;uint32_t first=u32(g),last=u32(g+4);
+      if(code<first)hi=mid;else if(code>last)lo=mid+1;else{uint64_t id=(uint64_t)u32(g+8)+(format==12?code-first:0);return id<=65535?(uint16_t)id:0;}}
+  }return 0;
+}
+static CGGlyph rawCmap(NFSceneFont*f,unsigned code,int platform,int encoding){
+  const uint8_t*p=f.cmap.bytes;size_t n=f.cmap.length;if(n<4)return 0;unsigned count=u16(p+2);if(count>(n-4)/8)return 0;
+  for(unsigned i=0;i<count;i++){const uint8_t*r=p+4+i*8;unsigned plat=u16(r),enc=u16(r+2);uint32_t off=u32(r+4);
+    if((int)plat!=platform||(encoding>=0&&(int)enc!=encoding)||off>=n)continue;
+    CGGlyph g=lookupCmap(p+off,n-off,code);if(g&&g<CTFontGetGlyphCount(f.font))return g;
+  }return 0;
+}
+static CGGlyph unicodeGlyph(NFSceneFont*f,UniChar c){
+  CGGlyph g=0;if(CTFontGetGlyphsForCharacters(f.font,&c,&g,1)&&g)return g;
+  g=rawCmap(f,c,0,-1);if(!g)g=rawCmap(f,c,3,1);if(!g)g=rawCmap(f,c,3,10);return g;
+}
+static CGGlyph simpleGlyph(NFSceneFont*f,unsigned code){
+  NSString*name=f.differences[@(code)];CGGlyph g=0;
+  if(name){
+    CGFontRef cg=CTFontCopyGraphicsFont(f.font,NULL);if(cg){g=CGFontGetGlyphWithGlyphName(cg,(__bridge CFStringRef)name);CGFontRelease(cg);}
+    if(g)return g;
+    if(name.length==1){g=unicodeGlyph(f,[name characterAtIndex:0]);if(g)return g;}
+    if([name hasPrefix:@"uni"]&&name.length==7){unsigned v=0;NSScanner*scan=[NSScanner scannerWithString:[name substringFromIndex:3]];if([scan scanHexInt:&v]&&scan.isAtEnd&&v<=65535){g=unicodeGlyph(f,v);if(g)return g;}}
+  }
+  BOOL mac=[f.encoding isEqualToString:@"MacRomanEncoding"],symbolic=(f.flags&4)!=0;
+  // PDF simple TrueType fonts often carry only a Macintosh byte-code cmap
+  // or a Microsoft symbolic cmap (F000+code). Query those directly rather
+  // than assuming CoreText exposes a Unicode mapping.
+  if(mac&&!name){g=rawCmap(f,code,1,0);if(g)return g;}
+  if(symbolic||[f.encoding isEqualToString:@"missing"]){
+    g=rawCmap(f,code,3,0);if(!g)g=rawCmap(f,0xF000+code,3,0);
+    if(!g)g=rawCmap(f,0xF100+code,3,0);if(!g)g=rawCmap(f,0xF200+code,3,0);
+    if(!g)g=rawCmap(f,code,1,0);if(g)return g;
+  }
+  NSStringEncoding enc=[f.encoding isEqualToString:@"WinAnsiEncoding"]?NSWindowsCP1252StringEncoding:NSMacOSRomanStringEncoding;
+  unsigned char ch=(unsigned char)code;NSString*unicode=[[NSString alloc]initWithBytes:&ch length:1 encoding:enc];
+  if(unicode.length==1){g=unicodeGlyph(f,[unicode characterAtIndex:0]);if(g)return g;}
+  // Some subset fonts use a private Unicode encoding.
+  g=unicodeGlyph(f,0xF000+code);if(g)return g;
+  if([f.encoding isEqualToString:@"missing"]&&code<CTFontGetGlyphCount(f.font))return (CGGlyph)code;
+  return 0;
+}
 static void show(NFScene*s,CGPDFStringRef str){
   if(!s.font){note(s,@"text_without_supported_font");return;}
   if(s->g.mode!=0&&s->g.mode!=3){note(s,@"text_render_mode");return;}
@@ -246,21 +361,12 @@ static void show(NFScene*s,CGPDFStringRef str){
   for(size_t i=0;i<n;i+=step){
     unsigned cid=step==1?b[i]:(b[i]<<8)|b[i+1],gid=cid;
     if(s.font.simple){
-      NSString*name=s.font.differences[@(cid)];CGGlyph glyph=0;
-      if(name){CGFontRef cg=CTFontCopyGraphicsFont(s.font.font,NULL);glyph=CGFontGetGlyphWithGlyphName(cg,(__bridge CFStringRef)name);CGFontRelease(cg);}
-      if(!glyph&&!name){
-        NSStringEncoding encoding=[s.font.encoding isEqualToString:@"WinAnsiEncoding"]?NSWindowsCP1252StringEncoding:NSMacOSRomanStringEncoding;
-        unsigned char ch=(unsigned char)cid;NSString*unicode=[[NSString alloc]initWithBytes:&ch length:1 encoding:encoding];
-        if(unicode.length==1){UniChar c=[unicode characterAtIndex:0];CTFontGetGlyphsForCharacters(s.font.font,&c,&glyph,1);}
-      }
-      // A missing encoding on an embedded symbolic font may use the code
-      // as a glyph ID. This is a hypothesis, not a guarantee; the complete
-      // reference-image gate prevents unverified output from appearing.
-      if(!glyph&&[s.font.encoding isEqualToString:@"missing"]&&cid<CTFontGetGlyphCount(s.font.font))glyph=(CGGlyph)cid;
-      gid=glyph;
-      if(!gid&&cid!=0){note(s,@"simple_glyph_missing");}
+      // Invisible text must advance the text matrix but does not require a
+      // visible glyph outline.
+      gid=s->g.mode==3?0:simpleGlyph(s.font,cid);
+      if(s->g.mode==0&&!gid&&cid!=0)note(s,@"simple_glyph_missing");
     }else if(!s.font.identity){const unsigned char*m=s.font.cidMap.bytes;if(cid*2+1>=s.font.cidMap.length){note(s,@"cid_map_range");continue;}gid=(m[cid*2]<<8)|m[cid*2+1];}
-    if(gid>=CTFontGetGlyphCount(s.font.font)){note(s,@"glyph_range");continue;}
+    if(s->g.mode==0&&gid>=CTFontGetGlyphCount(s.font.font)){note(s,@"glyph_range");continue;}
     double w=s.font.widths[@(cid)]?s.font.widths[@(cid)].doubleValue:s.font.defaultWidth;
     if(s->g.mode==0){
       CGAffineTransform t=CGAffineTransformMake(s->g.size*s->g.tz,0,0,s->g.size,0,s->g.rise);
@@ -435,6 +541,7 @@ id NFBuildLiveScene(NSData*pdf,CGImageRef nativeImage,double desiredScale,NSStri
   CGPDFPageRef page=CGPDFDocumentGetPage(doc,1);if(!page){CGPDFDocumentRelease(doc);return nil;}
   CGRect box=CGPDFPageGetBoxRect(page,kCGPDFMediaBox);NFScene*s=[NFScene new];scan(page,s);
   [r appendFormat:@"fills=%lu glyphs=%lu curves=%lu unsupported=%@\n",(unsigned long)s.fills.count,(unsigned long)s.glyphs,(unsigned long)s.curves,s.unsupported];
+  for(NSString*k in [[s.fontInfo allKeys] sortedArrayUsingSelector:@selector(compare:)])[r appendFormat:@"resource,%@,%@\n",k,s.fontInfo[k]];
   if(s.bad||s.limited||s.unsupported.count||!s.fills.count||box.size.width<=0||box.size.height<=0){
     CGPDFDocumentRelease(doc);if(report)*report=[r copy];return nil;
   }
