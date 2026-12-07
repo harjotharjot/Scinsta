@@ -21,7 +21,7 @@ static NSUInteger successes, failures;
 static BOOL jobInFlight;
 static uint64_t jobNumber;
 static double renderLatency=.035;
-extern NSString *NFMetalProbePDF(NSData *pdf);
+extern NSString *NFMetalSceneProbePDF(NSData *pdf);
 static BOOL probeRequested,probeBusy;
 static CFTimeInterval probeRequestedAt;
 static UIButton *probeButton;
@@ -539,8 +539,8 @@ static void tryProbe(void){
       });
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         @autoreleasepool{
-          NSString *result=NFMetalProbePDF(data);
-          NSString *report=[NSString stringWithFormat:@"Native viewport V4 baseline, opt-in Metal experiment\n%@\n%@",info?:@"capture info unavailable",result?:@"probe failed"];
+          NSString *result=NFMetalSceneProbePDF(data);
+          NSString *report=[NSString stringWithFormat:@"Native viewport V4 baseline, opt-in Metal scene experiment\n%@\n%@",info?:@"capture info unavailable",result?:@"probe failed"];
           dispatch_async(dispatch_get_main_queue(),^{probeBusy=NO;completeProbe(report);});
         }
       });
@@ -689,11 +689,11 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  return [NSString stringWithFormat:@"V4 + Metal probe | %lu | %lu",(unsigned long)successes,(unsigned long)states.count];
+  return [NSString stringWithFormat:@"V4 + Scene probe | %lu | %lu",(unsigned long)successes,(unsigned long)states.count];
 }
 static void completeProbe(NSString *report){
-  [probeButton setTitle:@"GPU probe" forState:UIControlStateNormal];probeButton.enabled=YES;
-  NSString *name=[NSString stringWithFormat:@"NFMetalProbe-%lld.txt",(long long)NSDate.date.timeIntervalSince1970];
+  [probeButton setTitle:@"Scene probe" forState:UIControlStateNormal];probeButton.enabled=YES;
+  NSString *name=[NSString stringWithFormat:@"NFMetalScene-%lld.txt",(long long)NSDate.date.timeIntervalSince1970];
   NSURL *url=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
   NSError *error=nil;BOOL ok=[report writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:&error];
   if(!ok){diagLabel.text=@"Probe export failed";return;}
@@ -793,7 +793,7 @@ static void attachDiag(void){
   probeButton.translatesAutoresizingMaskIntoConstraints=NO;probeButton.backgroundColor=[UIColor colorWithRed:.13 green:.26 blue:.22 alpha:.96];probeButton.layer.cornerRadius=9;
   probeButton.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
   [probeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-  [probeButton setTitle:probeBusy?@"GPU test...":probeRequested?@"Starting...":@"GPU probe" forState:UIControlStateNormal];
+  [probeButton setTitle:probeBusy?@"GPU test...":probeRequested?@"Starting...":@"Scene probe" forState:UIControlStateNormal];
   probeButton.enabled=!probeBusy&&!probeRequested;
   [probeButton addTarget:diagControl action:@selector(probe:) forControlEvents:UIControlEventTouchUpInside];
   [vc.view addSubview:diagButton];[vc.view addSubview:diagLabel];[vc.view addSubview:probeButton];
