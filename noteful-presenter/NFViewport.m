@@ -38,7 +38,7 @@ static NSString *const eventNames[] = {
  @"cover_reused",@"cooldown",@"frame_budget",@"image_size_limit",@"draw_begin",@"callback",
  @"draw_end",@"callback_missing",@"image_not_opaque",@"cover_installed",@"cover_presentation",
  @"cover_removed",@"frame_end",@"record_start",@"record_stop",@"layer_class_other",@"payload_ok",
- @"render_failed",@"no_layers",@"coverage_state"
+ @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(code>=sizeof(counts)/sizeof(counts[0]))return;
@@ -205,7 +205,19 @@ static BOOL actualViewport(CALayer *l, CALayer *container, UIWindow *w,CGRect *r
   CALayer *root=w.layer;
   CALayer *ancestor=l;while(ancestor&&ancestor!=root){if(ancestor.hidden||ancestor.opacity<0.01)return reject(13,l,0,0,0,0);ancestor=ancestor.superlayer;}
   if(ancestor!=root)return reject(14,l,0,0,0,0);
-  CGRect content;if(!getRect(l,0x101b64c90,&content))return reject(15,l,0,0,0,0);
+  // The trace showed this private rectangle unavailable even for a visible page.
+  // CALayer bounds are in the page's own coordinate system, unlike frame.
+  CGRect content=l.bounds;
+  if(!validRect(content))return reject(15,l,content.origin.x,content.origin.y,content.size.width,content.size.height);
+  CGRect privateContent=CGRectNull;
+  void *rawContent=field(l,0x101b64c90,sizeof(CGRect));
+  if(rawContent)memcpy(&privateContent,rawContent,sizeof(CGRect));
+  if(validRect(privateContent)){
+    CGRect overlap=CGRectIntersection(content,privateContent);
+    if(validRect(overlap))content=overlap;
+  }else{
+    ev(55,l,privateContent.origin.x,privateContent.origin.y,privateContent.size.width,privateContent.size.height);
+  }
   // Restrict to the page and actual destination window, not full magnified page.
   CGRect projected=[l convertRect:root.bounds fromLayer:root];
   CGRect rect=CGRectIntersection(content,projected);
@@ -391,7 +403,7 @@ static NSString *statusText(void){
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
   uint64_t summary[64];memcpy(summary,counts,sizeof(summary));
-  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 1,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
+  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 2,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
   [header appendString:@"time_s,frame,event,layer,a,b,c,d\n"];
@@ -408,7 +420,7 @@ static NSString *statusText(void){
       ok=fclose(file)==0;
     }
     dispatch_async(dispatch_get_main_queue(),^{
-      exporting=NO;[diagButton setTitle:@"Viewport trace" forState:UIControlStateNormal];
+      exporting=NO;[diagButton setTitle:@"Viewport trace 2" forState:UIControlStateNormal];
       if(!ok){diagLabel.text=@"Export failed";return;}
       UIViewController *vc=hostWindow.rootViewController;
       while(vc.presentedViewController)vc=vc.presentedViewController;
