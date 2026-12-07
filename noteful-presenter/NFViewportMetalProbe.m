@@ -328,7 +328,9 @@ static void beginEdit(void){
   editEpoch++;editCount++;editUntil=CACurrentMediaTime()+.45;hideForInput(YES);
 }
 static void nfSendEvent(UIWindow*self,SEL cmd,UIEvent*event){
-  if(NSThread.isMainThread&&event.type==UIEventTypeTouches&&[self.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]){
+  BOOL pageWindow=NO;
+  if(NSThread.isMainThread&&event.type==UIEventTypeTouches){for(NFViewportState*s in states.objectEnumerator){if(s.window==self){pageWindow=YES;break;}}}
+  if(pageWindow&&[self.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]){
     NSUInteger direct=0;BOOL pencil=NO,pencilBegan=NO,hadDirect=NO;
     CGPoint point=CGPointZero;
     for(UITouch*t in event.allTouches){
@@ -337,7 +339,7 @@ static void nfSendEvent(UIWindow*self,SEL cmd,UIEvent*event){
       if(t.type==UITouchTypePencil){if(active)pencil=YES;if(t.phase==UITouchPhaseBegan)pencilBegan=YES;}
       else if(t.type==UITouchTypeDirect){hadDirect=YES;if(active){direct++;point=[t locationInView:self];}}
     }
-    if(pencilBegan||(!penDown&&pencil)){beginEdit();}
+    if(pencilBegan||(!penDown&&pencil)){directSession=directMulti=directMoved=directSuppressed=NO;beginEdit();}
     if(penDown&&!pencil){editUntil=CACurrentMediaTime()+.45;}
     // A touch event in another window should not prematurely end an active pen.
     BOOL includesPencil=NO;for(UITouch*t in event.allTouches)if(t.window==self&&t.type==UITouchTypePencil){includesPencil=YES;break;}
