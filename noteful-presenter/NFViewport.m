@@ -88,7 +88,8 @@ static BOOL payloadFor(CALayer *obj,DrawPayload *p) {
      *(uintptr_t *)(p->storage[4]+8)!=NFADDR(0x100a42388) ||
      p->storage[0]<4096 || (p->storage[0]&7))return NO;
   // Swift class existential is stored inline; the witness thunk dereferences x20.
-  if(*(uintptr_t *)p->storage[0]!=(uintptr_t)pageMetadata)return NO;
+  if(*(uintptr_t *)p->storage[0]!=(uintptr_t)pageMetadata &&
+     object_getClass((__bridge id)(void *)p->storage[0])!=(__bridge Class)pageMetadata)return NO;
   if(*(uint8_t *)(p->storage[0]+0x30)!=1)return NO; // opaque native page only
   id renderer=objectField(obj,0x101b64cf0);
   if(!renderer||class_getInstanceSize(object_getClass(renderer))<0x49)return NO;
@@ -157,7 +158,7 @@ static BOOL zoomFlag(CALayer *l) {
   return b&&*b==1;
 }
 static BOOL actualViewport(CALayer *l, CALayer *container, UIWindow *w,CGRect *r,CGFloat *sx,CGFloat *sy) {
-  if(!w||w.hidden||!l.superlayer||l.hidden||!container.superlayer)return NO;
+  if(!w||w.hidden||!l.superlayer||l.hidden||container.superlayer!=l)return NO;
   CALayer *root=w.layer;
   CALayer *ancestor=l;while(ancestor&&ancestor!=root){if(ancestor.hidden||ancestor.opacity<0.01)return NO;ancestor=ancestor.superlayer;}
   if(ancestor!=root)return NO;
@@ -240,7 +241,7 @@ static BOOL nativeCoverage(CALayer *container,CALayer *cover,CGRect wanted,CGFlo
     id candidate=objectField(l,0x101b64ca8);
     CALayer *container=[candidate isKindOfClass:CALayer.class]?candidate:nil;
     CGRect r;CGFloat sx,sy;
-    if(!container||w.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark||
+    if(!container||container.superlayer!=l||w.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark||
        !actualViewport(l,container,w,&r,&sx,&sy)){clear(s);continue;}
     BOOL known=s.sx>0&&s.sy>0;
     BOOL scaleChanged=known&&(fabs(sx/s.sx-1)>0.0003||fabs(sy/s.sy-1)>0.0003);
@@ -251,7 +252,7 @@ static BOOL nativeCoverage(CALayer *container,CALayer *cover,CGRect wanted,CGFlo
     if(!zoom&&nativeCoverage(container,s.cover,r,sx,sy)){clear(s);s.changed=0;continue;}
     DrawPayload payload={0};
     if(!payloadFor(l,&payload)){clear(s);continue;}
-    if(s.cover&&s.cover.superlayer==container&&s.page==payload.storage[0]&&!scaleChanged&&sameRect(s.rect,r,sx,sy))continue;
+    if(s.cover&&s.cover.superlayer==l&&s.page==payload.storage[0]&&!scaleChanged&&sameRect(s.rect,r,sx,sy))continue;
     if(now<s.cooldown||rendered>=2){clear(s);continue;}
     CFTimeInterval start=CACurrentMediaTime();
     UIImage *image=nil;
@@ -263,8 +264,8 @@ static BOOL nativeCoverage(CALayer *container,CALayer *cover,CGRect wanted,CGFlo
     [CATransaction begin];[CATransaction setDisableActions:YES];
     cover.name=@"NFCurrentViewport";cover.frame=r;cover.contents=(__bridge id)image.CGImage;
     cover.contentsScale=MAX(sx,sy);cover.contentsGravity=kCAGravityResize;
-    cover.opaque=YES;cover.zPosition=10000;cover.masksToBounds=YES;
-    if(cover.superlayer!=container)[container addSublayer:cover];
+    cover.opaque=YES;cover.zPosition=container.zPosition;cover.masksToBounds=YES;
+    if(cover.superlayer!=l)[l insertSublayer:cover above:container];
     [CATransaction commit];
     s.cover=cover;s.rect=r;s.page=payload.storage[0];successes++;
     // Avoid repeated long main-thread stalls on unusually complex documents.
