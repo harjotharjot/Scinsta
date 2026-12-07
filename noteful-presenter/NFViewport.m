@@ -17,6 +17,9 @@ static NSMapTable<CALayer *,id> *states;
 static CFTimeInterval lastScan;
 static CADisplayLink *displayLink;
 static NSUInteger successes, failures;
+static BOOL jobInFlight;
+static uint64_t jobNumber;
+static double renderLatency=.035;
 // Main-thread instrumentation; bounded memory, no I/O in the rendering loop.
 typedef struct { double t,a,b,c,d; uint64_t layer; uint32_t frame; uint16_t event; } NFEvent;
 enum { NF_CAP=100000 };
@@ -38,10 +41,10 @@ static NSString *const eventNames[] = {
  @"cover_reused",@"cooldown",@"frame_budget",@"image_size_limit",@"draw_begin",@"callback",
  @"draw_end",@"callback_missing",@"image_not_opaque",@"cover_installed",@"cover_presentation",
  @"cover_removed",@"frame_end",@"record_start",@"record_stop",@"layer_class_other",@"payload_ok",
- @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid"
+ @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
-  if(code>=sizeof(counts)/sizeof(counts[0]))return;
+  if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
   counts[code]++;
   if(!capturing)return;
   if(nEvents>=NF_CAP){dropped++;return;}
@@ -56,6 +59,8 @@ typedef struct {
   CGRect rect;
   unsigned char audio[17];
   BOOL called;
+  double drawMs;
+  int resultCode;
 } DrawPayload;
 extern void NFDrawThunk(void);
 extern void NFInvokePage(void *fn, void *storage, void *ctx, void *ctxWitness,
@@ -154,12 +159,12 @@ static BOOL opaqueImage(CGImageRef image) {
 }
 static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat sy) {
   double width=ceil(rect.size.width*sx),height=ceil(rect.size.height*sy);
-  if(width<1||height<1||width>8192||height>8192||width*height>10000000){ev(38,nil,width,height,0,0);return nil;}
+  if(width<1||height<1||width>8192||height>8192||width*height>10000000){payload->resultCode=38;return nil;}
   CFTimeInterval drawStart=CACurrentMediaTime();ev(39,nil,width,height,sx,sy);
   // Render at actual output pixel dimensions. No low-resolution preview, queue wait or cache change.
   sx=width/rect.size.width;sy=height/rect.size.height;
   CGAffineTransform transform=CGAffineTransformMake(sx,0,0,sy,-rect.origin.x*sx,-rect.origin.y*sy);
-  UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat preferredFormat];
+  UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat new];
   format.scale=1;format.opaque=NO;format.preferredRange=UIGraphicsImageRendererFormatRangeStandard;
   UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(width,height) format:format];
   payload->rect=rect;
@@ -167,10 +172,10 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
   UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
     make((__bridge void *)ctx,0,&transform,NFDrawThunk,payload,MAX(sx,sy));
   }];
-  ev(41,nil,(CACurrentMediaTime()-drawStart)*1000,width,height,payload->called);
-  if(!payload->called){ev(42,nil,0,0,0,0);return nil;}
-  if(!opaqueImage(image.CGImage)){ev(43,nil,0,0,0,0);return nil;}
-  return image;
+  payload->drawMs=(CACurrentMediaTime()-drawStart)*1000;
+  if(!payload->called){payload->resultCode=42;return nil;}
+  if(!opaqueImage(image.CGImage)){payload->resultCode=43;return nil;}
+  payload->resultCode=0;return image;
 }
 @interface NFViewportState:NSObject
 @property(nonatomic,weak) UIWindow *window;
@@ -179,12 +184,19 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
 @property(nonatomic) CGRect rect;
 @property(nonatomic) CFTimeInterval changed,cooldown;
 @property(nonatomic) uintptr_t page;
+@property(nonatomic) uint64_t revision, generation;
+@property(nonatomic) CGFloat coverSX,coverSY;
+@property(nonatomic) CFTimeInterval installed, lastSample;
+@property(nonatomic) double logVelocity;
+@property(nonatomic) BOOL pending;
+@property(nonatomic) uintptr_t requestedPage;
+@property(nonatomic) uint64_t requestedRevision;
 @end
 @implementation NFViewportState
 @end
 static void clear(NFViewportState *s) {
   if(s.cover)ev(46,s.cover.superlayer,0,0,0,0);
-  [s.cover removeFromSuperlayer];s.cover=nil;s.page=0;
+  [s.cover removeFromSuperlayer];s.cover=nil;s.page=0;s.coverSX=s.coverSY=0;s.generation++;s.changed=0;
 }
 static void collect(CALayer *l,UIWindow *window,unsigned *limit) {
   if(!l||!*limit||l.hidden||l.opacity<0.01)return;
@@ -195,6 +207,23 @@ static void collect(CALayer *l,UIWindow *window,unsigned *limit) {
     s.window=window;ev(8,l,l.bounds.size.width,l.bounds.size.height,0,0);return;
   }
   for(CALayer *child in l.sublayers){collect(child,window,limit);if(!*limit)break;}
+}
+// Verified renderQueue field load at 0x100a4b47c/480, retained at 0x100a4b4a4
+// and passed to the native tile job configuration at 0x100a4b4c0.
+static dispatch_queue_t nativeQueue(CALayer *l){
+  id q=objectField(l,0x101b64cc0);
+  if(!q)return nil;
+  Class c=object_getClass(q);
+  BOOL isQueue=NO;
+  for(Class p=c;p;p=class_getSuperclass(p)){
+    const char *n=class_getName(p);
+    if(n && (!strncmp(n,"OS_dispatch_queue",17)||!strncmp(n,"_OS_dispatch_queue",18))){isQueue=YES;break;}
+  }
+  if(!isQueue||q==(id)dispatch_get_main_queue())return nil;
+  return (dispatch_queue_t)q;
+}
+static uint64_t revisionFor(CALayer *l){
+  uint64_t r=0;void *p=field(l,0x101b64cd0,8);if(p)memcpy(&r,p,8);return r;
 }
 static BOOL zoomFlag(CALayer *l) {
   uint8_t *b=field(l,0x101b64d40,1);
@@ -273,6 +302,105 @@ static BOOL nativeCoverage(CALayer *container,CALayer *cover,CGRect wanted,CGFlo
   }
   return !uncovered.count;
 }
+static double coverageFraction(CGRect available,CGRect target){
+  CGRect i=CGRectIntersection(available,target);
+  if(!validRect(i)||!validRect(target))return 0;
+  return fmin(1,(i.size.width*i.size.height)/(target.size.width*target.size.height));
+}
+static double coverDensity(NFViewportState *s,CGFloat sx,CGFloat sy){
+  return s.cover?fmin(s.coverSX/sx,s.coverSY/sy):0;
+}
+static void installCover(NFViewportState *s,CALayer *l,CALayer *container,UIImage *image,CGRect rect,uintptr_t page,uint64_t revision){
+  CALayer *cover=s.cover?:[CALayer layer];
+  [CATransaction begin];[CATransaction setDisableActions:YES];
+  cover.name=@"NFCurrentViewport";cover.frame=rect;cover.contents=(__bridge id)image.CGImage;
+  s.coverSX=(double)CGImageGetWidth(image.CGImage)/rect.size.width;
+  s.coverSY=(double)CGImageGetHeight(image.CGImage)/rect.size.height;
+  cover.contentsScale=MAX(s.coverSX,s.coverSY);cover.contentsGravity=kCAGravityResize;
+  cover.opaque=YES;cover.zPosition=container.zPosition;cover.masksToBounds=YES;
+  if(cover.superlayer!=l)[l insertSublayer:cover above:container];
+  [CATransaction commit];
+  s.cover=cover;s.rect=rect;s.page=page;s.revision=revision;s.installed=CACurrentMediaTime();successes++;
+}
+static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect rect,CGFloat sx,CGFloat sy,dispatch_queue_t queue){
+  // The page is a native Swift class existential. Retain its object explicitly
+  // until completion; metadata and witness table are image-static.
+  typedef void *(*RetainFn)(void *);
+  typedef void (*ReleaseFn)(void *);
+  void *object=(void *)payload.storage[0];
+  ((RetainFn)NFADDR(0x10138e258))(object);
+  uint64_t generation=s.generation,rev=revisionFor(l),number=++jobNumber;
+  uintptr_t page=payload.storage[0];
+  s.pending=YES;s.requestedPage=page;s.requestedRevision=rev;jobInFlight=YES;
+  CFTimeInterval submitted=CACurrentMediaTime();
+  ev(57,l,number,rect.size.width*sx,rect.size.height*sy,rev);
+  __weak CALayer *weakLayer=l;
+  dispatch_async(queue,^{
+    @autoreleasepool {
+      // No layer/UI hierarchy reads on the worker. Use the exact same native
+      // drawing callback and retained page payload as the proven V2 path.
+      DrawPayload p=payload;
+      CFTimeInterval started=CACurrentMediaTime();
+      UIImage *image=renderPage(&p,rect,sx,sy);
+      double work=CACurrentMediaTime()-started;
+      double wait=started-submitted;
+      BOOL called=p.called;
+      int result=p.resultCode;
+      double drawMs=p.drawMs;
+      dispatch_async(dispatch_get_main_queue(),^{
+        jobInFlight=NO;s.pending=NO;
+        ((ReleaseFn)NFADDR(0x10138e240))(object);
+        CALayer *layer=weakLayer;
+        ev(59,layer,number,wait*1000,work*1000,(CACurrentMediaTime()-submitted)*1000);
+        if(called)ev(40,layer,0,0,0,0);
+        ev(41,layer,drawMs,image?CGImageGetWidth(image.CGImage):0,image?CGImageGetHeight(image.CGImage):0,called);
+        renderLatency=fmax(.012,fmin(.15,.8*renderLatency+.2*(wait+work)));
+        if(!image){
+          failures++;ev(63,layer,result,number,0,0);
+          if(result)ev(result,layer,0,0,0,0);
+          return;
+        }
+        if(!layer||generation!=s.generation||[states objectForKey:layer]!=s||
+           !s.changed||CACurrentMediaTime()-s.changed>.40||
+           CACurrentMediaTime()-submitted>.25){
+          ev(60,layer,1,number,0,0);return;
+        }
+        if(revisionFor(layer)!=rev){ev(62,layer,rev,revisionFor(layer),number,0);return;}
+        DrawPayload current={0};
+        if(!payloadFor(layer,&current)||current.storage[0]!=page||
+           memcmp(current.audio,payload.audio,sizeof(payload.audio))){
+          ev(60,layer,2,number,0,0);return;
+        }
+        id c=objectField(layer,0x101b64ca8);
+        CALayer *container=[c isKindOfClass:CALayer.class]?c:nil;
+        CGRect wanted;CGFloat cx,cy;
+        if(!container||s.window.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark||
+           !actualViewport(layer,container,s.window,&wanted,&cx,&cy)){
+          ev(60,layer,3,number,0,0);return;
+        }
+        // Reject obsolete work rather than blindly replacing the current frame.
+        // An earlier viewport is usable if it still substantially covers the
+        // live viewport and remains sharper than the previous accepted cover.
+        double fraction=coverageFraction(rect,wanted);
+        double density=fmin(CGImageGetWidth(image.CGImage)/(rect.size.width*cx),
+                            CGImageGetHeight(image.CGImage)/(rect.size.height*cy));
+        double oldFraction=s.cover?coverageFraction(s.rect,wanted):0;
+        double oldDensity=coverDensity(s,cx,cy);
+        if(fraction<.90||density<.70||
+           (oldFraction>=.98 && oldDensity>=.98 && (fraction<.98||density<.98))||
+           (oldFraction>=fraction-.005&&oldDensity>density*1.03)){
+          ev(60,layer,4,number,fraction,density);return;
+        }
+        if(!zoomFlag(layer)&&nativeCoverage(container,s.cover,wanted,cx,cy)&&CACurrentMediaTime()-s.changed>.05){
+          ev(60,layer,5,number,fraction,density);return;
+        }
+        CFTimeInterval installStart=CACurrentMediaTime();
+        installCover(s,layer,container,image,rect,page,rev);
+        ev(44,layer,CGImageGetWidth(image.CGImage),CGImageGetHeight(image.CGImage),(CACurrentMediaTime()-installStart)*1000,density);
+      });
+    }
+  });
+}
 @interface NFViewportController:NSObject
 -(void)tick:(CADisplayLink *)link;
 @end
@@ -308,34 +436,52 @@ static BOOL nativeCoverage(CALayer *container,CALayer *cover,CGRect wanted,CGFlo
     }
     ev(54,l,sx,sy,r.size.width,r.size.height);
     BOOL known=s.sx>0&&s.sy>0;
-    BOOL scaleChanged=known&&(fabs(sx/s.sx-1)>0.0003||fabs(sy/s.sy-1)>0.0003);
-    s.sx=sx;s.sy=sy;
+    double delta=known?log(sx/s.sx):0;
+    BOOL scaleChanged=known&&(fabs(delta)>.0003||fabs(sy/s.sy-1)>.0003);
+    if(known&&s.lastSample>0){
+      double dt=fmax(.004,now-s.lastSample);
+      s.logVelocity=.55*s.logVelocity+.45*fmax(-8,fmin(8,delta/dt));
+    }
+    s.lastSample=now;s.sx=sx;s.sy=sy;
     BOOL zoom=zoomFlag(l)||scaleChanged;
     if(zoom)s.changed=now;
-    if(!zoom&&(!s.changed||now-s.changed>0.40)){ev(22,l,scaleChanged,zoomFlag(l),now-s.changed,0);clear(s);continue;}
-    if(!zoom&&nativeCoverage(container,s.cover,r,sx,sy)){ev(23,l,0,0,0,0);clear(s);s.changed=0;continue;}
+    if(!zoom&&(!s.changed||now-s.changed>.40)){ev(22,l,scaleChanged,zoomFlag(l),now-s.changed,0);clear(s);continue;}
+    if(!zoom&&nativeCoverage(container,s.cover,r,sx,sy)){
+      ev(23,l,0,0,0,0);clear(s);continue;
+    }
     DrawPayload payload={0};
     if(!payloadFor(l,&payload)){clear(s);continue;}
-    if(s.cover&&s.cover.superlayer==l&&s.page==payload.storage[0]&&!scaleChanged&&sameRect(s.rect,r,sx,sy)){ev(35,l,0,0,0,0);continue;}
-    if(now<s.cooldown||rendered>=2){ev(now<s.cooldown?36:37,l,s.cooldown-now,rendered,0,0);clear(s);continue;}
-    CFTimeInterval start=CACurrentMediaTime();
-    UIImage *image=nil;
-    @autoreleasepool {image=renderPage(&payload,r,sx,sy);}
+    uint64_t rev=revisionFor(l);
+    if((s.cover&&(s.page!=payload.storage[0]||s.revision!=rev))||
+       (s.pending&&(s.requestedPage!=payload.storage[0]||s.requestedRevision!=rev))){
+      ev(62,l,s.revision,rev,0,0);
+      [s.cover removeFromSuperlayer];s.cover=nil;s.page=0;s.generation++;
+    }
+    // Retain usable, page-aligned coverage during in-flight work; no fixed
+    // 300ms cooldown. Remove only if it is obsolete, too stale or offscreen.
+    if(s.cover){
+      double fraction=coverageFraction(s.rect,r),density=coverDensity(s,sx,sy);
+      if(fraction<.10||density<.45||now-s.installed>.30){
+        [s.cover removeFromSuperlayer];s.cover=nil;s.page=0;ev(46,l,fraction,density,0,0);
+      }else if(fraction>=.995&&density>=.995){
+        ev(35,l,fraction,density,0,0);continue;
+      }else ev(61,l,fraction,density,0,0);
+    }
+    if(jobInFlight){ev(58,l,0,0,0,0);continue;}
+    dispatch_queue_t queue=nativeQueue(l);
+    if(!queue){ev(56,l,0,0,0,0);continue;}
+    // A bounded, latency-aware overscan covers geometry drift during ONE
+    // in-flight draw. This is not a tile-cache or multi-resolution expansion.
+    double factor=exp(fmax(0,s.logVelocity)*fmin(.05,renderLatency));
+    factor=fmax(1,fmin(1.18,factor));
+    double margin=fmax(.025,fmin(.12,fmax(0,-s.logVelocity)*fmin(.05,renderLatency)*.5+.025));
+    CGRect drawRect=CGRectIntersection(l.bounds,CGRectInset(r,-r.size.width*margin,-r.size.height*margin));
+    if(!validRect(drawRect))drawRect=r;
+    double dsx=sx*factor,dsy=sy*factor;
+    if(ceil(drawRect.size.width*dsx)*ceil(drawRect.size.height*dsy)>10000000){drawRect=r;dsx=sx;dsy=sy;}
+    ev(39,l,drawRect.size.width*dsx,drawRect.size.height*dsy,dsx,dsy);
+    submitViewport(l,s,payload,drawRect,dsx,dsy,queue);
     rendered++;
-    if(!image){ev(52,l,0,0,0,0);clear(s);failures++;continue;}
-    // Install only a complete current-viewport image, above native tiles but below native live ink.
-    CALayer *cover=s.cover?:[CALayer layer];
-    [CATransaction begin];[CATransaction setDisableActions:YES];
-    cover.name=@"NFCurrentViewport";cover.frame=r;cover.contents=(__bridge id)image.CGImage;
-    cover.contentsScale=MAX(sx,sy);cover.contentsGravity=kCAGravityResize;
-    cover.opaque=YES;cover.zPosition=container.zPosition;cover.masksToBounds=YES;
-    if(cover.superlayer!=l)[l insertSublayer:cover above:container];
-    [CATransaction commit];
-    s.cover=cover;s.rect=r;s.page=payload.storage[0];successes++;
-    ev(44,l,CGImageGetWidth(image.CGImage),CGImageGetHeight(image.CGImage),(CACurrentMediaTime()-start)*1000,cover.superlayer==l);
-    // Avoid repeated long main-thread stalls on unusually complex documents.
-    if(CACurrentMediaTime()-start>0.045)s.cooldown=CACurrentMediaTime()+0.30;
-    if(successes==1)NSLog(@"[NFViewport] native current-viewport draw installed, %.0fx%.0f",r.size.width*sx,r.size.height*sy);
   }
   ev(47,nil,(CACurrentMediaTime()-now)*1000,rendered,successes,failures);
 }
@@ -384,7 +530,7 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  return [NSString stringWithFormat:@"Ready | draws %lu | layers %lu",(unsigned long)successes,(unsigned long)states.count];
+  return [NSString stringWithFormat:@"Async | draws %lu | layers %lu",(unsigned long)successes,(unsigned long)states.count];
 }
 @implementation NFViewportDiagControl
 -(void)toggle:(UIButton *)sender {
@@ -403,7 +549,7 @@ static NSString *statusText(void){
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
   uint64_t summary[64];memcpy(summary,counts,sizeof(summary));
-  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 2,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
+  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 3 async,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
   [header appendString:@"time_s,frame,event,layer,a,b,c,d\n"];
@@ -420,7 +566,7 @@ static NSString *statusText(void){
       ok=fclose(file)==0;
     }
     dispatch_async(dispatch_get_main_queue(),^{
-      exporting=NO;[diagButton setTitle:@"Viewport trace 2" forState:UIControlStateNormal];
+      exporting=NO;[diagButton setTitle:@"Viewport trace 3" forState:UIControlStateNormal];
       if(!ok){diagLabel.text=@"Export failed";return;}
       UIViewController *vc=hostWindow.rootViewController;
       while(vc.presentedViewController)vc=vc.presentedViewController;
