@@ -27,9 +27,17 @@ extern id NFBuildLiveScene(NSData *pdf,CGImageRef nativeImage,double desiredScal
 extern CAMetalLayer *NFNewSceneLayer(id scene);
 extern BOOL NFPresentScene(id scene,CAMetalLayer *layer,CGRect modelRect,CGRect captureRect,double sx,double sy,BOOL first);
 extern BOOL NFLiveSceneFailed(id scene);
+extern NSUInteger NFMetalFailureReason(id scene);
+extern NSUInteger NFMetalCompletedFrames(id scene);
+extern double NFMetalLastGPUTime(id scene);
 static BOOL liveBuilding;
 static NSUInteger metalAccepted,metalRejected,metalFrames,metalMisses;
 static NSString *lastMetalReport;
+static NSMutableArray<NSString *> *metalReports;
+static NSUInteger visibleMetal,visibleFallback,zoomMetalTicks,zoomFallbackTicks;
+static NSUInteger metalMissReasons[16],metalRetained,metalScaleInvalidations;
+static double maxLiveZoom,maxMetalMainMs;
+static NSUInteger peakVisibleMetal,peakVisibleFallback;
 static NSString *metalStatus=@"Waiting for page";
 static BOOL probeRequested,probeBusy;
 static CFTimeInterval probeRequestedAt;
@@ -274,6 +282,10 @@ static void cancelMailbox(uint64_t number){
 @property(nonatomic) CGFloat metalSX,metalSY;
 @property(nonatomic) CFTimeInterval stableSince;
 @property(nonatomic) BOOL metalVisible;
+@property(nonatomic) NSUInteger liveFrames,liveMisses,liveExact;
+@property(nonatomic) uint64_t metalId;
+@property(nonatomic) BOOL metalAttemptRejected;
+@property(nonatomic) double maxZoom;
 
 @end
 @implementation NFViewportState
@@ -281,7 +293,7 @@ static void cancelMailbox(uint64_t number){
 static void dropMetal(NFViewportState *s,BOOL forgetAttempt){
   if(s.liveScene||s.liveLayer)ev(74,s.liveLayer.superlayer,0,0,0,0);
   [s.liveLayer removeFromSuperlayer];s.liveLayer=nil;s.liveScene=nil;s.liveToken=nil;s.liveStyle=nil;s.livePage=0;s.metalVisible=NO;
-  if(forgetAttempt){s.attemptToken=nil;s.attemptStyle=nil;s.attemptPage=0;s.stableSince=0;}
+  if(forgetAttempt){s.attemptToken=nil;s.attemptStyle=nil;s.attemptPage=0;s.stableSince=0;s.metalAttemptRejected=NO;}
 }
 static void clear(NFViewportState *s) {
   if(s.cover)ev(46,s.cover.superlayer,0,0,0,0);
@@ -542,7 +554,7 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
   }
   if(s.liveScene){
     BOOL exact=s.metalVisible&&sameRect(s.metalRect,r,sx,sy)&&fabs(s.metalSX/sx-1)<.0003&&fabs(s.metalSY/sy-1)<.0003;
-    if(exact)return YES;
+    if(exact){s.liveExact++;return YES;}
     if(!s.liveLayer){
       s.liveLayer=NFNewSceneLayer(s.liveScene);s.liveLayer.name=@"NFDirectMetalViewport";s.liveLayer.opacity=0;
       s.liveLayer.frame=r;s.liveLayer.zPosition=container.zPosition;
@@ -554,10 +566,19 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
       s.liveLayer.opacity=1;s.metalVisible=YES;s.metalRect=r;s.metalSX=sx;s.metalSY=sy;
       if(s.pending){cancelMailbox(s.pendingNumber);s.generation++;}
       [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;
-      metalFrames++;metalStatus=@"Metal ACTIVE";
+      metalFrames++;s.liveFrames++;metalStatus=@"Metal ACTIVE";maxLiveZoom=fmax(maxLiveZoom,MAX(sx,sy));maxMetalMainMs=fmax(maxMetalMainMs,(CACurrentMediaTime()-start)*1000);
       ev(72,l,(CACurrentMediaTime()-start)*1000,r.size.width*sx,r.size.height*sy,0);
     }else{
-      metalMisses++;ev(73,l,(CACurrentMediaTime()-start)*1000,sx,sy,0);
+      NSUInteger reason=NFMetalFailureReason(s.liveScene);metalMisses++;s.liveMisses++;
+      if(reason<16)metalMissReasons[reason]++;
+      ev(73,l,(CACurrentMediaTime()-start)*1000,sx,sy,reason);
+      // Only retain the preceding frame if it covers the entire current
+      // viewport and still has at least physical-pixel density. Never
+      // stretch an inadequate drawable to claim success.
+      double density=fmin(s.liveLayer.drawableSize.width/(s.metalRect.size.width*sx),s.liveLayer.drawableSize.height/(s.metalRect.size.height*sy));
+      if(s.metalVisible&&CGRectContainsRect(s.metalRect,r)&&density>=1.0){
+        metalRetained++;[CATransaction commit];return YES;
+      }
       s.liveLayer.opacity=0;s.metalVisible=NO;
     }
     [CATransaction commit];
@@ -569,7 +590,7 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
   if(now-s.stableSince<.18||liveBuilding||jobInFlight)return NO;
   CGRect full=l.bounds;if(!validRect(full)||full.size.width>10000||full.size.height>10000)return NO;
   dispatch_queue_t q=nativeQueue(l);if(!q)return NO;
-  s.attemptPage=page;s.attemptToken=token;s.attemptStyle=style;liveBuilding=YES;jobInFlight=YES;
+  s.attemptPage=page;s.attemptToken=token;s.attemptStyle=style;s.metalAttemptRejected=NO;liveBuilding=YES;jobInFlight=YES;static uint64_t nextMetalId=0;s.metalId=++nextMetalId;uint64_t sceneId=s.metalId;
   metalStatus=@"Validating vector page";ev(69,l,full.size.width,full.size.height,0,0);
   void*object=(void*)page;((void*(*)(void*))NFADDR(0x10138e258))(object);
   double scale=fmin(2,1500.0/MAX(full.size.width,full.size.height));double desired=MAX(sx,sy);
@@ -585,6 +606,9 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
           NSString *result=[NSString stringWithFormat:@"%@\n%@",info?:@"capture info missing",report?:@"build failed"];
           dispatch_async(dispatch_get_main_queue(),^{
             liveBuilding=NO;lastMetalReport=result;
+            if(!metalReports)metalReports=[NSMutableArray array];
+            [metalReports addObject:[NSString stringWithFormat:@"scene %llu build_result=%@\n%@",(unsigned long long)sceneId,scene?@"validated":@"rejected",result]];
+            if(metalReports.count>12)[metalReports removeObjectAtIndex:0];
             CALayer *layer=weakLayer;DrawPayload current={0};
             if(!layer||[states objectForKey:layer]!=s||!payloadFor(layer,&current))return;
             NFContentToken *currentToken=contentToken(&current);
@@ -592,9 +616,10 @@ static BOOL handleMetal(CALayer *l,NFViewportState *s,CALayer *container,CGRect 
               metalStatus=@"Content changed; retry";return;
             }
             if(scene){
+              s.liveFrames=s.liveMisses=s.liveExact=0;s.metalAttemptRejected=NO;
               s.liveScene=scene;s.livePage=page;s.liveToken=token;s.liveStyle=style;s.captureRect=full;
               metalAccepted++;metalStatus=@"Metal validated";ev(70,layer,0,0,0,0);
-            }else{metalRejected++;metalStatus=@"Metal rejected; V4 fallback";ev(71,layer,0,0,0,0);}
+            }else{s.metalAttemptRejected=YES;metalRejected++;metalStatus=@"Metal rejected; V4 fallback";ev(71,layer,0,0,0,0);}
           });
         }
       });
@@ -664,6 +689,8 @@ static void tryProbe(void){
   if(probeRequested)tryProbe();
   if(probeRequested||probeBusy)return;
   unsigned rendered=0;
+  visibleMetal=visibleFallback=0;
+  BOOL anyZoom=NO,anyZoomFallback=NO,anyZoomMetal=NO;
   if(!states.count)ev(53,nil,0,0,0,0);
   for(CALayer *l in states.keyEnumerator.allObjects){
     NFViewportState *s=[states objectForKey:l];
@@ -690,8 +717,15 @@ static void tryProbe(void){
     s.lastSample=now;s.sx=sx;s.sy=sy;
     BOOL zoom=zoomFlag(l)||scaleChanged;
     if(zoom)s.changed=now;
-    if(handleMetal(l,s,container,r,sx,sy,zoom,now))continue;
-    if(!zoom&&(!s.changed||now-s.changed>.40)){ev(22,l,scaleChanged,zoomFlag(l),now-s.changed,0);clear(s);continue;}
+    s.maxZoom=fmax(s.maxZoom,MAX(sx,sy));
+    if(zoom)anyZoom=YES;
+    if(handleMetal(l,s,container,r,sx,sy,zoom,now)){
+      visibleMetal++;if(zoom)anyZoomMetal=YES;continue;
+    }
+    visibleFallback++;if(zoom)anyZoomFallback=YES;
+    if(!zoom&&!s.changed&&!s.cover){ev(22,l,scaleChanged,zoomFlag(l),0,0);continue;}
+// Do not discard a sharp overlay after an arbitrary idle timeout. Keep it
+// until native tiles actually cover the viewport at physical pixel density.
     if(!zoom&&nativeCoverage(container,s.cover,r,sx,sy)){
       ev(23,l,0,0,0,0);clear(s);continue;
     }
@@ -711,7 +745,7 @@ static void tryProbe(void){
     // 300ms cooldown. Remove only if it is obsolete, too stale or offscreen.
     if(s.cover){
       double fraction=coverageFraction(s.rect,r),density=coverDensity(s,sx,sy);
-      if(fraction<.10||density<.45||now-s.installed>.30){
+      if(fraction<.10||density<.45){
         [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;ev(46,l,fraction,density,0,0);
       }else if(fraction>=.995&&density>=.995){
         ev(35,l,fraction,density,0,0);continue;
@@ -739,6 +773,8 @@ static void tryProbe(void){
     submitViewport(l,s,payload,drawRect,dsx,dsy,queue,token);
     rendered++;
   }
+  if(anyZoom){zoomMetalTicks+=anyZoomMetal;zoomFallbackTicks+=anyZoomFallback;}
+  peakVisibleMetal=MAX(peakVisibleMetal,visibleMetal);peakVisibleFallback=MAX(peakVisibleFallback,visibleFallback);
   ev(47,nil,(CACurrentMediaTime()-now)*1000,rendered,successes,failures);
 }
 @end
@@ -787,7 +823,10 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  return [NSString stringWithFormat:@"%@ | %lu",metalStatus,(unsigned long)metalFrames];
+  if(visibleMetal&&visibleFallback)return [NSString stringWithFormat:@"Metal %lu | fallback %lu",(unsigned long)visibleMetal,(unsigned long)visibleFallback];
+  if(visibleMetal)return [NSString stringWithFormat:@"Metal ACTIVE | %lu",(unsigned long)metalFrames];
+  if(liveBuilding)return @"Validating vector page";
+  return [NSString stringWithFormat:@"Fallback | %@ ",metalStatus];
 }
 static void completeProbe(NSString *report){
   [probeButton setTitle:@"Metal report" forState:UIControlStateNormal];probeButton.enabled=YES;
@@ -806,7 +845,15 @@ static void completeProbe(NSString *report){
 @implementation NFViewportDiagControl
 -(void)probe:(UIButton *)sender {
   if(probeRequested||probeBusy||capturing||exporting)return;
-  NSString *r=[NSString stringWithFormat:@"NF Live Metal status\n%@\naccepted=%lu rejected=%lu presented=%lu missed=%lu\n%@",metalStatus,(unsigned long)metalAccepted,(unsigned long)metalRejected,(unsigned long)metalFrames,(unsigned long)metalMisses,lastMetalReport?:@"No scene validated yet"];
+  NSMutableString *r=[NSMutableString stringWithFormat:@"NF Live Metal V3 status\n%@\naccepted=%lu rejected=%lu submitted=%lu missed=%lu retained=%lu\nvisible_metal=%lu visible_fallback=%lu peak_metal=%lu peak_fallback=%lu\nzoom_metal_ticks=%lu zoom_fallback_ticks=%lu max_live_zoom=%.4f max_main_ms=%.4f\n",statusText(),(unsigned long)metalAccepted,(unsigned long)metalRejected,(unsigned long)metalFrames,(unsigned long)metalMisses,(unsigned long)metalRetained,(unsigned long)visibleMetal,(unsigned long)visibleFallback,(unsigned long)peakVisibleMetal,(unsigned long)peakVisibleFallback,(unsigned long)zoomMetalTicks,(unsigned long)zoomFallbackTicks,maxLiveZoom,maxMetalMainMs];
+  const char*reasons[]={"unknown","busy","gpu_error","zoom_limit","drawable_limit","geometry_outside","next_drawable","drawable_size","attachment","encoder","submit_error"};
+  for(unsigned i=0;i<sizeof(reasons)/sizeof(*reasons);i++)[r appendFormat:@"miss,%s,%lu\n",reasons[i],(unsigned long)metalMissReasons[i]];
+  for(CALayer*l in states.keyEnumerator.allObjects){
+    NFViewportState*s=[states objectForKey:l];if(!s.metalId)continue;
+    CALayer*p=s.liveLayer.presentationLayer;
+    [r appendFormat:@"layer,%llu,active=%d,rejected=%d,submitted=%lu,gpu_completed=%lu,misses=%lu,reused=%lu,max_zoom=%.4f,last_gpu_ms=%.4f,presentation=%d,opacity=%.3f\n",(unsigned long long)s.metalId,s.metalVisible,s.metalAttemptRejected,(unsigned long)s.liveFrames,(unsigned long)NFMetalCompletedFrames(s.liveScene),(unsigned long)s.liveMisses,(unsigned long)s.liveExact,s.maxZoom,NFMetalLastGPUTime(s.liveScene),p!=nil,p.opacity];
+  }
+  for(NSString*report in metalReports)[r appendFormat:@"\n%@\n",report];
   completeProbe(r);
 }
 -(void)toggle:(UIButton *)sender {
@@ -825,7 +872,7 @@ static void completeProbe(NSString *report){
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
   uint64_t summary[80];memcpy(summary,counts,sizeof(summary));
-  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport live Metal 1,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
+  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport live Metal 3,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
   [header appendFormat:@"# metal_accepted=%lu,rejected=%lu,presented=%lu,missed=%lu\n",(unsigned long)metalAccepted,(unsigned long)metalRejected,(unsigned long)metalFrames,(unsigned long)metalMisses];
