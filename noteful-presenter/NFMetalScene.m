@@ -426,7 +426,8 @@ static id<MTLDepthStencilState> ds(id<MTLDevice>d,MTLStencilDescriptor*f,MTLSten
 @implementation NFSceneGPU
 @end
 static NFSceneGPU*gpu(NSMutableString*r){
-  NFSceneGPU*g=[NFSceneGPU new];g.device=MTLCreateSystemDefaultDevice();if(!g.device)return nil;g.queue=[g.device newCommandQueue];g.samples=[g.device supportsTextureSampleCount:4]?4:1;
+  NFSceneGPU*g=[NFSceneGPU new];g.device=MTLCreateSystemDefaultDevice();if(!g.device)return nil;g.queue=[g.device newCommandQueue];g.samples=[g.device supportsTextureSampleCount:8]?8:[g.device supportsTextureSampleCount:4]?4:1;
+  [r appendFormat:@"selected_msaa=%lu\n",(unsigned long)g.samples];
   NSString*source=@"#include <metal_stdlib>\nusing namespace metal;\nstruct Out {float4 position [[position]];}; vertex Out v(uint i [[vertex_id]],const device float2*p [[buffer(0)]],constant float4&t [[buffer(1)]]){Out o;o.position=float4(p[i]*t.xy+t.zw,0,1);return o;}\nfragment float4 f(constant float4&c [[buffer(0)]]){return float4(c.rgb*c.a,c.a);}";
   NSError*err=nil;id<MTLLibrary>lib=[g.device newLibraryWithSource:source options:nil error:&err];if(!lib){[r appendFormat:@"scene_shader_error=%@\n",err.localizedDescription];return nil;}
   MTLRenderPipelineDescriptor*d=[MTLRenderPipelineDescriptor new];d.vertexFunction=[lib newFunctionWithName:@"v"];d.fragmentFunction=[lib newFunctionWithName:@"f"];d.rasterSampleCount=g.samples;d.stencilAttachmentPixelFormat=MTLPixelFormatStencil8;d.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;d.colorAttachments[0].writeMask=MTLColorWriteMaskNone;
@@ -520,18 +521,56 @@ NSString* NFMetalSceneProbePDF(NSData*pdf){
 @property(nonatomic) CGRect box;
 @property(nonatomic) double maxScale;
 @property(nonatomic) BOOL busy,failed;
+@property(nonatomic) NSUInteger failureReason;
+@property(nonatomic) double lastGpuMs;
+@property(nonatomic) NSUInteger completedFrames;
 @property(nonatomic,strong) id<MTLTexture> msaaTexture,stencilTexture;
 @end
 @implementation NFLiveScene
 @end
-static BOOL strictCompare(NSData*a,NSData*b,NSUInteger w,NSUInteger h,double *err,double *iou){
-  if(a.length!=w*h*4||b.length!=w*h*4)return NO;
-  const uint8_t*x=a.bytes,*y=b.bytes;double sum=0,ink=0;uint64_t both=0,either=0;
-  for(NSUInteger i=0;i<w*h;i++){unsigned d=0,p=0,q=0;for(unsigned j=0;j<3;j++){d+=abs((int)x[i*4+j]-(int)y[i*4+j]);p+=255-x[i*4+j];q+=255-y[i*4+j];}sum+=d;ink+=MAX(p,q);both+=p>96&&q>96;either+=p>96||q>96;}
+// Compare AA differences separately from actual missing/incorrect content.
+// The original strict test remains a fast path. The alternate test requires
+// all significant discrepancies to be near a reference edge, low local
+// integrated RGB error, and high binary shape overlap. It cannot pass merely
+// because a mostly white page has a low mean pixel error.
+static BOOL strictCompare(NSData*a,NSData*b,NSUInteger w,NSUInteger h,double *err,double *iou,NSMutableString*r){
+  if(a.length!=w*h*4||b.length!=w*h*4||!w||!h)return NO;
+  const uint8_t*x=a.bytes,*y=b.bytes;double sum=0,ink=0,interior=0,local=0,fgRef=0,fgGPU=0;uint64_t both=0,either=0;
+  for(NSUInteger v=0;v<h;v++)for(NSUInteger u=0;u<w;u++){
+    NSUInteger i=v*w+u;unsigned d=0,p=0,q=0;
+    for(unsigned j=0;j<3;j++){d+=abs((int)x[i*4+j]-(int)y[i*4+j]);p+=255-x[i*4+j];q+=255-y[i*4+j];}
+    sum+=d;ink+=MAX(p,q);fgRef+=q;fgGPU+=p;both+=p>96&&q>96;either+=p>96||q>96;
+    if(d>0){
+      BOOL edge=NO;
+      NSUInteger minx=u?u-1:0,maxx=MIN(w-1,u+1),miny=v?v-1:0,maxy=MIN(h-1,v+1);
+      // Reference-only edge mask: an erroneous extra stroke on blank paper
+      // cannot classify itself as an acceptable edge.
+      for(NSUInteger yy=miny;yy<=maxy&&!edge;yy++)for(NSUInteger xx=minx;xx<=maxx&&!edge;xx++){
+        NSUInteger k=(yy*w+xx)*4;
+        for(unsigned c=0;c<3;c++)if(abs((int)y[k+c]-(int)y[i*4+c])>12){edge=YES;break;}
+      }
+      if(!edge)interior+=d;
+    }
+  }
+  // Integrated color over 4x4 cells, at two offsets to avoid a cell-boundary
+  // artifact. This detects actual ink gain/loss or incorrect color despite
+  // slight subpixel coverage differences.
+  for(unsigned offset=0;offset<2;offset++){
+    double pass=0;
+    for(NSInteger yy=-(NSInteger)(offset*2);yy<(NSInteger)h;yy+=4)for(NSInteger xx=-(NSInteger)(offset*2);xx<(NSInteger)w;xx+=4){
+      int d[3]={0,0,0};
+      for(NSInteger v=MAX(0,yy);v<MIN((NSInteger)h,yy+4);v++)for(NSInteger u=MAX(0,xx);u<MIN((NSInteger)w,xx+4);u++){
+        NSUInteger k=((NSUInteger)v*w+(NSUInteger)u)*4;for(unsigned c=0;c<3;c++)d[c]+=(int)x[k+c]-(int)y[k+c];
+      }pass+=abs(d[0])+abs(d[1])+abs(d[2]);
+    }
+    local=fmax(local,pass);
+  }
   *err=ink?sum/ink:0;*iou=either?(double)both/either:1;
-  // Reject wrong colors, missing text and blank-output agreement. The error
-  // is normalized by foreground ink, not dominated by a white background.
-  return *err<=.035&&*iou>=.965&&ink>0;
+  double interiorError=ink?interior/ink:1,localError=ink?local/ink:1,massError=ink?fabs(fgGPU-fgRef)/ink:1;
+  BOOL exact=ink>0&&*err<=.035&&*iou>=.965;
+  BOOL edgeOnly=ink>0&&*err<=.10&&*iou>=.97&&interiorError<=.003&&localError<=.035&&massError<=.02;
+  [r appendFormat:@"fidelity_detail,%lux%lu,raw=%.6f,interior=%.6f,local_rgb=%.6f,ink_mass=%.6f,iou=%.6f,strict=%d,edge_only=%d\n",(unsigned long)w,(unsigned long)h,*err,interiorError,localError,massError,*iou,exact,edgeOnly];
+  return exact||edgeOnly;
 }
 id NFBuildLiveScene(NSData*pdf,CGImageRef nativeImage,double desiredScale,NSString**report){
   NSMutableString*r=[NSMutableString string];if(!pdf.length||pdf.length>32*1024*1024){if(report)*report=@"capture unavailable";return nil;}
@@ -546,13 +585,14 @@ id NFBuildLiveScene(NSData*pdf,CGImageRef nativeImage,double desiredScale,NSStri
     CGPDFDocumentRelease(doc);if(report)*report=[r copy];return nil;
   }
   NFSceneGPU*g=gpu(r);if(!g){CGPDFDocumentRelease(doc);if(report)*report=r;return nil;}
-  double maxScale=fmax(8,fmin(64,desiredScale*4)),tol=.035/maxScale;NSUInteger bytes=0;
+  double maxScale=fmax(128,desiredScale*4),tol=.035/maxScale;maxScale=fmin(256,maxScale);tol=.035/maxScale;NSUInteger bytes=0;
   for(NFSceneFill*f in s.fills){
     @autoreleasepool{NSMutableData*data=[NSMutableData data];Mesh m={.data=data,.tol=tol};CGPathApply(f.path,&m,elem);closeM(&m);
       if(m.bad||bytes+data.length>32*1024*1024){CGPDFDocumentRelease(doc);if(report)*report=@"mesh limit";return nil;}
       if(data.length){f.buffer=[g.device newBufferWithBytes:data.bytes length:data.length options:MTLResourceStorageModeShared];if(!f.buffer){CGPDFDocumentRelease(doc);if(report)*report=@"mesh allocation failed";return nil;}f.vertices=data.length/sizeof(vector_float2);bytes+=data.length;}
     }
   }
+  [r appendFormat:@"live_max_scale=%.2f mesh_bytes=%lu\n",maxScale,(unsigned long)bytes];
   // Validate both whole-page fit and a higher scale, using independent PDF
   // rasterization. Do not expose any partial scene.
   BOOL passed=YES;
@@ -561,7 +601,7 @@ id NFBuildLiveScene(NSData*pdf,CGImageRef nativeImage,double desiredScale,NSStri
       double k=(i?2600.0:1500.0)/MAX(box.size.width,box.size.height);
       NSUInteger w=MAX(1,(NSUInteger)ceil(box.size.width*k)),h=MAX(1,(NSUInteger)ceil(box.size.height*k));
       NSData*a=render(g,s,box,w,h,r),*b=cpu(s,page,box,w,h,YES);double error=1,iou=0;
-      BOOL ok=strictCompare(a,b,w,h,&error,&iou);
+      BOOL ok=strictCompare(a,b,w,h,&error,&iou,r);
       [r appendFormat:@"gate %lux%lu error %.6f iou %.6f pass %d\n",(unsigned long)w,(unsigned long)h,error,iou,ok];passed&=ok;
     }
   }
@@ -575,7 +615,7 @@ id NFBuildLiveScene(NSData*pdf,CGImageRef nativeImage,double desiredScale,NSStri
       if(c){
         CGContextSetRGBFillColor(c,1,1,1,1);CGContextFillRect(c,CGRectMake(0,0,w,h));
         CGContextDrawImage(c,CGRectMake(0,0,w,h),nativeImage);CGContextRelease(c);
-        NSData*a=render(g,s,box,w,h,r);double error=1,iou=0;BOOL ok=strictCompare(a,reference,w,h,&error,&iou);
+        NSData*a=render(g,s,box,w,h,r);double error=1,iou=0;BOOL ok=strictCompare(a,reference,w,h,&error,&iou,r);
         [r appendFormat:@"native bitmap gate %lux%lu error %.6f iou %.6f pass %d\n",(unsigned long)w,(unsigned long)h,error,iou,ok];passed&=ok;
       }else passed=NO;
     }else passed=NO;
@@ -594,27 +634,36 @@ CAMetalLayer *NFNewSceneLayer(id scene){
 // enlargement or native-tile wait in this path.
 BOOL NFPresentScene(id scene,CAMetalLayer*l,CGRect modelRect,CGRect captureRect,double sx,double sy,BOOL first){
   NFLiveScene*s=scene;NFSceneGPU*g=s.gpu;
-  if(!s||s.busy||s.failed||sx>s.maxScale||sy>s.maxScale)return NO;
+  if(!s)return NO;
+  s.failureReason=0;
+  if(s.busy){s.failureReason=1;return NO;}
+  if(s.failed){s.failureReason=2;return NO;}
+  if(sx>s.maxScale||sy>s.maxScale){s.failureReason=3;return NO;}
   NSUInteger w=(NSUInteger)ceil(modelRect.size.width*sx),h=(NSUInteger)ceil(modelRect.size.height*sy);
-  if(w<1||h<1||w>4096||h>4096||w*(double)h>8000000)return NO;
+  if(w<1||h<1||w>4096||h>4096||w*(double)h>8000000){s.failureReason=4;return NO;}
+  // Round upward, never downward: each drawable has at least one pixel
+  // per projected screen pixel, but tiny pinch changes no longer cause
+  // reallocation of MSAA/stencil/drawable storage.
+  NSUInteger bw=(w+31)&~(NSUInteger)31,bh=(h+31)&~(NSUInteger)31;
+  if(bw<=4096&&bh<=4096&&bw*(double)bh<=8000000){w=bw;h=bh;}
   CGRect page=CGRectMake(modelRect.origin.x-captureRect.origin.x+s.box.origin.x,
     s.box.origin.y+captureRect.size.height-(CGRectGetMaxY(modelRect)-captureRect.origin.y),
     modelRect.size.width,modelRect.size.height);
-  if(!CGRectContainsRect(CGRectInset(s.box,-.01,-.01),page))return NO;
-  l.drawableSize=CGSizeMake(w,h);
-  id<CAMetalDrawable>drawable=[l nextDrawable];if(!drawable)return NO;
+  if(!CGRectContainsRect(CGRectInset(s.box,-.01,-.01),page)){s.failureReason=5;return NO;}
+  if(!CGSizeEqualToSize(l.drawableSize,CGSizeMake(w,h)))l.drawableSize=CGSizeMake(w,h);
+  id<CAMetalDrawable>drawable=[l nextDrawable];if(!drawable){s.failureReason=6;return NO;}
   id<MTLTexture>out=drawable.texture;
-  if(out.width!=w||out.height!=h)return NO;
+  if(out.width!=w||out.height!=h){s.failureReason=7;return NO;}
   // Allocate only on size change; for Apple GPUs memoryless multisample and
   // stencil attachments live in tile memory and are discarded after resolve.
   if(s.stencilTexture.width!=w||s.stencilTexture.height!=h){s.stencilTexture=tex(g,MTLPixelFormatStencil8,w,h,g.samples,MTLStorageModeMemoryless);s.msaaTexture=g.samples>1?tex(g,MTLPixelFormatBGRA8Unorm,w,h,g.samples,MTLStorageModeMemoryless):nil;}
   id<MTLTexture>color=g.samples>1?s.msaaTexture:out;
   id<MTLTexture>st=s.stencilTexture;
-  if(!color||!st)return NO;
+  if(!color||!st){s.failureReason=8;return NO;}
   MTLRenderPassDescriptor*p=[MTLRenderPassDescriptor renderPassDescriptor];p.colorAttachments[0].texture=color;p.colorAttachments[0].loadAction=MTLLoadActionClear;p.colorAttachments[0].clearColor=MTLClearColorMake(1,1,1,1);
   p.colorAttachments[0].storeAction=g.samples>1?MTLStoreActionMultisampleResolve:MTLStoreActionStore;if(g.samples>1)p.colorAttachments[0].resolveTexture=out;
   p.stencilAttachment.texture=st;p.stencilAttachment.loadAction=MTLLoadActionClear;p.stencilAttachment.clearStencil=0;p.stencilAttachment.storeAction=MTLStoreActionDontCare;
-  id<MTLCommandBuffer>cmd=[g.queue commandBuffer];id<MTLRenderCommandEncoder>e=[cmd renderCommandEncoderWithDescriptor:p];if(!e)return NO;
+  id<MTLCommandBuffer>cmd=[g.queue commandBuffer];id<MTLRenderCommandEncoder>e=[cmd renderCommandEncoderWithDescriptor:p];if(!e){s.failureReason=9;return NO;}
   [e setCullMode:MTLCullModeNone];[e setFrontFacingWinding:MTLWindingCounterClockwise];[e setStencilReferenceValue:0];
   vector_float4 t={2/page.size.width,2/page.size.height,-1-2*page.origin.x/page.size.width,-1-2*page.origin.y/page.size.height},ident={1,1,0,0};
   const vector_float2 quad[]={{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};
@@ -626,10 +675,14 @@ BOOL NFPresentScene(id scene,CAMetalLayer*l,CGRect modelRect,CGRect captureRect,
     [e setRenderPipelineState:g.paint];[e setDepthStencilState:g.resolve];[e setVertexBytes:quad length:sizeof(quad) atIndex:0];[e setVertexBytes:&ident length:sizeof(ident) atIndex:1];[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
   }
   [e endEncoding];s.busy=YES;
-  [cmd addCompletedHandler:^(id<MTLCommandBuffer> b){BOOL failed=b.status==MTLCommandBufferStatusError;dispatch_async(dispatch_get_main_queue(),^{s.busy=NO;s.failed|=failed;});}];
+  [cmd addCompletedHandler:^(id<MTLCommandBuffer> b){BOOL failed=b.status==MTLCommandBufferStatusError;double ms=b.GPUEndTime>b.GPUStartTime?(b.GPUEndTime-b.GPUStartTime)*1000:0;dispatch_async(dispatch_get_main_queue(),^{s.busy=NO;s.failed|=failed;if(!failed){s.completedFrames++;s.lastGpuMs=ms;}});}];
   [cmd commit];[cmd waitUntilScheduled]; // CA transaction synchronization, not GPU completion.
-  if(cmd.status==MTLCommandBufferStatusError){s.busy=NO;return NO;}
+  if(cmd.status==MTLCommandBufferStatusError){s.busy=NO;s.failureReason=10;return NO;}
   l.frame=modelRect;[drawable present];return YES;
 }
 
 BOOL NFLiveSceneFailed(id scene){return ((NFLiveScene *)scene).failed;}
+
+NSUInteger NFMetalFailureReason(id scene){return ((NFLiveScene*)scene).failureReason;}
+NSUInteger NFMetalCompletedFrames(id scene){return ((NFLiveScene*)scene).completedFrames;}
+double NFMetalLastGPUTime(id scene){return ((NFLiveScene*)scene).lastGpuMs;}
