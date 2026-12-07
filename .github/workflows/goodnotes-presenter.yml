@@ -1,0 +1,25 @@
+name: Goodnotes Presenter 16x9
+on:
+  push:
+    branches: [goodnotes-presenter-build]
+    paths: ['goodnotes-presenter/Presenter16x9.c']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build iOS device dylib
+        run: |
+          mkdir -p out
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -dynamiclib -O2 -fPIC -Wall -Wextra -install_name @rpath/GNPresenter16x9.dylib -framework Foundation -framework UIKit -framework QuartzCore -lobjc -o out/GNPresenter16x9.dylib goodnotes-presenter/Presenter16x9.c
+          xcrun otool -l out/GNPresenter16x9.dylib
+          xcrun otool -L out/GNPresenter16x9.dylib
+          shasum -a 256 out/GNPresenter16x9.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Goodnotes-Presenter16x9
+          path: out/GNPresenter16x9.dylib
+          retention-days: 7
