@@ -2,7 +2,7 @@ name: Noteful Metal Vector Probe
 on:
   push:
     branches: [noteful-presenter-build]
-    paths: ['noteful-presenter/NFViewportMetalProbe.m', 'noteful-presenter/NFMetalPath.m', '.github/workflows/noteful-metal-probe.yml']
+    paths: ['noteful-presenter/NFViewportMetalProbe.m', 'noteful-presenter/NFMetalPath.m', 'noteful-presenter/NFMetalScene.m', '.github/workflows/noteful-metal-probe.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,11 +14,11 @@ jobs:
       - name: Compile iOS ARM64 native vector probe
         run: |
           mkdir -p out
-          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -dynamiclib -O2 -Wall -Wextra -Wno-deprecated-declarations -install_name @rpath/NFViewport.dylib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Metal -o out/NFViewport.dylib noteful-presenter/NFViewportMetalProbe.m noteful-presenter/NFMetalPath.m
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -dynamiclib -O2 -Wall -Wextra -Wno-deprecated-declarations -install_name @rpath/NFViewport.dylib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Metal -framework CoreText -o out/NFViewport.dylib noteful-presenter/NFViewportMetalProbe.m noteful-presenter/NFMetalScene.m
           xcrun otool -L out/NFViewport.dylib
           shasum -a 256 out/NFViewport.dylib
       - uses: actions/upload-artifact@v4
         with:
-          name: Noteful-Metal-Vector-Probe
+          name: Noteful-Metal-Scene-Probe
           path: out/NFViewport.dylib
           retention-days: 7
