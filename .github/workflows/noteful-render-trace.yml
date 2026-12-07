@@ -1,0 +1,24 @@
+name: Noteful Renderer Trace
+on:
+  push:
+    branches: [noteful-presenter-build]
+    paths: ['noteful-presenter/NFRenderTrace.m', '.github/workflows/noteful-render-trace.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile opt-in diagnostic for iOS ARM64
+        run: |
+          mkdir -p out
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -dynamiclib -O2 -Wall -Wextra -Wno-deprecated-declarations -install_name @rpath/NFRenderTrace.dylib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -o out/NFRenderTrace.dylib noteful-presenter/NFRenderTrace.m
+          xcrun otool -L out/NFRenderTrace.dylib
+          shasum -a 256 out/NFRenderTrace.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Noteful-Renderer-Trace
+          path: out/NFRenderTrace.dylib
+          retention-days: 7
