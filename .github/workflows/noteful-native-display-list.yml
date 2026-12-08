@@ -27,6 +27,14 @@ jobs:
             -o /tmp/nf-display-list-test
           set -o pipefail
           /tmp/nf-display-list-test | tee out/cg-display-list-test.txt
+      - name: Measure full-size recording replay
+        run: |
+          xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -framework Foundation -framework CoreGraphics -framework QuartzCore \
+            noteful-presenter/NFNativeDisplayList.m noteful-presenter/tests/NativeDisplayListBenchmark.m \
+            -o /tmp/nf-display-list-benchmark
+          set -o pipefail
+          /tmp/nf-display-list-benchmark | tee out/cg-display-list-benchmark.txt
       - name: Compile the recording for iOS ARM64
         run: |
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
