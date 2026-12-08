@@ -37,6 +37,21 @@ jobs:
             -o /tmp/nf-display-list-benchmark
           set -o pipefail
           /tmp/nf-display-list-benchmark | tee out/cg-display-list-benchmark.txt
+      - name: Exercise drawable presentation through the hosted window server
+        run: |
+          xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -framework AppKit -framework CoreGraphics -framework QuartzCore -framework Metal \
+            noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m \
+            noteful-presenter/NFDrawablePresenter.m noteful-presenter/tests/DrawablePresentationTest.m \
+            -o /tmp/nf-drawable-presentation
+          status=0
+          /tmp/nf-drawable-presentation > out/drawable-presentation.txt 2>&1 || status=$?
+          cat out/drawable-presentation.txt
+          if [[ $status == 77 ]]; then
+            echo 'Hosted run could not observe a display presentation' | tee -a out/drawable-presentation.txt
+          else
+            exit "$status"
+          fi
       - name: Compile the recording for iOS ARM64
         run: |
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \

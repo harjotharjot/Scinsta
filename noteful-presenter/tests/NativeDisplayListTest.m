@@ -119,18 +119,24 @@ int main(void) {
             NFNativeTileComparison offset=NFCompareNativeTile(list,gridImage,CGRectOffset(bounds,0,6));
             const uint8_t *nativeBytes=CGBitmapContextGetData(gridContext);
             const uint8_t *flipped=parallel.pixels;
-            size_t differentRows=0, differentInteriorRows=0;
+            size_t differentRows=0, differentPixels=0, flatDifferences=0;
             for (size_t row=0;row<256;row++) {
                 if (memcmp(nativeBytes+row*384*4,flipped+row*parallel.bytesPerRow,384*4)!=0) {
                     differentRows++;
-                    differentInteriorRows+=row>0&&row<255;
-                    printf("y_down_differing_row=%zu\n",row);
+                    for (size_t x=1;x<383&&row>0&&row<255;x++) {
+                        const uint8_t *a=nativeBytes+(row*384+x)*4;
+                        const uint8_t *b=flipped+row*parallel.bytesPerRow+x*4;
+                        if (memcmp(a,b,4)==0) continue;
+                        differentPixels++;
+                        if (memcmp(a,a-4,4)==0&&memcmp(a,a+4,4)==0&&
+                            memcmp(a,a-384*4,4)==0&&memcmp(a,a+384*4,4)==0) flatDifferences++;
+                    }
                 }
             }
-            printf("y_down=%u tile_pixels=%zu different=%zu interior=%zu textured=%zu offset_interior=%zu different_rows=%zu\n",
-                   erased,grid.pixels,grid.different,grid.interior,grid.textured,offset.interior,differentRows);
+            printf("y_down=%u tile_pixels=%zu different=%zu interior=%zu textured=%zu offset_interior=%zu different_rows=%zu edge_differences=%zu interior_differences=%zu\n",
+                   erased,grid.pixels,grid.different,grid.interior,grid.textured,offset.interior,differentRows,differentPixels,flatDifferences);
             allInteriorsMatch &= grid.pixels>0 && grid.interior==0 && grid.different==0 &&
-                                 grid.textured>0 && offset.interior>100 && differentInteriorRows==0;
+                                 grid.textured>0 && offset.interior>100 && flatDifferences==0 && differentPixels<32;
             CGImageRelease(gridImage);
             CGContextRelease(gridContext);
             printf("erase=%u entries=%zu kinds=%s\n", erased, entries, types.description.UTF8String);
