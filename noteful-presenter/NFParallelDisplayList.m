@@ -1,10 +1,12 @@
 #import "NFParallelDisplayList.h"
 #import <math.h>
+#import <string.h>
 
 @interface NFDisplayBand : NSObject
 @property(nonatomic,strong) NFNativeDisplayList *list;
 @property(nonatomic,assign) CGContextRef context;
-@property(nonatomic) size_t bottom;
+@property(nonatomic,strong) NSMutableData *storage;
+@property(nonatomic) size_t bottom, top, rows, contentOffset;
 @end
 
 @implementation NFDisplayBand
@@ -26,8 +28,9 @@
     if (!(self=[super init]) || !width || !height || width>8192 || height>8192 ||
         !count || count>8 || count>height || width*height>16*1024*1024) return nil;
 
-    // Separate contexts write to disjoint rows in a persistent pixel buffer.
-    // Align the row layout for the public Metal buffer-to-texture blit API.
+    // Render a small margin around each band so edge antialiasing has
+    // adjacent pixels even where the destination is sliced.
+    const size_t margin=8;
     _width=width;
     _height=height;
     _bytesPerRow=(width*4+255)&~(size_t)255;
@@ -42,14 +45,21 @@
         if (!list.entryCount || [unique containsObject:list]) break;
         [unique addObject:list];
         size_t top=height*i/count, end=height*(i+1)/count;
-        uint8_t *buffer=(uint8_t *)_storage.mutableBytes+top*_bytesPerRow;
-        CGContextRef context=CGBitmapContextCreate(buffer,width,end-top,8,_bytesPerRow,colorSpace,
+        size_t paddedTop=top>margin?top-margin:0;
+        size_t paddedEnd=MIN(height,end+margin);
+        NSMutableData *storage=[NSMutableData dataWithLength:_bytesPerRow*(paddedEnd-paddedTop)];
+        CGContextRef context=CGBitmapContextCreate(storage.mutableBytes,width,paddedEnd-paddedTop,
+                                                   8,_bytesPerRow,colorSpace,
                                                    kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
         if (!context) break;
         NFDisplayBand *band=[NFDisplayBand new];
         band.list=list;
         band.context=context;
-        band.bottom=height-end;
+        band.storage=storage;
+        band.bottom=height-paddedEnd;
+        band.top=top;
+        band.rows=end-top;
+        band.contentOffset=(top-paddedTop)*_bytesPerRow;
         [bands addObject:band];
     }
     CGColorSpaceRelease(colorSpace);
@@ -77,6 +87,7 @@
 
     CGFloat scaleX=_width/viewport.size.width, scaleY=_height/viewport.size.height;
     if (!isfinite(scaleX) || !isfinite(scaleY)) return NO;
+    uint8_t *destination=_storage.mutableBytes;
     dispatch_apply(_bands.count,_workers,^(size_t i){
         NFDisplayBand *band=self->_bands[i];
         CGContextRef context=band.context;
@@ -87,6 +98,9 @@
         CGContextTranslateCTM(context,-viewport.origin.x,-viewport.origin.y);
         [band.list drawInContext:context];
         CGContextRestoreGState(context);
+        const uint8_t *bandPixels=band.storage.bytes;
+        memcpy(destination+band.top*self->_bytesPerRow,
+               bandPixels+band.contentOffset,band.rows*self->_bytesPerRow);
     });
     return YES;
 }
