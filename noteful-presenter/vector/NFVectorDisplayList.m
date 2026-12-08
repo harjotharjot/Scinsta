@@ -15,8 +15,11 @@ typedef struct {
     const void *(*mask)(const void *);
     const void *(*clipStack)(const void *);
     bool (*infiniteClip)(const void *);
-    CGRect (*clipRect)(const void *);
-    unsigned pathType, normalMode, evenOddMode, normalBlend, multiplyBlend;
+    CGRect (*clipBounds)(const void *);
+    size_t (*clipCount)(const void *);
+    const void *(*clipAt)(const void *,size_t);
+    unsigned (*clipType)(const void *);
+    unsigned pathType, normalMode, evenOddMode, normalBlend, multiplyBlend,rectClipType;
     BOOL pathInRecordingSpace,verified;
 } NFEntryAPI;
 
@@ -61,7 +64,10 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
     NF_ENTRY(mask,"CGDisplayListEntryStateGetSoftMask");
     NF_ENTRY(clipStack,"CGDisplayListEntryStateGetClipStack");
     NF_ENTRY(infiniteClip,"CGClipStackIsInfinite");
-    NF_ENTRY(clipRect,"CGClipStackGetRect");
+    NF_ENTRY(clipBounds,"CGClipStackGetBounds");
+    NF_ENTRY(clipCount,"CGClipStackGetCount");
+    NF_ENTRY(clipAt,"CGClipStackGetClipAtIndex");
+    NF_ENTRY(clipType,"CGClipGetType");
 #undef NF_ENTRY
     if (missing.count) {
         *reason=[NSString stringWithFormat:@"Unavailable Core Graphics symbols %@",[missing componentsJoinedByString:@", "]];
@@ -128,19 +134,25 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
         if (visit==0) {
             verified.normalMode=api.mode(entry);
             verified.normalBlend=api.blend(entry);
-            valid=(!stack||api.infiniteClip(stack)||rectNear(api.clipRect(stack),page))&&fabs(api.alpha(entry)-1)<.001;
+            valid=(!stack||api.infiniteClip(stack)||rectNear(api.clipBounds(stack),page))&&fabs(api.alpha(entry)-1)<.001;
         } else if (visit==1) {
             verified.evenOddMode=api.mode(entry);
             verified.multiplyBlend=api.blend(entry);
-            valid=stack&&!api.infiniteClip(stack)&&rectNear(api.clipRect(stack),clip)&&
+            const void *rectClip=stack&&api.clipCount(stack)==1?api.clipAt(stack,0):NULL;
+            if (rectClip) verified.rectClipType=api.clipType(rectClip);
+            valid=rectClip&&!api.infiniteClip(stack)&&rectNear(api.clipBounds(stack),clip)&&
                 fabs(api.alpha(entry)-.625)<.001&&fabs(CGColorGetAlpha(color)-.8)<.001;
         } else {
-            valid=stack&&!api.infiniteClip(stack)&&!finiteRect(api.clipRect(stack));
+            const void *curved=stack&&api.clipCount(stack)==1?api.clipAt(stack,0):NULL;
+            valid=curved&&!api.infiniteClip(stack)&&api.clipType(curved)!=verified.rectClipType;
         }
         if (!valid) {
-            CGRect sampled=stack?api.clipRect(stack):CGRectNull;
-            failure=[NSString stringWithFormat:@"Geometry probe entry %u has alpha %g, color alpha %g and clip (%g,%g,%g,%g)",
-                visit,api.alpha(entry),CGColorGetAlpha(color),sampled.origin.x,sampled.origin.y,sampled.size.width,sampled.size.height];
+            CGRect sampled=stack?api.clipBounds(stack):CGRectNull;
+            size_t clips=stack?api.clipCount(stack):0;
+            const void *first=clips?api.clipAt(stack,0):NULL;
+            failure=[NSString stringWithFormat:@"Geometry probe entry %u has alpha %g, color alpha %g, %zu clips, first type %u, bounds (%g,%g,%g,%g)",
+                visit,api.alpha(entry),CGColorGetAlpha(color),clips,first?api.clipType(first):0,
+                sampled.origin.x,sampled.origin.y,sampled.size.width,sampled.size.height];
             *stop=true;
         }
     }];
@@ -182,8 +194,17 @@ NSArray<NFVectorPaint *> *NFImportVectorDisplayList(NFNativeDisplayList *list,CG
         CGRect clip=bounds;
         const void *stack=api.clipStack(entry);
         if (stack&&!api.infiniteClip(stack)) {
-            CGRect recorded=api.clipRect(stack);
-            if (!finiteRect(recorded)) {failure=@"The recording requires nonrectangular clipping";*stop=true;return;}
+            size_t count=api.clipCount(stack);
+            CGRect recorded=api.clipBounds(stack);
+            if (!count||count>64||!finiteRect(recorded)) {
+                failure=@"The recording has unsupported clip state";*stop=true;return;
+            }
+            for (size_t i=0;i<count;i++) {
+                const void *shape=api.clipAt(stack,i);
+                if (!shape||api.clipType(shape)!=api.rectClipType) {
+                    failure=@"The recording requires nonrectangular clipping";*stop=true;return;
+                }
+            }
             clip=CGRectIntersection(clip,recorded);
         }
         if (CGRectIsEmpty(clip)) return;
