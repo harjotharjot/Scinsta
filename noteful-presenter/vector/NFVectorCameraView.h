@@ -2,13 +2,22 @@
 #import <MetalKit/MetalKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
+typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
+    NFVectorFrameSkipPDFBusy,
+    NFVectorFrameSkipDrawableUnavailable,
+    NFVectorFrameSkipEncodingFailed,
+    NFVectorFrameSkipSupersededRevision,
+};
+
 @interface NFVectorCameraView : MTKView
 @property(nonatomic,readonly,strong,nullable) NFIndependentPage *page;
 @property(nonatomic,readonly) uint64_t revision;
 // Updated on the main thread. Older builds and duplicate revisions are ignored.
 - (BOOL)installPage:(nullable NFIndependentPage *)page revision:(uint64_t)revision;
 @property(nonatomic) CGRect viewport;
-@property(nonatomic,copy,nullable) void (^didPresentFrame)(CFTimeInterval timestamp);
+@property(nonatomic,copy,nullable) void (^didPresentFrame)(uint64_t revision,
+    CFTimeInterval cameraTime,CFTimeInterval presentedTime);
 @property(nonatomic,copy,nullable) void (^didCompleteFrame)(BOOL successful);
+@property(nonatomic,copy,nullable) void (^didSkipFrame)(NFVectorFrameSkip reason);
 @end
 NS_ASSUME_NONNULL_END

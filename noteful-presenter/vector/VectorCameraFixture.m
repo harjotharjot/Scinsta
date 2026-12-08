@@ -10,7 +10,10 @@
     CADisplayLink *_link;
     CFTimeInterval _start;
     NSMutableArray<NSNumber *> *_presentations;
+    NSMutableArray<NSNumber *> *_cameraAges;
+    NSMutableDictionary<NSNumber *,NSNumber *> *_shownByRevision;
     NSUInteger _zeroTimestamps,_completedFrames,_failedCommands,_revisionChanges;
+    NSUInteger _skips[NFVectorFrameSkipSupersededRevision+1];
     NFIndependentPage *_original,*_edited,*_erased;
     BOOL _staleRevisionRejected;
 }
@@ -104,18 +107,28 @@ static CGPDFDocumentRef fixturePDF(void) {
     }
 
     _presentations=[NSMutableArray array];
+    _cameraAges=[NSMutableArray array];
+    _shownByRevision=[NSMutableDictionary dictionary];
     __weak NFVectorFixtureApp *weakSelf=self;
-    _view.didPresentFrame=^(CFTimeInterval time) {
+    _view.didPresentFrame=^(uint64_t revision,CFTimeInterval cameraTime,CFTimeInterval time) {
         NFVectorFixtureApp *s=weakSelf;
         if (!s) return;
-        if (time>0) [s->_presentations addObject:@(time)];
-        else s->_zeroTimestamps++;
+        if (time>0) {
+            [s->_presentations addObject:@(time)];
+            if (time>=cameraTime) [s->_cameraAges addObject:@((time-cameraTime)*1000)];
+            NSNumber *key=@(revision);
+            s->_shownByRevision[key]=@(s->_shownByRevision[key].unsignedIntegerValue+1);
+        } else s->_zeroTimestamps++;
     };
     _view.didCompleteFrame=^(BOOL success) {
         NFVectorFixtureApp *s=weakSelf;
         if (!s) return;
         if (success) s->_completedFrames++;
         else s->_failedCommands++;
+    };
+    _view.didSkipFrame=^(NFVectorFrameSkip reason) {
+        NFVectorFixtureApp *s=weakSelf;
+        if (s && reason<=NFVectorFrameSkipSupersededRevision) s->_skips[reason]++;
     };
     _link=[CADisplayLink displayLinkWithTarget:self selector:@selector(moveCamera:)];
     _link.preferredFramesPerSecond=60;
@@ -132,13 +145,38 @@ static CGPDFDocumentRef fixturePDF(void) {
         _view.paused=YES;
         _view.didPresentFrame=nil;
         _view.didCompleteFrame=nil;
+        _view.didSkipFrame=nil;
+        [_presentations sortUsingSelector:@selector(compare:)];
         NSTimeInterval span=_presentations.lastObject.doubleValue-_presentations.firstObject.doubleValue;
         NSMutableDictionary *report=[@{@"scene":@YES,@"shown":@(_presentations.count),
               @"zero_timestamps":@(_zeroTimestamps),@"completed_gpu_commands":@(_completedFrames),
               @"failed_gpu_commands":@(_failedCommands),@"geometry_bytes":@(_view.page.residentGeometryBytes),
               @"revision_changes":@(_revisionChanges),@"revision":@(_view.revision),
-              @"stale_revision_rejected":@(_staleRevisionRejected),@"raster_pdf":@(_view.page.requiresPDFRasterization)} mutableCopy];
-        if (span>0) report[@"presented_fps"]=@((_presentations.count-1)/span);
+              @"stale_revision_rejected":@(_staleRevisionRejected),@"raster_pdf":@(_view.page.requiresPDFRasterization),
+              @"display_timestamps_available":@(_presentations.count>0),
+              @"skipped":@{@"pdf_busy":@(_skips[NFVectorFrameSkipPDFBusy]),
+                            @"drawable_unavailable":@(_skips[NFVectorFrameSkipDrawableUnavailable]),
+                            @"encoding_failed":@(_skips[NFVectorFrameSkipEncodingFailed]),
+                            @"superseded_revision":@(_skips[NFVectorFrameSkipSupersededRevision])}} mutableCopy];
+        if (span>0) {
+            double maximumGap=0;
+            NSUInteger misses=0;
+            for (NSUInteger i=1;i<_presentations.count;i++) {
+                double gap=(_presentations[i].doubleValue-_presentations[i-1].doubleValue)*1000;
+                maximumGap=fmax(maximumGap,gap);
+                misses+=gap>17.7;
+            }
+            report[@"presented_fps"]=@((_presentations.count-1)/span);
+            report[@"maximum_display_gap_ms"]=@(maximumGap);
+            report[@"display_gaps_over_17_7ms"]=@(misses);
+        }
+        if (_cameraAges.count) {
+            [_cameraAges sortUsingSelector:@selector(compare:)];
+            report[@"camera_age_at_presentation_p95_ms"]=_cameraAges[(_cameraAges.count-1)*95/100];
+            NSMutableDictionary *breakdown=[NSMutableDictionary dictionary];
+            for (NSNumber *revision in _shownByRevision) breakdown[revision.stringValue]=_shownByRevision[revision];
+            report[@"displayed_revisions"]=breakdown;
+        }
         [self writeReport:report];
         return;
     }
