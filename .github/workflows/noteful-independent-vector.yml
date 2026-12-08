@@ -69,7 +69,7 @@ jobs:
             -o "$RUNNER_TEMP/NFVectorScene.o"
           xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
-            -framework UIKit -framework Foundation -framework CoreGraphics -framework Metal -framework MetalKit \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework Metal -framework MetalKit -framework QuartzCore \
             "$vec/NFVectorCameraView.m" "$vec/VectorCameraFixture.m" "$RUNNER_TEMP/NFVectorScene.o" \
             -lc++ -o "$app/NFVectorCamera"
           codesign --force --sign - "$app"
