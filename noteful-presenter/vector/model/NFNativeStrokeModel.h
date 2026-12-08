@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 
+NS_ASSUME_NONNULL_BEGIN
+
 // Read-only, build-specific bridge. Call on the native page render queue
 // with owned snapshots. Never use these values as a visibility decision.
 @interface NFNativeStroke : NSObject
@@ -24,4 +26,6 @@
 // pageRep and layersRep must be retained native PageRep and DrawingLayersRep
 // snapshots, obtained under their existing native synchronization contract.
 // No automatic hooking, document writes, or visibility changes.
-FOUNDATION_EXPORT NFNativePageGeometry * _Nullable NFReadNativePageGeometry(void *pageRep, void *layersRep, NSString **reason);
+FOUNDATION_EXPORT NFNativePageGeometry * _Nullable NFReadNativePageGeometry(void *pageRep, void *layersRep, NSString * _Nullable * _Nullable reason);
+
+NS_ASSUME_NONNULL_END
