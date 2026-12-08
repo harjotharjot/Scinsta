@@ -80,13 +80,23 @@ jobs:
               },stream)
           PY
           vec=noteful-presenter/vector
-          xcrun --sdk iphonesimulator clang++ -std=c++17 -arch arm64 -mios-simulator-version-min=16.4 \
-            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$vec/NFVectorScene.mm" \
-            -o "$RUNNER_TEMP/NFVectorScene.o"
+          for file in "$vec/NFIndependentPage.m" noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
+            xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=16.4 \
+              -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$file" \
+              -o "$RUNNER_TEMP/$(basename "$file" .m).o"
+          done
+          for file in "$vec/NFVectorScene.mm" "$vec/NFVectorPDF.mm"; do
+            xcrun --sdk iphonesimulator clang++ -std=c++17 -arch arm64 -mios-simulator-version-min=16.4 \
+              -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$file" \
+              -o "$RUNNER_TEMP/$(basename "$file" .mm).o"
+          done
           xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
-            -framework UIKit -framework Foundation -framework CoreGraphics -framework Metal -framework MetalKit -framework QuartzCore \
-            "$vec/NFVectorCameraView.m" "$vec/VectorCameraFixture.m" "$RUNNER_TEMP/NFVectorScene.o" \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText \
+            -framework Metal -framework MetalKit -framework QuartzCore \
+            "$vec/NFVectorCameraView.m" "$vec/VectorCameraFixture.m" \
+            "$RUNNER_TEMP/NFVectorScene.o" "$RUNNER_TEMP/NFVectorPDF.o" "$RUNNER_TEMP/NFIndependentPage.o" \
+            "$RUNNER_TEMP/NFNativeDisplayList.o" "$RUNNER_TEMP/NFParallelDisplayList.o" \
             -lc++ -o "$app/NFVectorCamera"
           codesign --force --sign - "$app"
       - name: Drive camera reversals and record presented drawables
@@ -112,7 +122,7 @@ jobs:
           done
           cat results/VectorCameraResults.json
           xcrun simctl io "$device" screenshot results/vector-camera.png
-          python3 -c 'import json; r=json.load(open("results/VectorCameraResults.json")); assert r["scene"] and r["completed_gpu_commands"]>0 and r["failed_gpu_commands"]==0, r'
+          python3 -c 'import json; r=json.load(open("results/VectorCameraResults.json")); assert r["scene"] and r["completed_gpu_commands"]>0 and r["failed_gpu_commands"]==0 and r["revision"]==4 and r["revision_changes"]==3 and r["stale_revision_rejected"] and r["raster_pdf"], r'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

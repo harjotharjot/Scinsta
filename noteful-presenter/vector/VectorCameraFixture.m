@@ -10,7 +10,9 @@
     CADisplayLink *_link;
     CFTimeInterval _start;
     NSMutableArray<NSNumber *> *_presentations;
-    NSUInteger _zeroTimestamps,_completedFrames,_failedCommands;
+    NSUInteger _zeroTimestamps,_completedFrames,_failedCommands,_revisionChanges;
+    NFIndependentPage *_original,*_edited,*_erased;
+    BOOL _staleRevisionRejected;
 }
 
 static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
@@ -18,6 +20,29 @@ static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
     CGColorRef result=CGColorCreate(color,(CGFloat[]){r,g,b,a});
     CGColorSpaceRelease(color);
     return result;
+}
+
+static CGPDFDocumentRef fixturePDF(void) {
+    NSMutableData *contents=[NSMutableData data];
+    CGDataConsumerRef consumer=CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)contents);
+    CGRect box=CGRectMake(0,0,840,1050);
+    CGContextRef context=CGPDFContextCreate(consumer,&box,NULL);
+    CGPDFContextBeginPage(context,NULL);
+    // The PDF contains a translucent multiply group. The page compiler
+    // exercises system PDF rendering with independent ink above it.
+    CGContextSetRGBFillColor(context,.7,.87,.90,1);
+    CGContextFillRect(context,CGRectMake(16,80,780,310));
+    CGContextSetBlendMode(context,kCGBlendModeMultiply);
+    CGContextSetRGBFillColor(context,.9,.55,.67,.61);
+    CGContextFillEllipseInRect(context,CGRectMake(175,104,510,180));
+    CGPDFContextEndPage(context);
+    CGPDFContextClose(context);
+    CGContextRelease(context);
+    CGDataConsumerRelease(consumer);
+    CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)contents);
+    CGPDFDocumentRef doc=CGPDFDocumentCreateWithProvider(provider);
+    CGDataProviderRelease(provider);
+    return doc;
 }
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
@@ -53,10 +78,27 @@ static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
     }
     CGColorRef background=fixtureColor(.99,.97,.92,1);
     NSError *error=nil;
-    _view.vectorScene=[[NFVectorScene alloc] initWithDevice:_view.device paints:paints
-                                                 background:background error:&error];
+    CGPDFDocumentRef document=fixturePDF();
+    CGPDFPageRef pdf=CGPDFDocumentGetPage(document,1);
+    CGRect modelBounds=CGRectMake(0,0,840,1050);
+    _original=[[NFIndependentPage alloc] initWithDevice:_view.device bounds:modelBounds
+                                                 paper:background PDFPage:pdf ink:paints error:&error];
+    _erased=[[NFIndependentPage alloc] initWithDevice:_view.device bounds:modelBounds
+                                               paper:background PDFPage:pdf
+                                                 ink:[paints subarrayWithRange:NSMakeRange(120,paints.count-120)]
+                                               error:&error];
+    CGPathRef newInk=CGPathCreateWithEllipseInRect(CGRectMake(384,494,34,20),NULL);
+    CGColorRef purple=fixtureColor(.49,.16,.67,1);
+    NFVectorPaint *added=[[NFVectorPaint alloc] initWithOutline:newInk color:purple clip:CGRectNull
+                                                     evenOdd:NO blend:NFVectorBlendNormal];
+    CGColorRelease(purple);
+    CGPathRelease(newInk);
+    _edited=[[NFIndependentPage alloc] initWithDevice:_view.device bounds:modelBounds
+                                               paper:background PDFPage:pdf
+                                                 ink:[paints arrayByAddingObject:added] error:&error];
+    CGPDFDocumentRelease(document);
     CGColorRelease(background);
-    if (!_view.vectorScene) {
+    if (!_original || !_edited || !_erased || ![_view installPage:_original revision:1]) {
         [self writeReport:@{@"scene":@NO,@"reason":error.localizedDescription?:@"Scene compilation failed"}];
         return YES;
     }
@@ -93,10 +135,20 @@ static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
         NSTimeInterval span=_presentations.lastObject.doubleValue-_presentations.firstObject.doubleValue;
         NSMutableDictionary *report=[@{@"scene":@YES,@"shown":@(_presentations.count),
               @"zero_timestamps":@(_zeroTimestamps),@"completed_gpu_commands":@(_completedFrames),
-              @"failed_gpu_commands":@(_failedCommands),@"geometry_bytes":@(_view.vectorScene.residentGeometryBytes)} mutableCopy];
+              @"failed_gpu_commands":@(_failedCommands),@"geometry_bytes":@(_view.page.residentGeometryBytes),
+              @"revision_changes":@(_revisionChanges),@"revision":@(_view.revision),
+              @"stale_revision_rejected":@(_staleRevisionRejected),@"raster_pdf":@(_view.page.requiresPDFRasterization)} mutableCopy];
         if (span>0) report[@"presented_fps"]=@((_presentations.count-1)/span);
         [self writeReport:report];
         return;
+    }
+    if (elapsed>2.80 && _view.revision==3) {
+        _staleRevisionRejected=![_view installPage:_edited revision:2];
+        _revisionChanges+=[_view installPage:_original revision:4]; // Undo restores the earlier content.
+    } else if (elapsed>1.65 && _view.revision==2) {
+        _revisionChanges+=[_view installPage:_erased revision:3];
+    } else if (elapsed>.85 && _view.revision==1) {
+        _revisionChanges+=[_view installPage:_edited revision:2];
     }
     // Changes in magnitude and direction approximate rapid multi-gesture input.
     double zoom=fmax(.9,1.4+2.3*pow(fabs(sin(elapsed*4.2)),3)+

@@ -7,6 +7,8 @@
 
 @implementation NFVectorCameraView {
     id<MTLCommandQueue> _queue;
+    dispatch_queue_t _preparePDF;
+    BOOL _preparing;
     CGRect _pinchStart;
     CGPoint _modelAnchor;
 }
@@ -15,9 +17,11 @@
     if (!(self=[super initWithFrame:frame device:device])) return nil;
     _queue=[self.device newCommandQueue];
     if (!_queue) return nil;
+    _preparePDF=dispatch_queue_create("noteful.independent-pdf-frame",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
     _viewport=CGRectMake(0,0,frame.size.width,frame.size.height);
     self.colorPixelFormat=MTLPixelFormatBGRA8Unorm;
-    self.framebufferOnly=YES;
+    self.framebufferOnly=NO;
     self.preferredFramesPerSecond=60;
     self.enableSetNeedsDisplay=NO;
     self.delegate=self;
@@ -51,14 +55,14 @@
     (void)size;
 }
 
-- (void)drawInMTKView:(MTKView *)view {
-    NFVectorScene *scene=self.vectorScene;
-    CGRect camera=self.viewport;
-    if (!scene || CGRectIsEmpty(camera)) return;
-    id<CAMetalDrawable> frame=view.currentDrawable;
-    if (!frame) return;
-    id<MTLCommandBuffer> commands=[_queue commandBuffer];
-    if (![scene encodeViewport:camera texture:frame.texture commandBuffer:commands]) return;
+- (BOOL)installPage:(NFIndependentPage *)page revision:(uint64_t)revision {
+    if (!NSThread.isMainThread||revision<=_revision) return NO;
+    _page=page;
+    _revision=revision;
+    return YES;
+}
+
+- (void)submit:(id<MTLCommandBuffer>)commands drawable:(id<CAMetalDrawable>)frame {
     void (^completed)(BOOL)=self.didCompleteFrame;
     if (completed) {
         [commands addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
@@ -77,5 +81,32 @@
 #endif
     [commands presentDrawable:frame];
     [commands commit];
+}
+
+- (void)drawInMTKView:(MTKView *)view {
+    NFIndependentPage *page=self.page;
+    CGRect camera=self.viewport;
+    if (!page || _preparing || CGRectIsEmpty(camera)) return;
+    id<CAMetalDrawable> frame=view.currentDrawable;
+    if (!frame) return;
+    id<MTLCommandBuffer> commands=[_queue commandBuffer];
+    if (!page.requiresPDFRasterization) {
+        if ([page encodeViewport:camera texture:frame.texture commandBuffer:commands])
+            [self submit:commands drawable:frame];
+        return;
+    }
+
+    // Keep PDF preparation off the gesture thread. PDF and ink in the
+    // prepared frame use the same pose and are submitted as one drawable.
+    _preparing=YES;
+    uint64_t revision=self.revision;
+    dispatch_async(_preparePDF,^{
+        BOOL ready=[page encodeViewport:camera texture:frame.texture commandBuffer:commands];
+        dispatch_async(dispatch_get_main_queue(),^{
+            self->_preparing=NO;
+            if (ready && self.revision==revision) [self submit:commands drawable:frame];
+            else if (ready) [commands commit]; // Release GPU storage without presenting an old revision.
+        });
+    });
 }
 @end
