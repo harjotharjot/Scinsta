@@ -14,6 +14,7 @@
 @end
 
 @interface NFVectorCameraView () <MTKViewDelegate>
+- (void)requestLatestPDF;
 @end
 
 @implementation NFVectorCameraView {
@@ -25,6 +26,10 @@
     NSMutableArray<NFPreparedCameraFrame *> *_workingFrames;
     NFPreparedCameraFrame *_readyFrame;
     uint64_t _nextSequence,_newestReadySequence;
+    uint64_t _requestedRevision;
+    CGRect _requestedCamera;
+    CGSize _requestedSize;
+    CFTimeInterval _requestedAt;
     CGRect _pinchStart;
     CGPoint _modelAnchor;
     CGRect _viewport;
@@ -60,6 +65,7 @@
         !isfinite(viewport.size.width)||!isfinite(viewport.size.height)) return;
     _viewport=viewport;
     _cameraTime=CACurrentMediaTime();
+    [self requestLatestPDF];
 }
 
 - (void)pinch:(UIPinchGestureRecognizer *)gesture {
@@ -86,6 +92,7 @@
     (void)size;
     _readyFrame.inUse=NO;
     _readyFrame=nil;
+    _requestedRevision=0;
 }
 
 - (BOOL)installPage:(NFIndependentPage *)page revision:(uint64_t)revision {
@@ -94,6 +101,7 @@
     _readyFrame=nil;
     _page=page;
     _revision=revision;
+    [self requestLatestPDF];
     return YES;
 }
 
@@ -165,6 +173,7 @@
 - (void)finishPreparing:(NFPreparedCameraFrame *)frame result:(NFIndependentFrameResult)result {
     if (result!=NFIndependentFrameEncoded) {
         frame.inUse=NO;
+        if (frame.sequence==_nextSequence) _requestedRevision=0;
         [self encodingFailed:result];
         return;
     }
@@ -192,7 +201,16 @@
     _deliveringPreparedFrame=NO;
 }
 
-- (void)preparePage:(NFIndependentPage *)page camera:(CGRect)camera size:(CGSize)size {
+- (void)requestLatestPDF {
+    NFIndependentPage *page=self.page;
+    if (!page.requiresPDFRasterization||self.paused||!self.window) return;
+    CGRect camera=_viewport;
+    CGSize size=self.drawableSize;
+    if (_requestedRevision==self.revision&&CGSizeEqualToSize(size,_requestedSize)&&
+        CGRectEqualToRect(camera,_requestedCamera)) return;
+    CFTimeInterval now=CACurrentMediaTime();
+    // Coalesce touch samples arriving faster than the view can display.
+    if (_requestedRevision==self.revision&&now-_requestedAt<.7/self.preferredFramesPerSecond) return;
     if (_preparing) {
         [self skip:NFVectorFrameSkipPDFBusy];
         return;
@@ -206,6 +224,10 @@
     frame.sequence=++_nextSequence;
     frame.camera=camera;
     frame.cameraTime=_cameraTime;
+    _requestedRevision=frame.revision;
+    _requestedSize=size;
+    _requestedCamera=camera;
+    _requestedAt=now;
     _preparing=YES;
     dispatch_async(_preparePDF,^{
         id<MTLCommandBuffer> commands=[self->_preparationQueue commandBuffer];
@@ -239,6 +261,7 @@
     id<MTLTexture> texture=drawable.texture;
     if (texture.width!=frame.texture.width||texture.height!=frame.texture.height) {
         frame.inUse=NO;
+        if (frame.sequence==_nextSequence) _requestedRevision=0;
         [self skip:NFVectorFrameSkipDrawableUnavailable];
         return;
     }
@@ -246,6 +269,7 @@
     id<MTLBlitCommandEncoder> blit=[commands blitCommandEncoder];
     if (!blit) {
         frame.inUse=NO;
+        if (frame.sequence==_nextSequence) _requestedRevision=0;
         [self encodingFailed:NFIndependentFramePDFTransferFailed];
         return;
     }
@@ -253,8 +277,12 @@
                sourceSize:MTLSizeMake(texture.width,texture.height,1) toTexture:texture
          destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
     [blit endEncoding];
-    [commands addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) {
-        dispatch_async(dispatch_get_main_queue(),^{frame.inUse=NO;});
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        BOOL success=completed.status==MTLCommandBufferStatusCompleted;
+        dispatch_async(dispatch_get_main_queue(),^{
+            if (!success&&frame.sequence==self->_nextSequence) self->_requestedRevision=0;
+            frame.inUse=NO;
+        });
     }];
     [self submit:commands drawable:drawable revision:frame.revision cameraTime:frame.cameraTime];
 }
@@ -265,7 +293,7 @@
     if (!page || CGRectIsEmpty(camera)) return;
     if (page.requiresPDFRasterization) {
         [self presentPreparedFrameInView:view];
-        if (!_deliveringPreparedFrame) [self preparePage:page camera:camera size:view.drawableSize];
+        if (!_deliveringPreparedFrame) [self requestLatestPDF];
         return;
     }
     id<CAMetalDrawable> frame=view.currentDrawable;
