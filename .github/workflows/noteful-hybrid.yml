@@ -1,0 +1,37 @@
+name: Noteful V4 Hybrid Candidate
+on:
+  push:
+    branches: [noteful-v4-renderer-audit]
+    paths:
+      - 'noteful-presenter/NFViewportHybrid.m'
+      - 'noteful-presenter/NFMetalHybrid.m'
+      - 'noteful-presenter/tests/**'
+      - '.github/workflows/noteful-hybrid.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Regression gates
+        run: |
+          python -m pip install numpy pillow
+          python noteful-presenter/tests/frame_audit.py --selftest
+          python noteful-presenter/tests/hybrid_invariants.py
+      - name: Compile iOS ARM64 renderer
+        run: |
+          mkdir -p out
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -dynamiclib -O2 -Wall -Wextra -Wno-deprecated-declarations -install_name @rpath/NFViewport.dylib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Metal -framework CoreText -o out/NFViewport.dylib noteful-presenter/NFViewportHybrid.m noteful-presenter/NFMetalHybrid.m
+          xcrun otool -L out/NFViewport.dylib
+          file out/NFViewport.dylib
+          shasum -a 256 out/NFViewport.dylib | tee out/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Noteful-V4-Hybrid-Renderer
+          path: out/
+          retention-days: 7
