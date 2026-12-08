@@ -1,4 +1,4 @@
-#import "../NFNativeDisplayList.h"
+#import "../NFMetalDisplayList.h"
 #import <assert.h>
 #import <dlfcn.h>
 #import <stdio.h>
@@ -48,7 +48,7 @@ static NSData *raster(CGPoint origin, CGFloat scale, void (^draw)(CGContextRef))
     NSMutableData *bytes = [NSMutableData dataWithLength:rowBytes * height];
     CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef context = CGBitmapContextCreate(bytes.mutableBytes, width, height, 8, rowBytes,
-                                                 colorSpace, kCGImageAlphaPremultipliedLast);
+                                                 colorSpace, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
     CGColorSpaceRelease(colorSpace);
     assert(context);
     CGContextScaleCTM(context, scale, scale);
@@ -69,6 +69,9 @@ int main(void) {
 
         CGPDFPageRef pdf = CGPDFDocumentGetPage(document, 1);
         assert(pdf);
+        id<MTLDevice> metalDevice = MTLCreateSystemDefaultDevice();
+        if (!metalDevice) printf("Metal pixel comparison skipped: runner exposes no Metal device.\n");
+        BOOL metalCompared = NO;
         const CGFloat scales[] = {1, 1.7, 2, 7.125, 16, 36};
         const CGPoint origins[] = {{0, 0}, {1.25, 3.75}, {0, 0}, {30, 22}, {80, 36}, {99.2, 38}};
         unsigned (*entryType)(const void *) = dlsym(RTLD_DEFAULT, "CGDisplayListEntryGetType");
@@ -132,8 +135,25 @@ int main(void) {
                 fflush(stdout);
                 allInteriorsMatch &= (interiorDifferences == 0);
                 if (i == 0) allInteriorsMatch &= (pixelsOverTolerance == 0);
+                if (metalDevice && i == 0) {
+                    MTLTextureDescriptor *descriptor =
+                        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                          width:384 height:256 mipmapped:NO];
+                    descriptor.storageMode = MTLStorageModeShared;
+                    descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                    id<MTLTexture> texture = [metalDevice newTextureWithDescriptor:descriptor];
+                    if (NFDrawNativeDisplayListToTexture(list, texture, CGRectMake(0, 0, 384, 256))) {
+                        NSMutableData *pixels = [NSMutableData dataWithLength:reference.length];
+                        [texture getBytes:pixels.mutableBytes bytesPerRow:384 * 4
+                               fromRegion:MTLRegionMake2D(0, 0, 384, 256) mipmapLevel:0];
+                        printf("Metal exact pixel comparison erase=%u match=%d\n",
+                               erased, [pixels isEqualToData:reference]);
+                        metalCompared = YES;
+                    }
+                }
             }
         }
+        if (metalDevice && !metalCompared) printf("Metal context unavailable for the test texture.\n");
         CGPDFDocumentRelease(document);
     }
     return allInteriorsMatch ? 0 : 1;

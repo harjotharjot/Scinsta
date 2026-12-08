@@ -21,8 +21,9 @@ jobs:
       - name: Compare native PDF and path replay at six zoom scales
         run: |
           xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
-            -framework Foundation -framework CoreGraphics \
-            noteful-presenter/NFNativeDisplayList.m noteful-presenter/tests/NativeDisplayListTest.m \
+            -framework Foundation -framework CoreGraphics -framework Metal \
+            noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFMetalDisplayList.m \
+            noteful-presenter/tests/NativeDisplayListTest.m \
             -o /tmp/nf-display-list-test
           set -o pipefail
           /tmp/nf-display-list-test | tee out/cg-display-list-test.txt
@@ -31,6 +32,9 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -c noteful-presenter/NFNativeDisplayList.m -o /tmp/NFNativeDisplayList.o
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/NFMetalDisplayList.m -o /tmp/NFMetalDisplayList.o
       - uses: actions/upload-artifact@v4
         if: always()
         with:
