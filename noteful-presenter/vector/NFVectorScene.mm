@@ -132,22 +132,59 @@ inline float2 cubic(Curve c,float t) {
     float2 a=mix(c.p0,c.p1,t),b=mix(c.p1,c.p2,t),e=mix(c.p2,c.p3,t);
     return mix(mix(a,b,t),mix(b,e,t),t);
 }
-inline int crossing(Curve c,float2 p) {
-    float low=min(c.p0.y,c.p3.y),high=max(c.p0.y,c.p3.y);
-    if (p.y<low || p.y>=high || low==high) return 0;
-    float left=min(min(c.p0.x,c.p1.x),min(c.p2.x,c.p3.x));
-    float right=max(max(c.p0.x,c.p1.x),max(c.p2.x,c.p3.x));
+inline float crossingX(Curve c,float y) {
     bool upward=c.p3.y>c.p0.y;
-    int winding=upward?1:-1;
-    if (p.x>=right) return 0;
-    if (p.x<left) return winding;
     float a=0,b=1;
     for (uint i=0;i<22;i++) {
         float t=(a+b)*.5;
-        if ((cubic(c,t).y>p.y)==upward) b=t;
+        if ((cubic(c,t).y>y)==upward) b=t;
         else a=t;
     }
-    return cubic(c,(a+b)*.5).x>p.x?winding:0;
+    return cubic(c,(a+b)*.5).x;
+}
+inline bool inside(int winding,bool evenOdd) {
+    return evenOdd?((abs(winding)&1)!=0):winding!=0;
+}
+inline float rowCoverage(float low,float high,float y,bool evenOdd,Bin bin,
+                         device const Curve *curves,device const uint *indices) {
+    constexpr uint limit=12;
+    float positions[limit];
+    int directions[limit];
+    uint count=0;
+    int winding=0,sampleA=0,sampleB=0;
+    float a=mix(low,high,.25),b=mix(low,high,.75);
+    for (uint i=0;i<bin.count;i++) {
+        Curve c=curves[indices[bin.first+i]];
+        if (y<min(c.p0.y,c.p3.y)||y>=max(c.p0.y,c.p3.y)) continue;
+        int direction=c.p3.y>c.p0.y?1:-1;
+        float left=min(min(c.p0.x,c.p1.x),min(c.p2.x,c.p3.x));
+        float right=max(max(c.p0.x,c.p1.x),max(c.p2.x,c.p3.x));
+        if (right<=low) continue;
+        float x=left>=high?high:(left==right?left:crossingX(c,y));
+        sampleA+=x>a?direction:0;
+        sampleB+=x>b?direction:0;
+        if (x>=high) {
+            winding+=direction;
+        } else if (x>low && count<=limit) {
+            if (count==limit) { count++;continue; }
+            uint at=count++;
+            while (at>0 && positions[at-1]<x) {
+                positions[at]=positions[at-1];
+                directions[at]=directions[at-1];
+                at--;
+            }
+            positions[at]=x;
+            directions[at]=direction;
+        }
+    }
+    if (count>limit) return (high-low)*.5*(float(inside(sampleA,evenOdd))+float(inside(sampleB,evenOdd)));
+    float end=high,covered=0;
+    for (uint i=0;i<count;i++) {
+        if (inside(winding,evenOdd)) covered+=end-positions[i];
+        winding+=directions[i];
+        end=positions[i];
+    }
+    return covered+(inside(winding,evenOdd)?end-low:0);
 }
 fragment float4 vectorFragment(RasterPoint point [[stage_in]],
                                device const VisiblePaint *visible [[buffer(0)]],
@@ -158,20 +195,20 @@ fragment float4 vectorFragment(RasterPoint point [[stage_in]],
                                device const uint *indices [[buffer(5)]]) {
     VisiblePaint instance=visible[point.index];
     Primitive paint=paints[instance.primitive];
-    constexpr float2 samples[]={ {-.25,-.25},{.25,-.25},{-.25,.25},{.25,.25} };
+    float2 low=(max(point.position.xy-.5,instance.clip.xy)-instance.origin)*camera.inverseScale;
+    float2 high=(min(point.position.xy+.5,instance.clip.zw)-instance.origin)*camera.inverseScale;
+    low=max(low,float2(0));
+    high=min(high,paint.extent);
+    if (any(high<=low)) return float4(0);
     float covered=0;
     for (uint s=0;s<4;s++) {
-        float2 screen=point.position.xy+samples[s];
-        if (any(screen<instance.clip.xy)||any(screen>=instance.clip.zw)) continue;
-        float2 p=(screen-instance.origin)*camera.inverseScale;
-        if (p.y<0||p.y>=paint.extent.y) continue;
-        uint row=min(paint.binCount-1,uint(p.y/paint.extent.y*paint.binCount));
+        float y=mix(low.y,high.y,(float(s)+.5)*.25);
+        uint row=min(paint.binCount-1,uint(y/paint.extent.y*paint.binCount));
         Bin bin=bins[paint.firstBin+row];
-        int wind=0;
-        for (uint i=0;i<bin.count;i++) wind+=crossing(curves[indices[bin.first+i]],p);
-        covered+=paint.evenOdd!=0?float((abs(wind)&1)!=0):float(wind!=0);
+        covered+=rowCoverage(low.x,high.x,y,paint.evenOdd!=0,bin,curves,indices);
     }
-    float alpha=paint.color.a*covered*.25;
+    float height=(high.y-low.y)/camera.inverseScale.y;
+    float alpha=paint.color.a*clamp(covered*.25*height/camera.inverseScale.x,0.,1.);
     return float4(paint.color.rgb*alpha,alpha);
 }
 )metal";

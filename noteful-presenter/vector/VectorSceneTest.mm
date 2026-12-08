@@ -243,6 +243,35 @@ static void benchmarkCamera(id<MTLDevice> device,id<MTLCommandQueue> queue) {
            timings[(timings.size()*95)/100],(unsigned long)over,(unsigned long)scene.residentGeometryBytes);
 }
 
+static void checkThinInk(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
+    // Each stroke covers 20 percent of its target pixel even as the camera
+    // shifts across positions where fixed subpixel samples miss it.
+    CGPathRef horizontal=CGPathCreateWithRect(CGRectMake(2,10.05,20,.2),NULL);
+    CGPathRef vertical=CGPathCreateWithRect(CGRectMake(30.05,2,.2,20),NULL);
+    NSArray<NFVectorPaint *> *ink=@[paint(horizontal,0,0,0,1,CGRectNull,NO,NFVectorBlendNormal),
+                                  paint(vertical,0,0,0,1,CGRectNull,NO,NFVectorBlendNormal)];
+    CGPathRelease(horizontal);
+    CGPathRelease(vertical);
+    CGColorRef paper=color(1,1,1,1);
+    NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:ink background:paper error:NULL];
+    CGColorRelease(paper);
+    assert(scene);
+    for (CGFloat shift:{-.23,-.05,0.0}) {
+        id<MTLCommandBuffer> commands=[queue commandBuffer];
+        assert([scene encodeViewport:CGRectMake(shift,shift,texture.width,texture.height)
+                             texture:texture commandBuffer:commands]);
+        [commands commit];
+        [commands waitUntilCompleted];
+        assert(commands.status==MTLCommandBufferStatusCompleted);
+        for (MTLRegion region:{MTLRegionMake2D(11,10,1,1),MTLRegionMake2D(30,11,1,1)}) {
+            uint8_t pixel[4];
+            [texture getBytes:pixel bytesPerRow:sizeof(pixel) fromRegion:region mipmapLevel:0];
+            assert(abs(pixel[0]-204)<=2&&abs(pixel[1]-204)<=2&&abs(pixel[2]-204)<=2&&pixel[3]==255);
+        }
+    }
+    printf("checked_subpixel_ink_coverage_during_camera_translation\n");
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
@@ -263,6 +292,7 @@ int main(void) {
         desc.usage=MTLTextureUsageRenderTarget;
         id<MTLTexture> texture=[device newTextureWithDescriptor:desc];
         assert(texture && queue);
+        checkThinInk(device,queue,texture);
         const CGRect cameras[]={
             {{0,0},{200,150}},{{47,37},{64,48}},{{109,86},{17.5,13.125}},
             {{32,20},{161,120.75}},{{56,23},{12,9}},{{31,28},{91,68.25}}
