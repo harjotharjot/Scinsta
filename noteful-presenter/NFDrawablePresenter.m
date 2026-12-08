@@ -1,4 +1,5 @@
 #import "NFDrawablePresenter.h"
+#import "NFPageCoverage.h"
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -12,7 +13,7 @@
     NFDrawableReport _report;
     CGRect _pageBounds, _latestViewport, _presentedViewport, _presentedCamera;
     NSUInteger _width, _height;
-    uint64_t _generation, _sequence;
+    uint64_t _generation, _sequence, _layerFrame;
     BOOL _busy;
     CFTimeInterval _retryAfter;
 }
@@ -44,6 +45,7 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     _recordings=[recordings copy];
     _pageBounds=bounds;
     _latestViewport=_presentedViewport=_presentedCamera=CGRectNull;
+    _layerFrame=0;
     _report=[report copy];
     _replayQueue=dispatch_queue_create("noteful.page.replay",
                                       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
@@ -83,6 +85,7 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     [_layer removeFromSuperlayer];
     [CATransaction commit];
     _latestViewport=_presentedViewport=_presentedCamera=CGRectNull;
+    _layerFrame=0;
     _report(NFDrawableHidden,_sequence,CACurrentMediaTime(),0,0);
 }
 
@@ -122,20 +125,20 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     }
 
     _latestViewport=viewport;
-    // Geometry remains in native page coordinates. A late image never
-    // translates independently from the page's editing layers.
     if (!_layer.hidden) {
-        CGFloat sx=viewport.size.width/_presentedCamera.size.width;
-        CGFloat sy=viewport.size.height/_presentedCamera.size.height;
-        if (MIN(sx,sy)<.98 || !CGRectContainsRect(CGRectInset(_presentedViewport,
-                           -.5*_presentedViewport.size.width/width,
-                           -.5*_presentedViewport.size.height/height),viewport)) {
+        CGFloat density;
+        CGFloat coverage=NFSharpCoverage(_presentedViewport,_presentedCamera,viewport,
+                                       _pageBounds,&density);
+        if (coverage<=0) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             _layer.hidden=YES;
             [CATransaction commit];
             _presentedViewport=_presentedCamera=CGRectNull;
-            _report(NFDrawableHidden,_sequence,requested,0,MIN(sx,sy));
+            _layerFrame=0;
+            _report(NFDrawableHidden,_sequence,requested,0,density);
+        } else if (coverage<.999) {
+            _report(NFDrawablePartial,_layerFrame,requested,coverage,density);
         }
     }
 
@@ -166,39 +169,61 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
             });
             return;
         }
-        [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        // The GPU may finish after this transaction starts. Metal orders
+        // the drawable after the scheduled blit, so the layer transaction
+        // can reach the compositor while the blit is still running.
+        __block BOOL presentationHandled=NO;
+        __block MTLCommandBufferStatus terminalStatus=MTLCommandBufferStatusNotEnqueued;
+        [buffer addScheduledHandler:^(__unused id<MTLCommandBuffer> scheduled) {
             dispatch_async(dispatch_get_main_queue(),^{
-                self->_busy=NO;
+                if (self->_sequence!=frame||terminalStatus==MTLCommandBufferStatusError) return;
+                presentationHandled=YES;
+                if (terminalStatus==MTLCommandBufferStatusCompleted) self->_busy=NO;
+
                 CALayer *livePage=weakPage, *liveTiles=weakTiles;
                 if (generation!=self->_generation || !livePage || liveTiles.superlayer!=livePage ||
-                    self->_layer.superlayer!=livePage || completed.status!=MTLCommandBufferStatusCompleted ||
-                    !validContent()) {
+                    self->_layer.superlayer!=livePage || !validContent()) {
                     self->_report(NFDrawableSuperseded,frame,requested,0,renderMs);
                     return;
                 }
                 CGRect camera=self->_latestViewport;
-                CGFloat density=MIN(camera.size.width/viewport.size.width,camera.size.height/viewport.size.height);
-                if (CGRectIsNull(camera) || density<.98 ||
-                    !CGRectContainsRect(renderRect,camera)) {
+                CGFloat density, previousDensity;
+                CGFloat coverage=NFSharpCoverage(renderRect,viewport,camera,self->_pageBounds,&density);
+                CGFloat previous=NFSharpCoverage(self->_presentedViewport,self->_presentedCamera,
+                                               camera,self->_pageBounds,&previousDensity);
+                if (coverage<=0 || (coverage<.999&&coverage<previous)) {
                     self->_report(NFDrawableSuperseded,frame,requested,0,renderMs);
                     return;
                 }
                 [drawable addPresentedHandler:^(id<MTLDrawable> actual) {
                     CFTimeInterval presented=actual.presentedTime;
                     dispatch_async(dispatch_get_main_queue(),^{
-                        self->_report(NFDrawablePresented,frame,requested,presented,renderMs);
+                        NFDrawableResult result=presented>0?NFDrawablePresented:NFDrawableDiscarded;
+                        self->_report(result,frame,requested,presented,renderMs);
                     });
                 }];
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 self->_layer.frame=renderRect;
-                self->_layer.drawableSize=CGSizeMake(width,height);
                 [drawable present];
                 self->_layer.hidden=NO;
                 self->_presentedViewport=renderRect;
                 self->_presentedCamera=viewport;
+                self->_layerFrame=frame;
                 [CATransaction commit];
                 self->_report(NFDrawableCommitted,frame,requested,0,renderMs);
+            });
+        }];
+        [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            MTLCommandBufferStatus status=completed.status;
+            dispatch_async(dispatch_get_main_queue(),^{
+                terminalStatus=status;
+                if (self->_sequence==frame &&
+                    (presentationHandled || status!=MTLCommandBufferStatusCompleted)) self->_busy=NO;
+                self->_report(NFDrawableGPUCompleted,frame,requested,0,status);
+                if (status==MTLCommandBufferStatusCompleted) return;
+                if (generation==self->_generation && self->_layerFrame==frame) [self hide];
+                self->_report(NFDrawableUnavailable,frame,requested,0,renderMs);
             });
         }];
         [buffer commit];

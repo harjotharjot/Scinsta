@@ -1,6 +1,9 @@
 #import "../NFDrawablePresenter.h"
+#import "../NFPageCoverage.h"
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <assert.h>
+#import <math.h>
 #import <stdio.h>
 
 // Control for runner configurations where committing a drawable does not
@@ -38,7 +41,33 @@ static CFTimeInterval controlPresentation(CALayer *root) {
     return observed;
 }
 
+static void testCoverage(void) {
+    const CGRect page=CGRectMake(0,0,834,1079);
+    const CGRect camera=CGRectMake(300,375,200,250);
+    const CGRect border=CGRectInset(camera,-3,-3);
+    CGFloat density;
+    assert(NFSharpCoverage(border,camera,camera,page,&density)==1 && density==1);
+
+    // These zoom-outs expose margins while the already-rendered content
+    // is shrinking on screen. Keep that sharp overlap on both updates.
+    for (NSUInteger i=0;i<2;i++) {
+        CGFloat factor=i==0 ? 1.2082 : 1.652;
+        CGRect expanded=CGRectInset(camera,-(factor-1)*100,-(factor-1)*125);
+        CGFloat retained=NFSharpCoverage(border,camera,expanded,page,&density);
+        assert(retained>.37 && retained<.75 && fabs(density-factor)<.00001);
+    }
+
+    // Coverage only counts the part of the window occupied by this page.
+    CGRect nearEdge=CGRectMake(-40,-50,240,300);
+    CGRect covered=CGRectIntersection(nearEdge,page);
+    assert(NFSharpCoverage(covered,nearEdge,nearEdge,page,&density)==1);
+    assert(NFSharpCoverage(border,camera,CGRectInset(camera,12,12),page,&density)==0 && density<1);
+    assert(NFSharpCoverage(border,camera,CGRectOffset(camera,530,0),page,&density)==0);
+    puts("Verified sharp overlap on fast zoom-outs and off-page clipping.");
+}
+
 int main(void) {
+    testCoverage();
     @autoreleasepool {
         if (!CGDisplayIsActive(CGMainDisplayID()) || !MTLCreateSystemDefaultDevice()) {
             puts("No active hosted display or Metal device.");
