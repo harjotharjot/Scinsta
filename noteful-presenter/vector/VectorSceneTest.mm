@@ -103,9 +103,9 @@ static CGPDFDocumentRef makePDF(NSString *content) {
     NSArray<NSString *> *objects=@[
         @"<< /Type /Catalog /Pages 2 0 R >>",
         @"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        @"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] "
+        (@"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] "
          "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 "
-         "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> /Contents 4 0 R >>",
+         "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> /Contents 4 0 R >>"),
         [NSString stringWithFormat:@"<< /Length %lu >>\nstream\n%@\nendstream",
          (unsigned long)[content lengthOfBytesUsingEncoding:NSUTF8StringEncoding],content]
     ];
