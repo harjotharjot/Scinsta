@@ -55,7 +55,7 @@ static NSString *const eventNames[] = {
  @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled",@"native_list_recorded",
  @"drawable_submitted",@"drawable_busy",@"drawable_unavailable",
  @"drawable_superseded",@"drawable_presented",@"drawable_hidden",
- @"native_grid_checked",@"native_revision_reset",@"drawable_fallback"
+ @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
@@ -696,6 +696,10 @@ static BOOL replayRevisionMatches(CALayer *page,NFViewportState *state) {
     [state.replayStyle isEqualToData:[NSData dataWithBytes:live.audio length:sizeof(live.audio)]]&&
     sameReplayToken(contentToken(&live),state.replayToken);
 }
+static CGSize replayPixelSize(UIWindow *window) {
+  CGFloat scale=window.windowScene.screen.scale;
+  return CGSizeMake(ceil(window.bounds.size.width*scale),ceil(window.bounds.size.height*scale));
+}
 static void buildReplay(CALayer *l,NFViewportState *s,DrawPayload payload,
                         NSArray<NFReplayGrid *> *grids,CGFloat scale) {
   dispatch_queue_t queue=nativeQueue(l);
@@ -741,8 +745,13 @@ static void buildReplay(CALayer *l,NFViewportState *s,DrawPayload payload,
         s.presenter=[[NFDrawablePresenter alloc] initWithRecordings:copies pageBounds:bounds
                                                            report:^(NFDrawableResult result,uint64_t frame,
                                                          CFTimeInterval request,CFTimeInterval presented,double detail) {
+          if (!capturing||request<epoch) return;
           ev(70+(unsigned)result,weakLayer,frame,request,presented,detail);
+          if (result==NFDrawablePresented&&presented>0) successes++;
+          if (result==NFDrawableUnavailable||result==NFDrawableSuperseded) failures++;
         }];
+        CGSize size=replayPixelSize(s.window);
+        [s.presenter preparePixelWidth:(NSUInteger)size.width pixelHeight:(NSUInteger)size.height];
       });
     }
   });
@@ -775,7 +784,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   if (!s.presenter) {
     ev(78,l,replayBuildPending?4:5,0,0,0);
     if (!zoom&&now-s.replayStableSince>.15&&now>=s.replayRetry&&
-        !replayBuildPending&&nativeCoverage(container,nil,visible,sx,sy)) {
+        !replayBuildPending) {
       NSArray<NFReplayGrid *> *grids=tileGrids(container,visible,sx,sy);
       if (grids.count) buildReplay(l,s,payload,grids,MAX(sx,sy));
       else {s.replayRetry=now+.5;ev(78,l,6,0,0,0);}
@@ -785,14 +794,13 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   if (!zoom&&(!s.changed||now-s.changed>.20)) {[s.presenter hide];return;}
   CALayer *window=s.window.layer;
   CGRect viewport=[l convertRect:window.bounds fromLayer:window];
-  CGFloat screenScale=s.window.windowScene.screen.scale;
-  NSUInteger width=(NSUInteger)ceil(window.bounds.size.width*screenScale);
-  NSUInteger height=(NSUInteger)ceil(window.bounds.size.height*screenScale);
+  CGSize size=replayPixelSize(s.window);
+  ev(79,l,link.targetTimestamp,sx,sy,zoom);
   __weak CALayer *weakLayer=l;
   __weak NFViewportState *weakState=s;
   uint64_t serial=s.replaySerial;
-  [s.presenter showInPage:l aboveTiles:container viewport:viewport pixelWidth:width
-              pixelHeight:height deadline:link.targetTimestamp validContent:^BOOL{
+  [s.presenter showInPage:l aboveTiles:container viewport:viewport pixelWidth:(NSUInteger)size.width
+              pixelHeight:(NSUInteger)size.height deadline:link.targetTimestamp validContent:^BOOL{
     NFViewportState *state=weakState;
     return state&&capturing&&serial==state.replaySerial&&!inputBlocksReplay()&&
            replayRevisionMatches(weakLayer,state);
@@ -960,7 +968,11 @@ static NSString *statusText(void){
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
   #if NF_ENABLE_DRAWABLE_REPLAY
-  return [NSString stringWithFormat:@"Presented %llu | layers %lu",(unsigned long long)counts[74],(unsigned long)states.count];
+  if (!capturing) return @"Tap to start native replay";
+  for (NFViewportState *state in states.objectEnumerator) {
+    if (state.presenter) return [NSString stringWithFormat:@"Ready | %lu presented",(unsigned long)(successes-startSuccess)];
+  }
+  return @"Waiting for a verified page";
 #else
   return [NSString stringWithFormat:@"V4 | draws %lu | layers %lu",(unsigned long)successes,(unsigned long)states.count];
 #endif
@@ -988,7 +1000,7 @@ static NSString *statusText(void){
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
   uint64_t summary[80];memcpy(summary,counts,sizeof(summary));
-  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 4 latest viewport,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
+  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
   [header appendString:@"time_s,frame,event,layer,a,b,c,d\n"];

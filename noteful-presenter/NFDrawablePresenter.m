@@ -17,6 +17,14 @@
     CFTimeInterval _retryAfter;
 }
 
+static const NSUInteger NFDrawableBorder=16;
+
+static BOOL validSize(NSUInteger width,NSUInteger height) {
+    return width>=4 && height>=4 && width<=4096-2*NFDrawableBorder &&
+           height<=4096-2*NFDrawableBorder &&
+           (width+2*NFDrawableBorder)*(height+2*NFDrawableBorder)<=8500000;
+}
+
 static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     if (CGRectIsNull(a) || CGRectIsNull(b)) return NO;
     CGFloat sx=width/a.size.width, sy=height/a.size.height;
@@ -55,6 +63,17 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     return self;
 }
 
+- (void)preparePixelWidth:(NSUInteger)width pixelHeight:(NSUInteger)height {
+    if (!validSize(width,height)) return;
+    width+=2*NFDrawableBorder;
+    height+=2*NFDrawableBorder;
+    dispatch_async(_replayQueue,^{
+        if (self->_target.width==width && self->_target.height==height) return;
+        self->_target=[[NFParallelDisplayList alloc] initWithWidth:width height:height
+                recordings:self->_recordings metalDevice:self->_device];
+    });
+}
+
 - (void)hide {
     if (!_layer.superlayer) return;
     _generation++;
@@ -75,12 +94,12 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
           deadline:(CFTimeInterval)deadline
       validContent:(BOOL (^)(void))validContent {
     CFTimeInterval requested=CACurrentMediaTime();
-    if (width<4 || height<4 || width>4096 || height>4096 || width*height>8500000 ||
+    if (!validSize(width,height) ||
         CGRectIsEmpty(viewport) || CGRectIsInfinite(viewport) || tiles.superlayer!=page) {
         [self hide];
         return;
     }
-    const NSUInteger border=16;
+    const NSUInteger border=NFDrawableBorder;
     CGRect renderRect=CGRectInset(viewport,-(CGFloat)border*viewport.size.width/width,
                                           -(CGFloat)border*viewport.size.height/height);
     width+=2*border;

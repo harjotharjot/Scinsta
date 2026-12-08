@@ -21,6 +21,7 @@ typedef void (^NFDrawableReport)(NFDrawableResult result, uint64_t frame,
                                  pageBounds:(CGRect)bounds
                                      report:(NFDrawableReport)report;
 // Only the main thread configures the layer or calls these methods.
+- (void)preparePixelWidth:(NSUInteger)width pixelHeight:(NSUInteger)height;
 - (void)showInPage:(CALayer *)page
         aboveTiles:(CALayer *)tiles
           viewport:(CGRect)viewport

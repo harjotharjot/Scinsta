@@ -23,7 +23,7 @@ jobs:
           xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -framework Foundation -framework CoreGraphics -framework Metal \
             noteful-presenter/NFNativeDisplayList.m \
-            noteful-presenter/NFParallelDisplayList.m \
+            noteful-presenter/NFParallelDisplayList.m noteful-presenter/NFNativeTileCheck.m \
             noteful-presenter/tests/NativeDisplayListTest.m \
             -o /tmp/nf-display-list-test
           set -o pipefail

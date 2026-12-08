@@ -1,4 +1,5 @@
 #import "../NFParallelDisplayList.h"
+#import "../NFNativeTileCheck.h"
 #import <assert.h>
 #import <dlfcn.h>
 #import <stdio.h>
@@ -100,6 +101,35 @@ int main(void) {
             }
             NFParallelDisplayList *parallel=[[NFParallelDisplayList alloc] initWithWidth:384 height:256 recordings:replicas];
             assert(parallel);
+            // UIKit uses model y-down. Compare an asymmetric live-grid
+            // fixture and verify a wrong model observation is rejected.
+            const CGRect bounds=CGRectMake(0,0,192,128);
+            assert([parallel renderViewport:bounds modelYDown:YES clip:bounds]);
+            CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            CGContextRef gridContext=CGBitmapContextCreate(NULL,384,256,8,384*4,space,
+                                       kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);
+            CGColorSpaceRelease(space);
+            assert(gridContext);
+            CGContextTranslateCTM(gridContext,0,256);
+            CGContextScaleCTM(gridContext,2,-2);
+            drawPage(gridContext,pdf,erased!=0);
+            CGImageRef gridImage=CGBitmapContextCreateImage(gridContext);
+            assert(gridImage);
+            NFNativeTileComparison grid=NFCompareNativeTile(list,gridImage,bounds);
+            NFNativeTileComparison offset=NFCompareNativeTile(list,gridImage,CGRectOffset(bounds,0,6));
+            const uint8_t *nativeBytes=CGBitmapContextGetData(gridContext);
+            const uint8_t *flipped=parallel.pixels;
+            size_t differentRows=0;
+            for (size_t row=0;row<256;row++) {
+                differentRows+=memcmp(nativeBytes+row*384*4,
+                                     flipped+row*parallel.bytesPerRow,384*4)!=0;
+            }
+            printf("y_down=%u tile_pixels=%zu different=%zu interior=%zu textured=%zu offset_interior=%zu different_rows=%zu\n",
+                   erased,grid.pixels,grid.different,grid.interior,grid.textured,offset.interior,differentRows);
+            allInteriorsMatch &= grid.pixels>0 && grid.interior==0 && grid.different==0 &&
+                                 grid.textured>0 && offset.interior>100 && differentRows==0;
+            CGImageRelease(gridImage);
+            CGContextRelease(gridContext);
             printf("erase=%u entries=%zu kinds=%s\n", erased, entries, types.description.UTF8String);
             fflush(stdout);
             for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
