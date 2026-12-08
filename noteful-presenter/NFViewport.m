@@ -18,8 +18,7 @@
 #import "NFNativeTileCheck.h"
 #if NF_ENABLE_INDEPENDENT_COMPARE
 #import "NFParallelDisplayList.h"
-#import "vector/NFVectorScene.h"
-#import "vector/model/NFNativeInkInput.h"
+#import "vector/NFVectorDisplayList.h"
 #endif
 #endif
 #endif
@@ -220,7 +219,12 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
 @implementation NFRecordingContextProvider
 @end
 
-static NFNativeDisplayList *recordPagePasses(DrawPayload payload, CGRect bounds, CGFloat scale, BOOL backgroundOnly) {
+typedef NS_OPTIONS(NSUInteger, NFPagePass) {
+  NFPagePassPaper=1u<<0,
+  NFPagePassObjects=1u<<1,
+};
+
+static NFNativeDisplayList *recordPagePasses(DrawPayload payload, CGRect bounds, CGFloat scale, NFPagePass selection) {
   if (!validRect(bounds) || bounds.size.width>10000 || bounds.size.height>10000 ||
       !isfinite(scale) || scale<=0) return nil;
 
@@ -234,8 +238,8 @@ static NFNativeDisplayList *recordPagePasses(DrawPayload payload, CGRect bounds,
     provider.CGContext=context;
     CGAffineTransform identity=CGAffineTransformIdentity;
     NativeContext make=(NativeContext)NFADDR(0x100a45190);
-    size_t count=backgroundOnly?1:sizeof(passes)/sizeof(*passes);
-    for (size_t i=0;i<count;i++) {
+    for (size_t i=0;i<sizeof(passes)/sizeof(*passes);i++) {
+      if (!(selection&(1u<<i))) continue;
       request->drawOptions=passes[i];
       request->called=NO;
       CGContextSaveGState(context);
@@ -248,7 +252,7 @@ static NFNativeDisplayList *recordPagePasses(DrawPayload payload, CGRect bounds,
 }
 
 static NFNativeDisplayList *recordPageCommands(DrawPayload payload, CGRect bounds, CGFloat scale) {
-  return recordPagePasses(payload,bounds,scale,NO);
+  return recordPagePasses(payload,bounds,scale,NFPagePassPaper|NFPagePassObjects);
 }
 #endif
 
@@ -792,9 +796,10 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
       CFTimeInterval started=CACurrentMediaTime();
       NSString *reason=nil;
       DrawPayload livePayload=payload;
-      NSArray<NFVectorPaint *> *paints=sameReplayToken(contentToken(&livePayload,YES),token)?
-        NFReadNativeInkPaints(token.rep,token.objects,bounds,&reason):nil;
-      NFNativeDisplayList *paper=paints?recordPagePasses(payload,bounds,scale,YES):nil;
+      NFNativeDisplayList *objects=sameReplayToken(contentToken(&livePayload,YES),token)?
+        recordPagePasses(payload,bounds,scale,NFPagePassObjects):nil;
+      NSArray<NFVectorPaint *> *paints=objects?NFImportVectorDisplayList(objects,bounds,&reason):nil;
+      NFNativeDisplayList *paper=paints?recordPagePasses(payload,bounds,scale,NFPagePassPaper):nil;
       ((void(*)(void *))NFADDR(0x10138e240))(page);
       NSMutableArray<NFNativeDisplayList *> *copies=[NSMutableArray array];
       if (paper) {

@@ -1,6 +1,7 @@
 #import "NFVectorPDF.h"
 #import "NFInkOutline.h"
 #import "NFIndependentPage.h"
+#import "NFVectorDisplayList.h"
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
 #include <cassert>
@@ -51,7 +52,7 @@ static NSArray<NFVectorPaint *> *samplePaints(void) {
 static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> texture,
                           NSArray<NFVectorPaint *> *paints,CGRect viewport,CGPDFPageRef pdf=NULL,
                           CGAffineTransform placement=CGAffineTransformMake(1,0,0,-1,0,150),
-                          CGRect pageBounds=CGRectMake(0,0,200,150)) {
+                          CGRect pageBounds=CGRectMake(0,0,200,150),NFNativeDisplayList *recorded=nil) {
     NSUInteger width=texture.width,height=texture.height;
     id<MTLCommandBuffer> commands=[queue commandBuffer];
     assert([scene encodeViewport:viewport texture:texture commandBuffer:commands]);
@@ -81,6 +82,7 @@ static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> text
         CGContextDrawPDFPage(context,pdf);
         CGContextRestoreGState(context);
     }
+    if (recorded) [recorded drawInContext:context];
     for (NFVectorPaint *paint in paints) {
             CGContextSaveGState(context);
             if (!CGRectIsNull(paint.clip)) CGContextClipToRect(context,paint.clip);
@@ -116,6 +118,44 @@ static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> text
            (unsigned long)changed,(unsigned long)flat);
     fflush(stdout);
     assert(flat==0&&changed<width*height/50);
+}
+
+static void checkNativeVectorRecording(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
+    const CGRect bounds=CGRectMake(0,0,200,150);
+    NSArray<NFVectorPaint *> *samples=samplePaints();
+    NFNativeDisplayList *recording=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
+        for (NFVectorPaint *p in samples) {
+            CGContextSaveGState(context);
+            if (!CGRectIsNull(p.clip)) CGContextClipToRect(context,p.clip);
+            CGContextSetFillColorWithColor(context,p.color);
+            CGContextSetBlendMode(context,p.blend==NFVectorBlendMultiply?kCGBlendModeMultiply:kCGBlendModeNormal);
+            CGContextTranslateCTM(context,5,4);
+            CGContextAddPath(context,p.outline);
+            if (p.evenOdd) CGContextEOFillPath(context); else CGContextFillPath(context);
+            CGContextRestoreGState(context);
+        }
+        return YES;
+    }];
+    NSString *reason=nil;
+    NSArray<NFVectorPaint *> *imported=recording?NFImportVectorDisplayList(recording,bounds,&reason):nil;
+    if (!imported) fprintf(stderr,"Native vector import failed: %s\n",reason.UTF8String?:"recording");
+    assert(imported.count==samples.count);
+    CGColorRef white=color(1,1,1,1);
+    NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:imported background:white error:NULL];
+    CGColorRelease(white);
+    assert(scene);
+    for (CGRect camera:{bounds,CGRectMake(21,25,112,84),CGRectMake(64.5,28.5,28,21)})
+        checkViewport(scene,queue,texture,@[],camera,NULL,CGAffineTransformIdentity,bounds,recording);
+    NFNativeDisplayList *unsupported=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
+        CGContextAddEllipseInRect(context,CGRectMake(10,10,120,55));
+        CGContextFillPath(context);
+        CGContextSetBlendMode(context,kCGBlendModeScreen);
+        CGContextAddEllipseInRect(context,CGRectMake(50,25,120,99));
+        CGContextFillPath(context);
+        return YES;
+    }];
+    assert(unsupported&&!NFImportVectorDisplayList(unsupported,bounds,&reason)&&reason.length);
+    printf("checked_native_paths_ordered_blending_and_whole_recording_rejection\n");
 }
 
 static NSString *streamObject(NSString *attributes,NSString *content) {
@@ -328,6 +368,7 @@ int main(void) {
         id<MTLTexture> texture=[device newTextureWithDescriptor:desc];
         assert(texture && queue);
         checkThinInk(device,queue,texture);
+        checkNativeVectorRecording(device,queue,texture);
         checkNestedForms(device,queue,texture);
         const CGRect cameras[]={
             {{0,0},{200,150}},{{47,37},{64,48}},{{109,86},{17.5,13.125}},

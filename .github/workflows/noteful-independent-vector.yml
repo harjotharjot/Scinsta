@@ -19,14 +19,14 @@ jobs:
       - name: Compile and exercise vector fills and camera reversals
         run: |
           mkdir -p out
-          for file in noteful-presenter/vector/NFIndependentPage.m noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
+          for file in noteful-presenter/vector/NFIndependentPage.m noteful-presenter/vector/NFVectorDisplayList.m noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
             xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$file" \
               -o "$RUNNER_TEMP/$(basename "$file" .m).o"
           done
           xcrun clang++ -std=c++17 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -framework Foundation -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore \
             noteful-presenter/vector/NFVectorScene.mm noteful-presenter/vector/NFVectorPDF.mm \
-            noteful-presenter/vector/NFInkOutline.mm "$RUNNER_TEMP/NFIndependentPage.o" \
+            noteful-presenter/vector/NFInkOutline.mm "$RUNNER_TEMP/NFIndependentPage.o" "$RUNNER_TEMP/NFVectorDisplayList.o" \
             "$RUNNER_TEMP/NFNativeDisplayList.o" "$RUNNER_TEMP/NFParallelDisplayList.o" \
             noteful-presenter/vector/VectorSceneTest.mm \
             -o /tmp/nf-independent-vector
@@ -48,6 +48,9 @@ jobs:
             -c noteful-presenter/vector/NFIndependentPage.m -o /tmp/NFIndependentPage.o
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/vector/NFVectorDisplayList.m -o /tmp/NFVectorDisplayList.o
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -c noteful-presenter/vector/model/NFNativeStrokeModel.m -o /tmp/NFNativeStrokeModel.o
           xcrun --sdk iphoneos clang++ -std=c++17 -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
@@ -67,7 +70,7 @@ jobs:
             -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Metal \
             noteful-presenter/NFViewport.m noteful-presenter/NFNativeDisplayList.m \
             noteful-presenter/NFParallelDisplayList.m noteful-presenter/NFNativeTileCheck.m \
-            noteful-presenter/NFDrawablePresenter.m /tmp/NFVectorScene.o /tmp/NFInkOutline.o \
+            noteful-presenter/NFDrawablePresenter.m /tmp/NFVectorDisplayList.o /tmp/NFVectorScene.o /tmp/NFInkOutline.o \
             /tmp/NFNativeStrokeModel.o /tmp/NFNativeInkInput.o -lc++ -o /tmp/NFViewport.dylib
       - uses: actions/upload-artifact@v4
         if: always()

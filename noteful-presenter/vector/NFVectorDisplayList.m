@@ -1,0 +1,176 @@
+#import "NFVectorDisplayList.h"
+#import <dlfcn.h>
+#import <math.h>
+
+typedef struct {
+    unsigned (*type)(const void *);
+    BOOL (*hidden)(const void *);
+    CGPathRef (*path)(const void *);
+    CGAffineTransform (*transform)(const void *);
+    unsigned (*mode)(const void *);
+    CGColorRef (*color)(const void *);
+    CGFloat (*alpha)(const void *);
+    unsigned (*blend)(const void *);
+    const void *(*style)(const void *);
+    const void *(*mask)(const void *);
+    const void *(*clipStack)(const void *);
+    bool (*infiniteClip)(const void *);
+    CGRect (*clipRect)(const void *);
+    unsigned pathType, normalMode, evenOddMode, normalBlend, multiplyBlend;
+    BOOL verified;
+} NFEntryAPI;
+
+static BOOL finiteRect(CGRect r) {
+    return isfinite(r.origin.x)&&isfinite(r.origin.y)&&isfinite(r.size.width)&&isfinite(r.size.height)&&
+        r.size.width>=0&&r.size.height>=0;
+}
+
+static BOOL rectNear(CGRect a,CGRect b) {
+    return finiteRect(a)&&finiteRect(b)&&fabs(a.origin.x-b.origin.x)<.001&&fabs(a.origin.y-b.origin.y)<.001&&
+        fabs(a.size.width-b.size.width)<.001&&fabs(a.size.height-b.size.height)<.001;
+}
+
+static void fillProbe(CGContextRef context,CGRect bounds,BOOL alternate) {
+    CGPathRef path=CGPathCreateWithEllipseInRect(bounds,NULL);
+    if (!path) return;
+    CGContextAddPath(context,path);
+    CGPathRelease(path);
+    if (alternate) CGContextEOFillPath(context);
+    else CGContextFillPath(context);
+}
+
+static NFEntryAPI loadEntryAPI(void) {
+    NFEntryAPI api={0};
+    void *framework=dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",RTLD_LOCAL|RTLD_NOLOAD);
+    if (!framework) return api;
+#define NF_ENTRY(field, symbol) api.field=dlsym(framework,symbol); if (!api.field) return api
+    NF_ENTRY(type,"CGDisplayListEntryGetType");
+    NF_ENTRY(hidden,"CGDisplayListEntryIsHidden");
+    NF_ENTRY(path,"CGDisplayListEntryPathGetPath");
+    NF_ENTRY(transform,"CGDisplayListEntryPathGetCTM");
+    NF_ENTRY(mode,"CGDisplayListEntryPathGetDrawingMode");
+    NF_ENTRY(color,"CGDisplayListEntryStateGetFillColor");
+    NF_ENTRY(alpha,"CGDisplayListEntryStateGetAlpha");
+    NF_ENTRY(blend,"CGDisplayListEntryStateGetCompositeOperation");
+    NF_ENTRY(style,"CGDisplayListEntryStateGetStyle");
+    NF_ENTRY(mask,"CGDisplayListEntryStateGetSoftMask");
+    NF_ENTRY(clipStack,"CGDisplayListEntryStateGetClipStack");
+    NF_ENTRY(infiniteClip,"CGClipStackIsInfinite");
+    NF_ENTRY(clipRect,"CGClipStackGetRect");
+#undef NF_ENTRY
+
+    CGRect plain=CGRectMake(2,3,8,11),shape=CGRectMake(8,12,16,18),clippedShape=CGRectMake(13,13,12,12);
+    CGRect clip=CGRectMake(12,14,42,39);
+    NFNativeDisplayList *probe=[NFNativeDisplayList recordBounds:CGRectMake(0,0,100,100) draw:^BOOL(CGContextRef context) {
+        CGContextSetRGBFillColor(context,.1,.2,.3,1);
+        fillProbe(context,plain,NO);
+        CGContextSaveGState(context);
+        CGContextClipToRect(context,clip);
+        CGContextSetAlpha(context,.625);
+        CGContextSetBlendMode(context,kCGBlendModeMultiply);
+        CGContextSetRGBFillColor(context,.7,.5,.1,.8);
+        CGContextTranslateCTM(context,7,5);
+        CGContextScaleCTM(context,1.5,.75);
+        fillProbe(context,shape,YES);
+        CGContextRestoreGState(context);
+        CGContextAddEllipseInRect(context,CGRectMake(5,7,31,24));
+        CGContextClip(context);
+        fillProbe(context,clippedShape,NO);
+        return YES;
+    }];
+    if (probe.entryCount!=3) return api;
+    __block NFEntryAPI verified=api;
+    __block unsigned index=0;
+    __block BOOL valid=YES;
+    [probe enumerateEntries:^(const void *entry,bool *stop) {
+        unsigned visit=index++;
+        if (visit>2||api.hidden(entry)||api.style(entry)||api.mask(entry)) valid=NO;
+        else if (visit==0) verified.pathType=api.type(entry);
+        else valid=api.type(entry)==verified.pathType;
+        if (!valid) { *stop=true;return; }
+        CGPathRef path=api.path(entry);
+        CGColorRef color=api.color(entry);
+        const void *stack=api.clipStack(entry);
+        if (!path||!color||CFGetTypeID(path)!=CGPathGetTypeID()||CFGetTypeID(color)!=CGColorGetTypeID()) {
+            valid=NO;*stop=true;return;
+        }
+        CGRect actual=CGRectApplyAffineTransform(CGPathGetPathBoundingBox(path),api.transform(entry));
+        CGRect expected=visit==1?CGRectApplyAffineTransform(shape,CGAffineTransformMake(1.5,0,0,.75,7,5)):
+            (visit==0?plain:clippedShape);
+        if (!rectNear(actual,expected)) {valid=NO;*stop=true;return;}
+        if (visit==0) {
+            verified.normalMode=api.mode(entry);
+            verified.normalBlend=api.blend(entry);
+            valid=(!stack||api.infiniteClip(stack))&&fabs(api.alpha(entry)-1)<.001;
+        } else if (visit==1) {
+            verified.evenOddMode=api.mode(entry);
+            verified.multiplyBlend=api.blend(entry);
+            valid=stack&&!api.infiniteClip(stack)&&rectNear(api.clipRect(stack),clip)&&
+                fabs(api.alpha(entry)-.625)<.001&&fabs(CGColorGetAlpha(color)-.8)<.001;
+        } else {
+            valid=stack&&!api.infiniteClip(stack)&&!finiteRect(api.clipRect(stack));
+        }
+        if (!valid) *stop=true;
+    }];
+    verified.verified=valid&&index==3&&verified.normalMode!=verified.evenOddMode&&
+        verified.normalBlend!=verified.multiplyBlend;
+    return verified;
+}
+
+NSArray<NFVectorPaint *> *NFImportVectorDisplayList(NFNativeDisplayList *list,CGRect bounds,NSString **reason) {
+    if (reason) *reason=nil;
+    static NFEntryAPI api;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{api=loadEntryAPI();});
+    if (!api.verified||!list||!finiteRect(bounds)||CGRectIsEmpty(bounds)||list.entryCount>16000) {
+        if (reason) *reason=api.verified?@"Invalid vector recording or entry count":@"Core Graphics command interface did not pass its geometry probe";
+        return nil;
+    }
+    NSMutableArray<NFVectorPaint *> *paints=[NSMutableArray arrayWithCapacity:list.entryCount];
+    __block NSString *failure=nil;
+    __block NSUInteger visited=0;
+    [list enumerateEntries:^(const void *entry,bool *stop) {
+        visited++;
+        if (api.type(entry)!=api.pathType||api.hidden(entry)||api.style(entry)||api.mask(entry)) {
+            failure=@"The recording contains an unsupported native drawing operation";
+            *stop=true;return;
+        }
+        unsigned mode=api.mode(entry),operation=api.blend(entry);
+        if ((mode!=api.normalMode&&mode!=api.evenOddMode)||
+            (operation!=api.normalBlend&&operation!=api.multiplyBlend)) {
+            failure=@"The recording uses an unsupported native fill or blend mode";
+            *stop=true;return;
+        }
+        CGRect clip=bounds;
+        const void *stack=api.clipStack(entry);
+        if (stack&&!api.infiniteClip(stack)) {
+            CGRect recorded=api.clipRect(stack);
+            if (!finiteRect(recorded)) {failure=@"The recording requires nonrectangular clipping";*stop=true;return;}
+            clip=CGRectIntersection(clip,recorded);
+        }
+        if (CGRectIsEmpty(clip)) return;
+        CGPathRef path=api.path(entry);
+        CGColorRef color=api.color(entry);
+        CGFloat alpha=api.alpha(entry);
+        if (!path||!color||!isfinite(alpha)||alpha<0||alpha>1) {
+            failure=@"The recording has an invalid native fill";
+            *stop=true;return;
+        }
+        CGAffineTransform transform=api.transform(entry);
+        CGPathRef outline=CGPathCreateCopyByTransformingPath(path,&transform);
+        CGColorRef adjusted=CGColorCreateCopyWithAlpha(color,CGColorGetAlpha(color)*alpha);
+        if (!outline||!adjusted) failure=@"Unable to retain native fill geometry";
+        else if (!CGPathIsEmpty(outline)) {
+            NFVectorPaint *paint=[[NFVectorPaint alloc] initWithOutline:outline color:adjusted clip:clip
+                evenOdd:mode==api.evenOddMode blend:operation==api.multiplyBlend?NFVectorBlendMultiply:NFVectorBlendNormal];
+            if (paint) [paints addObject:paint];
+            else failure=@"The recording has invalid vector geometry";
+        }
+        if (outline) CGPathRelease(outline);
+        if (adjusted) CGColorRelease(adjusted);
+        if (failure) *stop=true;
+    }];
+    if (!failure&&visited!=list.entryCount) failure=@"The recording was incomplete";
+    if (reason) *reason=failure;
+    return failure?nil:[paints copy];
+}
