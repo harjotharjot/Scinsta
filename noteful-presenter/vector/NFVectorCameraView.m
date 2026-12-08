@@ -1,5 +1,6 @@
 #import "NFVectorCameraView.h"
 #import <math.h>
+#import <TargetConditionals.h>
 
 @interface NFVectorCameraView () <MTKViewDelegate>
 @end
@@ -58,6 +59,14 @@
     if (!frame) return;
     id<MTLCommandBuffer> commands=[_queue commandBuffer];
     if (![scene encodeViewport:camera texture:frame.texture commandBuffer:commands]) return;
+    void (^completed)(BOOL)=self.didCompleteFrame;
+    if (completed) {
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+            BOOL ok=buffer.status==MTLCommandBufferStatusCompleted;
+            dispatch_async(dispatch_get_main_queue(),^{completed(ok);});
+        }];
+    }
+#if !TARGET_OS_SIMULATOR
     void (^presented)(CFTimeInterval)=self.didPresentFrame;
     if (presented) {
         [frame addPresentedHandler:^(id<MTLDrawable> drawable) {
@@ -65,6 +74,7 @@
             dispatch_async(dispatch_get_main_queue(),^{presented(timestamp);});
         }];
     }
+#endif
     [commands presentDrawable:frame];
     [commands commit];
 }

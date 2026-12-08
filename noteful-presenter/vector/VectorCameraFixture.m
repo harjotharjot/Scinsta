@@ -10,7 +10,7 @@
     CADisplayLink *_link;
     CFTimeInterval _start;
     NSMutableArray<NSNumber *> *_presentations;
-    NSUInteger _zeroTimestamps;
+    NSUInteger _zeroTimestamps,_completedFrames,_failedCommands;
 }
 
 static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
@@ -69,6 +69,12 @@ static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
         if (time>0) [s->_presentations addObject:@(time)];
         else s->_zeroTimestamps++;
     };
+    _view.didCompleteFrame=^(BOOL success) {
+        NFVectorFixtureApp *s=weakSelf;
+        if (!s) return;
+        if (success) s->_completedFrames++;
+        else s->_failedCommands++;
+    };
     _link=[CADisplayLink displayLinkWithTarget:self selector:@selector(moveCamera:)];
     _link.preferredFramesPerSecond=60;
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -83,9 +89,11 @@ static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
         _link=nil;
         _view.paused=YES;
         _view.didPresentFrame=nil;
+        _view.didCompleteFrame=nil;
         NSTimeInterval span=_presentations.lastObject.doubleValue-_presentations.firstObject.doubleValue;
         NSMutableDictionary *report=[@{@"scene":@YES,@"shown":@(_presentations.count),
-              @"zero_timestamps":@(_zeroTimestamps),@"geometry_bytes":@(_view.vectorScene.residentGeometryBytes)} mutableCopy];
+              @"zero_timestamps":@(_zeroTimestamps),@"completed_gpu_commands":@(_completedFrames),
+              @"failed_gpu_commands":@(_failedCommands),@"geometry_bytes":@(_view.vectorScene.residentGeometryBytes)} mutableCopy];
         if (span>0) report[@"presented_fps"]=@((_presentations.count-1)/span);
         [self writeReport:report];
         return;

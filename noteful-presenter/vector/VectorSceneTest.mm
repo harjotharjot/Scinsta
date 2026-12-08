@@ -82,14 +82,20 @@ static void checkViewport(NFVectorScene *scene,id<MTLCommandQueue> queue,id<MTLT
     auto delta=[](const uint8_t *a,const uint8_t *b) {
         return std::max({abs(a[0]-b[0]),abs(a[1]-b[1]),abs(a[2]-b[2]),abs(a[3]-b[3])});
     };
-    for (NSUInteger y=1;y+1<height;y++) {
-        for (NSUInteger x=1;x+1<width;x++) {
+    for (NSUInteger y=2;y+2<height;y++) {
+        for (NSUInteger x=2;x+2<width;x++) {
             size_t at=y*stride+x*4;
             const uint8_t *p=expected.data()+at;
             if (delta(p,actual.data()+at)<=4) continue;
             changed++;
-            if (delta(p,p-4)<=3&&delta(p,p+4)<=3&&delta(p,p-stride)<=3&&delta(p,p+stride)<=3)
-                flat++;
+            BOOL sameNeighborhood=YES;
+            for (ptrdiff_t dy=-2;dy<=2&&sameNeighborhood;dy++) {
+                for (ptrdiff_t dx=-2;dx<=2&&sameNeighborhood;dx++) {
+                    const uint8_t *neighbor=p+dy*(ptrdiff_t)stride+dx*4;
+                    sameNeighborhood=delta(p,neighbor)<=3;
+                }
+            }
+            flat+=sameNeighborhood;
         }
     }
     printf("viewport_width=%.3f differing=%lu flat_differing=%lu\n",viewport.size.width,

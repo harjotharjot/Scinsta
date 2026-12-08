@@ -92,7 +92,7 @@ jobs:
           done
           cat results/VectorCameraResults.json
           xcrun simctl io "$device" screenshot results/vector-camera.png
-          python3 -c 'import json; assert json.load(open("results/VectorCameraResults.json"))["scene"]'
+          python3 -c 'import json; r=json.load(open("results/VectorCameraResults.json")); assert r["scene"] and r["completed_gpu_commands"]>0 and r["failed_gpu_commands"]==0, r'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
