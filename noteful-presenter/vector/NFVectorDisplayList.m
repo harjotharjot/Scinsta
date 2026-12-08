@@ -30,6 +30,10 @@ static BOOL rectNear(CGRect a,CGRect b) {
         fabs(a.size.width-b.size.width)<.001&&fabs(a.size.height-b.size.height)<.001;
 }
 
+static BOOL unsupportedEntry(NFEntryAPI api,const void *entry) {
+    return (api.hidden&&api.hidden(entry))||api.style(entry)||api.mask(entry);
+}
+
 static void fillProbe(CGContextRef context,CGRect bounds,BOOL alternate) {
     CGPathRef path=CGPathCreateWithEllipseInRect(bounds,NULL);
     if (!path) return;
@@ -43,9 +47,10 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
     NFEntryAPI api={0};
     void *framework=dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",RTLD_LOCAL|RTLD_NOLOAD);
     if (!framework) {*reason=@"Core Graphics is unavailable";return api;}
-#define NF_ENTRY(field, symbol) api.field=dlsym(framework,symbol); if (!api.field) {*reason=@"Unavailable Core Graphics symbol " @symbol;return api;}
+    NSMutableArray<NSString *> *missing=[NSMutableArray array];
+#define NF_ENTRY(field, symbol) api.field=dlsym(framework,symbol); if (!api.field) [missing addObject:@symbol]
     NF_ENTRY(type,"CGDisplayListEntryGetType");
-    NF_ENTRY(hidden,"CGDisplayListEntryIsHidden");
+    api.hidden=dlsym(framework,"CGDisplayListEntryIsHidden");
     NF_ENTRY(path,"CGDisplayListEntryPathGetPath");
     NF_ENTRY(transform,"CGDisplayListEntryPathGetCTM");
     NF_ENTRY(mode,"CGDisplayListEntryPathGetDrawingMode");
@@ -58,6 +63,10 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
     NF_ENTRY(infiniteClip,"CGClipStackIsInfinite");
     NF_ENTRY(clipRect,"CGClipStackGetRect");
 #undef NF_ENTRY
+    if (missing.count) {
+        *reason=[NSString stringWithFormat:@"Unavailable Core Graphics symbols %@",[missing componentsJoinedByString:@", "]];
+        return api;
+    }
 
     CGRect plain=CGRectMake(2,3,8,11),shape=CGRectMake(8,12,16,18),clippedShape=CGRectMake(13,13,12,12);
     CGRect clip=CGRectMake(12,14,42,39);
@@ -89,7 +98,7 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
     __block NSString *failure=nil;
     [probe enumerateEntries:^(const void *entry,bool *stop) {
         unsigned visit=index++;
-        if (visit>2||api.hidden(entry)||api.style(entry)||api.mask(entry)) valid=NO;
+        if (visit>2||unsupportedEntry(api,entry)) valid=NO;
         else if (visit==0) verified.pathType=api.type(entry);
         else valid=api.type(entry)==verified.pathType;
         if (!valid) {
@@ -155,7 +164,7 @@ NSArray<NFVectorPaint *> *NFImportVectorDisplayList(NFNativeDisplayList *list,CG
     __block NSUInteger visited=0;
     [list enumerateEntries:^(const void *entry,bool *stop) {
         visited++;
-        if (api.type(entry)!=api.pathType||api.hidden(entry)||api.style(entry)||api.mask(entry)) {
+        if (api.type(entry)!=api.pathType||unsupportedEntry(api,entry)) {
             failure=@"The recording contains an unsupported native drawing operation";
             *stop=true;return;
         }
