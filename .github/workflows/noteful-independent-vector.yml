@@ -31,7 +31,7 @@ jobs:
             noteful-presenter/vector/VectorSceneTest.mm \
             -o /tmp/nf-independent-vector
           set -o pipefail
-          /tmp/nf-independent-vector | tee out/vector-comparison.txt
+          /tmp/nf-independent-vector 2>&1 | tee out/vector-comparison.txt
       - name: Compile the independent encoder for iOS arm64
         run: |
           xcrun --sdk iphoneos clang++ -std=c++17 -arch arm64 -miphoneos-version-min=16.4 \

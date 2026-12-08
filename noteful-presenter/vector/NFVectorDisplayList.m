@@ -39,11 +39,11 @@ static void fillProbe(CGContextRef context,CGRect bounds,BOOL alternate) {
     else CGContextFillPath(context);
 }
 
-static NFEntryAPI loadEntryAPI(void) {
+static NFEntryAPI loadEntryAPI(NSString **reason) {
     NFEntryAPI api={0};
     void *framework=dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",RTLD_LOCAL|RTLD_NOLOAD);
-    if (!framework) return api;
-#define NF_ENTRY(field, symbol) api.field=dlsym(framework,symbol); if (!api.field) return api
+    if (!framework) {*reason=@"Core Graphics is unavailable";return api;}
+#define NF_ENTRY(field, symbol) api.field=dlsym(framework,symbol); if (!api.field) {*reason=@"Unavailable Core Graphics symbol " @symbol;return api;}
     NF_ENTRY(type,"CGDisplayListEntryGetType");
     NF_ENTRY(hidden,"CGDisplayListEntryIsHidden");
     NF_ENTRY(path,"CGDisplayListEntryPathGetPath");
@@ -61,7 +61,8 @@ static NFEntryAPI loadEntryAPI(void) {
 
     CGRect plain=CGRectMake(2,3,8,11),shape=CGRectMake(8,12,16,18),clippedShape=CGRectMake(13,13,12,12);
     CGRect clip=CGRectMake(12,14,42,39);
-    NFNativeDisplayList *probe=[NFNativeDisplayList recordBounds:CGRectMake(0,0,100,100) draw:^BOOL(CGContextRef context) {
+    CGRect page=CGRectMake(0,0,100,100);
+    NFNativeDisplayList *probe=[NFNativeDisplayList recordBounds:page draw:^BOOL(CGContextRef context) {
         CGContextSetRGBFillColor(context,.1,.2,.3,1);
         fillProbe(context,plain,NO);
         CGContextSaveGState(context);
@@ -78,30 +79,42 @@ static NFEntryAPI loadEntryAPI(void) {
         fillProbe(context,clippedShape,NO);
         return YES;
     }];
-    if (probe.entryCount!=3) return api;
+    if (probe.entryCount!=3) {
+        *reason=[NSString stringWithFormat:@"Core Graphics geometry probe recorded %zu entries",probe.entryCount];
+        return api;
+    }
     __block NFEntryAPI verified=api;
     __block unsigned index=0;
     __block BOOL valid=YES;
+    __block NSString *failure=nil;
     [probe enumerateEntries:^(const void *entry,bool *stop) {
         unsigned visit=index++;
         if (visit>2||api.hidden(entry)||api.style(entry)||api.mask(entry)) valid=NO;
         else if (visit==0) verified.pathType=api.type(entry);
         else valid=api.type(entry)==verified.pathType;
-        if (!valid) { *stop=true;return; }
+        if (!valid) {
+            failure=[NSString stringWithFormat:@"Unsupported geometry probe entry %u of type %u",visit,api.type(entry)];
+            *stop=true;return;
+        }
         CGPathRef path=api.path(entry);
         CGColorRef color=api.color(entry);
         const void *stack=api.clipStack(entry);
         if (!path||!color||CFGetTypeID(path)!=CGPathGetTypeID()||CFGetTypeID(color)!=CGColorGetTypeID()) {
+            failure=[NSString stringWithFormat:@"Geometry probe entry %u lacks a path or color",visit];
             valid=NO;*stop=true;return;
         }
         CGRect actual=CGRectApplyAffineTransform(CGPathGetPathBoundingBox(path),api.transform(entry));
         CGRect expected=visit==1?CGRectApplyAffineTransform(shape,CGAffineTransformMake(1.5,0,0,.75,7,5)):
             (visit==0?plain:clippedShape);
-        if (!rectNear(actual,expected)) {valid=NO;*stop=true;return;}
+        if (!rectNear(actual,expected)) {
+            failure=[NSString stringWithFormat:@"Geometry probe entry %u has bounds (%g,%g,%g,%g)",
+                visit,actual.origin.x,actual.origin.y,actual.size.width,actual.size.height];
+            valid=NO;*stop=true;return;
+        }
         if (visit==0) {
             verified.normalMode=api.mode(entry);
             verified.normalBlend=api.blend(entry);
-            valid=(!stack||api.infiniteClip(stack))&&fabs(api.alpha(entry)-1)<.001;
+            valid=(!stack||api.infiniteClip(stack)||rectNear(api.clipRect(stack),page))&&fabs(api.alpha(entry)-1)<.001;
         } else if (visit==1) {
             verified.evenOddMode=api.mode(entry);
             verified.multiplyBlend=api.blend(entry);
@@ -110,20 +123,31 @@ static NFEntryAPI loadEntryAPI(void) {
         } else {
             valid=stack&&!api.infiniteClip(stack)&&!finiteRect(api.clipRect(stack));
         }
-        if (!valid) *stop=true;
+        if (!valid) {
+            CGRect sampled=stack?api.clipRect(stack):CGRectNull;
+            failure=[NSString stringWithFormat:@"Geometry probe entry %u has alpha %g, color alpha %g and clip (%g,%g,%g,%g)",
+                visit,api.alpha(entry),CGColorGetAlpha(color),sampled.origin.x,sampled.origin.y,sampled.size.width,sampled.size.height];
+            *stop=true;
+        }
     }];
     verified.verified=valid&&index==3&&verified.normalMode!=verified.evenOddMode&&
         verified.normalBlend!=verified.multiplyBlend;
+    if (!verified.verified) *reason=failure?:@"Core Graphics collapsed the geometry probe modes";
     return verified;
 }
 
 NSArray<NFVectorPaint *> *NFImportVectorDisplayList(NFNativeDisplayList *list,CGRect bounds,NSString **reason) {
     if (reason) *reason=nil;
     static NFEntryAPI api;
+    static NSString *calibrationFailure;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{api=loadEntryAPI();});
+    dispatch_once(&once, ^{
+        NSString *failure=nil;
+        api=loadEntryAPI(&failure);
+        calibrationFailure=failure;
+    });
     if (!api.verified||!list||!finiteRect(bounds)||CGRectIsEmpty(bounds)||list.entryCount>16000) {
-        if (reason) *reason=api.verified?@"Invalid vector recording or entry count":@"Core Graphics command interface did not pass its geometry probe";
+        if (reason) *reason=api.verified?@"Invalid vector recording or entry count":calibrationFailure;
         return nil;
     }
     NSMutableArray<NFVectorPaint *> *paints=[NSMutableArray arrayWithCapacity:list.entryCount];
