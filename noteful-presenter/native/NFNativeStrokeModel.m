@@ -2,7 +2,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
+#import <mach/vm_map.h>
 #import <math.h>
 #import <stdint.h>
 #import <string.h>
@@ -10,7 +10,7 @@
 @interface NFNativeStroke ()
 @property(nonatomic,readwrite) int64_t strokeID,timestamp,zPosition;
 @property(nonatomic,readwrite) CGRect bounds;
-@property(nonatomic,readwrite) NSData *points,*thickness,*opacity,*styleBytes;
+@property(nonatomic,readwrite,strong) NSData *points,*thickness,*opacity,*styleBytes;
 @property(nonatomic,readwrite) double baseThickness,baseOpacity;
 @property(nonatomic,readwrite) NSUInteger erasureCount;
 @property(nonatomic,readwrite) BOOL hasMask;
@@ -18,7 +18,7 @@
 @implementation NFNativeStroke
 @end
 @interface NFNativePageGeometry ()
-@property(nonatomic,readwrite) NSArray<NFNativeStroke *> *strokes;
+@property(nonatomic,readwrite,strong) NSArray<NFNativeStroke *> *strokes;
 @property(nonatomic,readwrite) NSUInteger nonStrokeCount;
 @end
 @implementation NFNativePageGeometry
@@ -36,8 +36,8 @@ __asm__(".text\n.p2align 2\n.private_extern _NFNativeSorted\n"
 
 static BOOL safeRead(const void *p,void *out,size_t bytes){
     if(!p||!out||!bytes)return NO;
-    mach_vm_size_t got=0;
-    kern_return_t kr=mach_vm_read_overwrite(mach_task_self(),(mach_vm_address_t)p,bytes,(mach_vm_address_t)out,&got);
+    vm_size_t got=0;
+    kern_return_t kr=vm_read_overwrite(mach_task_self(),(vm_address_t)p,(vm_size_t)bytes,(vm_address_t)out,&got);
     return kr==KERN_SUCCESS&&got==bytes;
 }
 static BOOL getPtr(const void *p,uintptr_t *out){return safeRead(p,out,sizeof(*out));}
