@@ -8,7 +8,6 @@ typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
     NFVectorFrameSkipEncodingFailed,
     NFVectorFrameSkipSupersededRevision,
     NFVectorFrameSkipExpiredCamera,
-    NFVectorFrameSkipWorkingSurfacesBusy,
 };
 
 @interface NFVectorCameraView : MTKView
