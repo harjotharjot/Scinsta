@@ -69,6 +69,22 @@ jobs:
             -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
             noteful-presenter/NFViewport.m noteful-presenter/NFNativeDisplayList.m \
             -o /tmp/NFViewport.dylib
+      - name: Verify native tile-program capture on the producer pixel grid
+        run: |
+          xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -framework Foundation -framework CoreGraphics \
+            noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFNativeTileProgram.m \
+            noteful-presenter/tests/NativeTileProgramTest.m -o /tmp/nf-native-tile-program
+          set -o pipefail
+          /tmp/nf-native-tile-program | tee out/cg-native-tile-program-test.txt
+      - name: Link the native producer adapter for iOS
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -dynamiclib \
+            -install_name @rpath/NFNativeTileCapture.dylib \
+            -framework Foundation -framework UIKit -framework CoreGraphics \
+            noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFNativeTileProgram.m \
+            noteful-presenter/NFNativeTileCapture.m -o /tmp/NFNativeTileCapture.dylib
       - name: Link the iPad drawable candidate
         run: |
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
