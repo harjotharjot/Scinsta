@@ -95,6 +95,10 @@
 }
 
 - (BOOL)renderViewport:(CGRect)viewport {
+    return [self renderViewport:viewport modelYDown:NO clip:CGRectNull];
+}
+
+- (BOOL)renderViewport:(CGRect)viewport modelYDown:(BOOL)yDown clip:(CGRect)clip {
     if (!isfinite(viewport.origin.x) || !isfinite(viewport.origin.y) ||
         !isfinite(viewport.size.width) || !isfinite(viewport.size.height) ||
         viewport.size.width<=0 || viewport.size.height<=0) return NO;
@@ -108,8 +112,10 @@
         CGContextSaveGState(context);
         CGContextClearRect(context,CGRectMake(0,0,self->_width,CGBitmapContextGetHeight(context)));
         CGContextTranslateCTM(context,0,-(CGFloat)band.bottom);
-        CGContextScaleCTM(context,scaleX,scaleY);
+        if (yDown) CGContextTranslateCTM(context,0,(CGFloat)self->_height);
+        CGContextScaleCTM(context,scaleX,yDown ? -scaleY : scaleY);
         CGContextTranslateCTM(context,-viewport.origin.x,-viewport.origin.y);
+        if (!CGRectIsNull(clip)) CGContextClipToRect(context,clip);
         [band.list drawInContext:context];
         CGContextRestoreGState(context);
         const uint8_t *bandPixels=band.storage.bytes;

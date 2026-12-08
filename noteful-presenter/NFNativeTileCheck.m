@@ -1,0 +1,58 @@
+#import "NFNativeTileCheck.h"
+#import <stdlib.h>
+
+static CGContextRef contextFor(NSMutableData *storage, size_t w, size_t h) {
+    CGColorSpaceRef color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!color) return NULL;
+    CGContextRef context=CGBitmapContextCreate(storage.mutableBytes,w,h,8,w*4,color,
+                                               kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(color);
+    return context;
+}
+
+static unsigned difference(const uint8_t *a,const uint8_t *b) {
+    unsigned worst=0;
+    for (size_t c=0;c<4;c++) {
+        unsigned delta=(unsigned)abs(a[c]-b[c]);
+        if (delta>worst) worst=delta;
+    }
+    return worst;
+}
+
+NFNativeTileComparison NFCompareNativeTile(NFNativeDisplayList *recording,
+                                           CGImageRef image,CGRect frame) {
+    NFNativeTileComparison result={0};
+    if (!recording || !image || CGRectIsEmpty(frame)) return result;
+    const size_t w=CGImageGetWidth(image), h=CGImageGetHeight(image);
+    if (w<5 || h<5 || w>2048 || h>2048 || w*h>2000000) return result;
+    NSMutableData *reference=[NSMutableData dataWithLength:w*h*4];
+    NSMutableData *candidate=[NSMutableData dataWithLength:w*h*4];
+    CGContextRef ref=contextFor(reference,w,h), replay=contextFor(candidate,w,h);
+    if (ref && replay) {
+        CGContextSetInterpolationQuality(ref,kCGInterpolationNone);
+        CGContextDrawImage(ref,CGRectMake(0,0,w,h),image);
+        CGContextTranslateCTM(replay,0,h);
+        CGContextScaleCTM(replay,w/frame.size.width,-h/frame.size.height);
+        CGContextTranslateCTM(replay,-frame.origin.x,-frame.origin.y);
+        [recording drawInContext:replay];
+        CGContextFlush(ref);
+        CGContextFlush(replay);
+        const uint8_t *a=reference.bytes, *b=candidate.bytes;
+        const size_t stride=w*4;
+        for (size_t y=2;y<h-2;y++) {
+            for (size_t x=2;x<w-2;x++) {
+                const uint8_t *p=a+y*stride+x*4, *q=b+y*stride+x*4;
+                result.pixels++;
+                unsigned delta=difference(p,q);
+                BOOL edge=difference(p,p-4)>6 || difference(p,p+4)>6 ||
+                          difference(p,p-stride)>6 || difference(p,p+stride)>6;
+                result.textured+=edge;
+                result.different+=delta>8;
+                result.interior+=delta>24 && !edge;
+            }
+        }
+    }
+    if (ref) CGContextRelease(ref);
+    if (replay) CGContextRelease(replay);
+    return result;
+}

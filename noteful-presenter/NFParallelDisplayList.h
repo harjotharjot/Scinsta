@@ -18,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic,readonly) size_t bytesPerRow;
 @property(nonatomic,readonly) const void *pixels;
 - (BOOL)renderViewport:(CGRect)viewport;
+- (BOOL)renderViewport:(CGRect)viewport modelYDown:(BOOL)yDown clip:(CGRect)clip;
 // After submitting a blit, keep this target alive and wait for the command
 // buffer before using its source pixels for a different frame.
 - (BOOL)encodeBlitToTexture:(id<MTLTexture>)texture
