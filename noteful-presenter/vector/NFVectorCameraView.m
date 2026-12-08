@@ -2,13 +2,26 @@
 #import <math.h>
 #import <TargetConditionals.h>
 
+@interface NFPreparedCameraFrame : NSObject
+@property(nonatomic,strong) id<MTLTexture> texture;
+@property(nonatomic) uint64_t revision;
+@property(nonatomic) CGRect camera;
+@property(nonatomic) CFTimeInterval cameraTime;
+@property(nonatomic) BOOL inUse;
+@end
+@implementation NFPreparedCameraFrame
+@end
+
 @interface NFVectorCameraView () <MTKViewDelegate>
 @end
 
 @implementation NFVectorCameraView {
     id<MTLCommandQueue> _queue;
+    id<MTLCommandQueue> _preparationQueue;
     dispatch_queue_t _preparePDF;
     BOOL _preparing;
+    NSMutableArray<NFPreparedCameraFrame *> *_workingFrames;
+    NFPreparedCameraFrame *_readyFrame;
     CGRect _pinchStart;
     CGPoint _modelAnchor;
     CGRect _viewport;
@@ -18,7 +31,9 @@
 - (instancetype)initWithFrame:(CGRect)frame device:(id<MTLDevice>)device {
     if (!(self=[super initWithFrame:frame device:device])) return nil;
     _queue=[self.device newCommandQueue];
-    if (!_queue) return nil;
+    _preparationQueue=[self.device newCommandQueue];
+    if (!_queue||!_preparationQueue) return nil;
+    _workingFrames=[NSMutableArray arrayWithCapacity:3];
     _preparePDF=dispatch_queue_create("noteful.independent-pdf-frame",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
     _viewport=CGRectMake(0,0,frame.size.width,frame.size.height);
@@ -66,10 +81,14 @@
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
     (void)view;
     (void)size;
+    _readyFrame.inUse=NO;
+    _readyFrame=nil;
 }
 
 - (BOOL)installPage:(NFIndependentPage *)page revision:(uint64_t)revision {
     if (!NSThread.isMainThread||revision<=_revision) return NO;
+    _readyFrame.inUse=NO;
+    _readyFrame=nil;
     _page=page;
     _revision=revision;
     return YES;
@@ -97,6 +116,7 @@
     (void)cameraTime;
     [commands presentDrawable:frame];
     [commands commit];
+    if (self.didSubmitFrame) self.didSubmitFrame(cameraTime,CACurrentMediaTime());
 }
 
 - (void)skip:(NFVectorFrameSkip)reason {
@@ -110,12 +130,125 @@
     if (failed) failed(result);
 }
 
+- (NFPreparedCameraFrame *)acquireWorkingFrameForSize:(CGSize)size {
+    if (!isfinite(size.width)||!isfinite(size.height)||size.width<1||size.height<1||
+        size.width>8192||size.height>8192||size.width*size.height>16*1024*1024) return nil;
+    for (NFPreparedCameraFrame *frame in _workingFrames) {
+        if (!frame.inUse && frame.texture.width==size.width && frame.texture.height==size.height) {
+            frame.inUse=YES;
+            return frame;
+        }
+    }
+    NSIndexSet *unused=[_workingFrames indexesOfObjectsPassingTest:^BOOL(NFPreparedCameraFrame *frame,
+                                                                        __unused NSUInteger index,
+                                                                        __unused BOOL *stop) {
+        return !frame.inUse;
+    }];
+    [_workingFrames removeObjectsAtIndexes:unused];
+    if (_workingFrames.count>=3) return nil;
+    MTLTextureDescriptor *descriptor=[MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:self.colorPixelFormat width:(NSUInteger)size.width
+                                       height:(NSUInteger)size.height mipmapped:NO];
+    descriptor.storageMode=MTLStorageModePrivate;
+    descriptor.usage=MTLTextureUsageRenderTarget;
+    NFPreparedCameraFrame *frame=[NFPreparedCameraFrame new];
+    frame.texture=[self.device newTextureWithDescriptor:descriptor];
+    if (!frame.texture) return nil;
+    frame.inUse=YES;
+    [_workingFrames addObject:frame];
+    return frame;
+}
+
+- (void)finishPreparing:(NFPreparedCameraFrame *)frame result:(NFIndependentFrameResult)result {
+    _preparing=NO;
+    if (result!=NFIndependentFrameEncoded) {
+        frame.inUse=NO;
+        [self encodingFailed:result];
+        return;
+    }
+    CGSize currentSize=self.drawableSize;
+    if (self.revision!=frame.revision || currentSize.width!=frame.texture.width ||
+        currentSize.height!=frame.texture.height) {
+        frame.inUse=NO;
+        [self skip:NFVectorFrameSkipSupersededRevision];
+        return;
+    }
+    _readyFrame.inUse=NO;
+    _readyFrame=frame;
+}
+
+- (void)preparePage:(NFIndependentPage *)page camera:(CGRect)camera size:(CGSize)size {
+    if (_preparing) return;
+    NFPreparedCameraFrame *frame=[self acquireWorkingFrameForSize:size];
+    if (!frame) {
+        [self skip:NFVectorFrameSkipWorkingSurfacesBusy];
+        return;
+    }
+    frame.revision=self.revision;
+    frame.camera=camera;
+    frame.cameraTime=_cameraTime;
+    _preparing=YES;
+    dispatch_async(_preparePDF,^{
+        id<MTLCommandBuffer> commands=[self->_preparationQueue commandBuffer];
+        NFIndependentFrameResult result=[page prepareViewport:camera texture:frame.texture commandBuffer:commands];
+        if (result!=NFIndependentFrameEncoded) {
+            dispatch_async(dispatch_get_main_queue(),^{[self finishPreparing:frame result:result];});
+            return;
+        }
+        [commands addCompletedHandler:^(id<MTLCommandBuffer> complete) {
+            NFIndependentFrameResult completed=complete.status==MTLCommandBufferStatusCompleted?
+                NFIndependentFrameEncoded:NFIndependentFrameInkEncodingFailed;
+            dispatch_async(dispatch_get_main_queue(),^{[self finishPreparing:frame result:completed];});
+        });
+        [commands commit];
+    });
+}
+
+- (void)presentPreparedFrameInView:(MTKView *)view {
+    NFPreparedCameraFrame *frame=_readyFrame;
+    if (!frame) {
+        [self skip:NFVectorFrameSkipPDFBusy];
+        return;
+    }
+    _readyFrame=nil;
+    // A prepared PDF and its ink share exactly one camera. Drop an expired
+    // camera sample before it can replace a newer pose on screen.
+    if (!CGRectEqualToRect(frame.camera,_viewport) && _cameraTime-frame.cameraTime>2./self.preferredFramesPerSecond) {
+        frame.inUse=NO;
+        [self skip:NFVectorFrameSkipExpiredCamera];
+        return;
+    }
+    id<CAMetalDrawable> drawable=view.currentDrawable;
+    id<MTLTexture> texture=drawable.texture;
+    if (texture.width!=frame.texture.width||texture.height!=frame.texture.height) {
+        frame.inUse=NO;
+        [self skip:NFVectorFrameSkipDrawableUnavailable];
+        return;
+    }
+    id<MTLCommandBuffer> commands=[_queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit=[commands blitCommandEncoder];
+    if (!blit) {
+        frame.inUse=NO;
+        [self encodingFailed:NFIndependentFramePDFTransferFailed];
+        return;
+    }
+    [blit copyFromTexture:frame.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+               sourceSize:MTLSizeMake(texture.width,texture.height,1) toTexture:texture
+         destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    [blit endEncoding];
+    [commands addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) {
+        dispatch_async(dispatch_get_main_queue(),^{frame.inUse=NO;});
+    }];
+    [self submit:commands drawable:drawable revision:frame.revision cameraTime:frame.cameraTime];
+}
+
 - (void)drawInMTKView:(MTKView *)view {
     NFIndependentPage *page=self.page;
     CGRect camera=self.viewport;
     if (!page || CGRectIsEmpty(camera)) return;
-    if (_preparing) {
-        [self skip:NFVectorFrameSkipPDFBusy];
+    if (page.requiresPDFRasterization) {
+        [self presentPreparedFrameInView:view];
+        [self preparePage:page camera:camera size:view.drawableSize];
         return;
     }
     id<CAMetalDrawable> frame=view.currentDrawable;
@@ -124,33 +257,9 @@
         return;
     }
     id<MTLCommandBuffer> commands=[_queue commandBuffer];
-    id<MTLTexture> texture=frame.texture;
-    uint64_t revision=self.revision;
-    CFTimeInterval cameraTime=_cameraTime;
-    if (!page.requiresPDFRasterization) {
-        NFIndependentFrameResult result=[page prepareViewport:camera texture:texture commandBuffer:commands];
-        if (result==NFIndependentFrameEncoded)
-            [self submit:commands drawable:frame revision:revision cameraTime:cameraTime];
-        else [self encodingFailed:result];
-        return;
-    }
-
-    // Keep PDF preparation off the gesture thread. PDF and ink in the
-    // prepared frame use the same pose and are submitted as one drawable.
-    _preparing=YES;
-    dispatch_async(_preparePDF,^{
-        NFIndependentFrameResult result=[page prepareViewport:camera texture:texture commandBuffer:commands];
-        dispatch_async(dispatch_get_main_queue(),^{
-            self->_preparing=NO;
-            if (result!=NFIndependentFrameEncoded) {
-                [self encodingFailed:result];
-            } else if (self.revision==revision) {
-                [self submit:commands drawable:frame revision:revision cameraTime:cameraTime];
-            } else {
-                [self skip:NFVectorFrameSkipSupersededRevision];
-                [commands commit]; // Release GPU storage without presenting an old revision.
-            }
-        });
-    });
+    NFIndependentFrameResult result=[page prepareViewport:camera texture:frame.texture commandBuffer:commands];
+    if (result==NFIndependentFrameEncoded)
+        [self submit:commands drawable:frame revision:self.revision cameraTime:_cameraTime];
+    else [self encodingFailed:result];
 }
 @end

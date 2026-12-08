@@ -11,9 +11,10 @@
     CFTimeInterval _start;
     NSMutableArray<NSNumber *> *_presentations;
     NSMutableArray<NSNumber *> *_cameraAges;
+    NSMutableArray<NSNumber *> *_submissionAges;
     NSMutableDictionary<NSNumber *,NSNumber *> *_shownByRevision;
     NSUInteger _zeroTimestamps,_completedFrames,_failedCommands,_revisionChanges;
-    NSUInteger _skips[NFVectorFrameSkipSupersededRevision+1];
+    NSUInteger _skips[NFVectorFrameSkipWorkingSurfacesBusy+1];
     NSUInteger _encodingFailures[NFIndependentFrameInkEncodingFailed+1];
     NFIndependentPage *_original,*_edited,*_erased;
     BOOL _staleRevisionRejected;
@@ -105,6 +106,7 @@ static CGPDFDocumentRef fixturePDF(void) {
 
     _presentations=[NSMutableArray array];
     _cameraAges=[NSMutableArray array];
+    _submissionAges=[NSMutableArray array];
     _shownByRevision=[NSMutableDictionary dictionary];
     __weak NFVectorFixtureApp *weakSelf=self;
     _view.didPresentFrame=^(uint64_t revision,CFTimeInterval cameraTime,CFTimeInterval time) {
@@ -123,9 +125,13 @@ static CGPDFDocumentRef fixturePDF(void) {
         if (success) s->_completedFrames++;
         else s->_failedCommands++;
     };
+    _view.didSubmitFrame=^(CFTimeInterval cameraTime,CFTimeInterval submittedTime) {
+        NFVectorFixtureApp *s=weakSelf;
+        if (s && submittedTime>=cameraTime) [s->_submissionAges addObject:@((submittedTime-cameraTime)*1000)];
+    };
     _view.didSkipFrame=^(NFVectorFrameSkip reason) {
         NFVectorFixtureApp *s=weakSelf;
-        if (s && reason<=NFVectorFrameSkipSupersededRevision) s->_skips[reason]++;
+        if (s && reason<=NFVectorFrameSkipWorkingSurfacesBusy) s->_skips[reason]++;
     };
     _view.didFailEncoding=^(NFIndependentFrameResult reason) {
         NFVectorFixtureApp *s=weakSelf;
@@ -146,6 +152,7 @@ static CGPDFDocumentRef fixturePDF(void) {
         _view.paused=YES;
         _view.didPresentFrame=nil;
         _view.didCompleteFrame=nil;
+        _view.didSubmitFrame=nil;
         _view.didSkipFrame=nil;
         _view.didFailEncoding=nil;
         [_presentations sortUsingSelector:@selector(compare:)];
@@ -156,16 +163,23 @@ static CGPDFDocumentRef fixturePDF(void) {
               @"revision_changes":@(_revisionChanges),@"revision":@(_view.revision),
               @"stale_revision_rejected":@(_staleRevisionRejected),@"raster_pdf":@(_view.page.requiresPDFRasterization),
               @"display_timestamps_available":@(_presentations.count>0),
+              @"submitted_frames":@(_submissionAges.count),
               @"skipped":@{@"pdf_busy":@(_skips[NFVectorFrameSkipPDFBusy]),
                             @"drawable_unavailable":@(_skips[NFVectorFrameSkipDrawableUnavailable]),
                             @"encoding_failed":@(_skips[NFVectorFrameSkipEncodingFailed]),
-                            @"superseded_revision":@(_skips[NFVectorFrameSkipSupersededRevision])},
+                            @"superseded_revision":@(_skips[NFVectorFrameSkipSupersededRevision]),
+                            @"expired_camera":@(_skips[NFVectorFrameSkipExpiredCamera]),
+                            @"working_surfaces_busy":@(_skips[NFVectorFrameSkipWorkingSurfacesBusy])},
               @"encoding_failures":@{@"invalid_target":@(_encodingFailures[NFIndependentFrameInvalidTarget]),
                   @"pdf_slots_busy":@(_encodingFailures[NFIndependentFramePDFSlotsBusy]),
                   @"pdf_target_allocation":@(_encodingFailures[NFIndependentFramePDFTargetAllocationFailed]),
                   @"pdf_drawing":@(_encodingFailures[NFIndependentFramePDFDrawingFailed]),
                   @"pdf_transfer":@(_encodingFailures[NFIndependentFramePDFTransferFailed]),
                   @"ink_encoding":@(_encodingFailures[NFIndependentFrameInkEncodingFailed])}} mutableCopy];
+        if (_submissionAges.count) {
+            [_submissionAges sortUsingSelector:@selector(compare:)];
+            report[@"camera_age_at_submission_p95_ms"]=_submissionAges[(_submissionAges.count-1)*95/100];
+        }
         if (span>0) {
             double maximumGap=0;
             NSUInteger misses=0;

@@ -7,6 +7,8 @@ typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
     NFVectorFrameSkipDrawableUnavailable,
     NFVectorFrameSkipEncodingFailed,
     NFVectorFrameSkipSupersededRevision,
+    NFVectorFrameSkipExpiredCamera,
+    NFVectorFrameSkipWorkingSurfacesBusy,
 };
 
 @interface NFVectorCameraView : MTKView
@@ -18,6 +20,7 @@ typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
 @property(nonatomic,copy,nullable) void (^didPresentFrame)(uint64_t revision,
     CFTimeInterval cameraTime,CFTimeInterval presentedTime);
 @property(nonatomic,copy,nullable) void (^didCompleteFrame)(BOOL successful);
+@property(nonatomic,copy,nullable) void (^didSubmitFrame)(CFTimeInterval cameraTime,CFTimeInterval submittedTime);
 @property(nonatomic,copy,nullable) void (^didSkipFrame)(NFVectorFrameSkip reason);
 @property(nonatomic,copy,nullable) void (^didFailEncoding)(NFIndependentFrameResult reason);
 @end
