@@ -39,7 +39,8 @@ static uint32_t diagFrame;
 static BOOL capturing, exporting;
 static CFTimeInterval epoch;
 static NSInteger initStatus;
-static uint64_t counts[80];
+static uint64_t counts[88];
+static NSMutableArray<NSString *> *validationReports;
 static NSString *const eventNames[] = {
  @"unused",@"init_attempt",@"signature_mismatch",@"class_missing",@"metadata_missing",@"initialized",
  @"tick",@"scan",@"found_layer",@"container_missing",@"container_parent",@"dark_mode",
@@ -51,7 +52,7 @@ static NSString *const eventNames[] = {
  @"cover_reused",@"cooldown",@"frame_budget",@"image_size_limit",@"draw_begin",@"callback",
  @"draw_end",@"callback_missing",@"image_not_opaque",@"cover_installed",@"cover_presentation",
  @"cover_removed",@"frame_end",@"record_start",@"record_stop",@"layer_class_other",@"payload_ok",
- @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled",@"hybrid_build_begin",@"hybrid_bitmap_valid",@"hybrid_gpu_valid",@"hybrid_build_rejected",@"hybrid_frame_submitted",@"hybrid_frame_completed",@"hybrid_frame_installed",@"hybrid_frame_stale",@"hybrid_input_invalidated",@"hybrid_fallback",@"hybrid_snapshot_changed"
+ @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled",@"hybrid_build_begin",@"hybrid_bitmap_valid",@"hybrid_gpu_valid",@"hybrid_build_rejected",@"hybrid_frame_submitted",@"hybrid_frame_completed",@"hybrid_frame_installed",@"hybrid_frame_stale",@"hybrid_input_invalidated",@"hybrid_fallback",@"hybrid_snapshot_changed",@"native_grid_sample",@"native_pass_test",@"native_grid_gpu_test",@"native_grid_gate_failed",@"native_grid_gate_passed"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
@@ -70,6 +71,7 @@ typedef struct {
   unsigned char audio[17];
   BOOL called;
   uint64_t drawFlags;
+  uint64_t drawMode; // 0: two contexts (1 then 14); otherwise one native option mask
   double drawMs;
   int resultCode;
 } DrawPayload;
@@ -179,12 +181,11 @@ static BOOL opaqueImage(CGImageRef image) {
   for(int i=3;i<sizeof(pixels);i+=4)if(pixels[i]<250)return NO;
   return YES;
 }
-static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat sy) {
-  double width=ceil(rect.size.width*sx),height=ceil(rect.size.height*sy);
-  if(width<1||height<1||width>8192||height>8192||width*height>10000000){payload->resultCode=38;return nil;}
-  CFTimeInterval drawStart=CACurrentMediaTime();ev(39,nil,width,height,sx,sy);
-  // Render at actual output pixel dimensions. No low-resolution preview, queue wait or cache change.
-  sx=width/rect.size.width;sy=height/rect.size.height;
+static UIImage *renderPagePixels(DrawPayload *payload,CGRect rect,NSUInteger width,NSUInteger height) {
+  if(!validRect(rect)||width<1||height<1||width>8192||height>8192||width*(double)height>10000000){payload->resultCode=38;return nil;}
+  CFTimeInterval drawStart=CACurrentMediaTime();ev(39,nil,width,height,0,0);
+  // Reproduce the native tile pixel grid without an extra ceil or resampling.
+  CGFloat sx=(double)width/rect.size.width,sy=(double)height/rect.size.height;
   CGAffineTransform transform=CGAffineTransformMake(sx,0,0,sy,-rect.origin.x*sx,-rect.origin.y*sy);
   UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat new];
   format.scale=1;format.opaque=NO;format.preferredRange=UIGraphicsImageRendererFormatRangeStandard;
@@ -197,11 +198,12 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
   // independent native-tile reference has accepted this adapter.
   __block BOOL complete=NO;
   UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
-    payload->called=NO;payload->drawFlags=1;
+    payload->called=NO;payload->drawFlags=payload->drawMode?:1;
     CGContextSaveGState(ctx.CGContext);
     make((__bridge void *)ctx,0,&transform,NFDrawThunk,payload,MAX(sx,sy));
     CGContextRestoreGState(ctx.CGContext);
     BOOL background=payload->called;
+    if(payload->drawMode){complete=background;return;}
     payload->called=NO;payload->drawFlags=14;
     CGContextSaveGState(ctx.CGContext);
     make((__bridge void *)ctx,0,&transform,NFDrawThunk,payload,MAX(sx,sy));
@@ -270,7 +272,8 @@ static NFContentToken *contentToken(DrawPayload *p){
 @property(nonatomic) double logVelocity,renderLatency;
 @property(nonatomic) NSUInteger gpuMisses;
 @property(nonatomic) CFTimeInterval gpuRetryAfter;
-@property(nonatomic) uint64_t generation,previewRevision;
+@property(nonatomic) uint64_t generation,previewRevision,drawMode;
+@property(nonatomic) CFTimeInterval nextValidation;
 @property(nonatomic) BOOL pendingBuild,pendingRender,bitmapValidated,attempted;
 @end
 @implementation NFViewportState
@@ -281,7 +284,7 @@ static void hideCover(NFViewportState *s){
 }
 static void clear(NFViewportState *s){
   hideCover(s);s.generation++;s.token=nil;s.style=nil;s.scene=nil;s.page=0;
-  s.bitmapValidated=s.attempted=NO;s.gpuMisses=0;s.gpuRetryAfter=0;s.nativeContainer=nil;s.validatedRect=CGRectNull;s.captureRect=CGRectNull;s.stableSince=0;
+  s.bitmapValidated=s.attempted=NO;s.drawMode=0;s.nextValidation=0;s.gpuMisses=0;s.gpuRetryAfter=0;s.nativeContainer=nil;s.validatedRect=CGRectNull;s.captureRect=CGRectNull;s.stableSince=0;
   // Do not clear pending flags until the owning worker returns.
 }
 static BOOL editBlocked(void){return penDown||directSuppressed||CACurrentMediaTime()<editUntil;}
@@ -482,16 +485,55 @@ static NSArray<NFNativeTile *> *nativeReferenceTiles(CALayer *container,CGRect r
     return a.order<b.order?NSOrderedAscending:a.order>b.order?NSOrderedDescending:NSOrderedSame;
   }];
 }
-static UIImage *composeReference(NSArray<NFNativeTile *> *tiles,CGRect rect,NSUInteger width,NSUInteger height){
-  if(!tiles.count||!width||!height||width*(double)height>6000000)return nil;
-  UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat new];format.scale=1;format.opaque=NO;format.preferredRange=UIGraphicsImageRendererFormatRangeStandard;
-  UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(width,height) format:format];
-  return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
-    CGContextRef c=ctx.CGContext;CGContextSetInterpolationQuality(c,kCGInterpolationNone);
-    CGContextScaleCTM(c,width/rect.size.width,height/rect.size.height);
-    CGContextTranslateCTM(c,-rect.origin.x,-rect.origin.y);
-    for(NFNativeTile *tile in tiles)[tile.image drawInRect:tile.frame blendMode:kCGBlendModeNormal alpha:1];
-  }];
+@interface NFGridSample:NSObject
+@property(nonatomic,strong) UIImage *image;
+@property(nonatomic) CGRect rect;
+@property(nonatomic) NSUInteger w,h;
+@end
+@implementation NFGridSample
+@end
+// Work from the real tile pixels rather than resampling a composite at
+// the current pinch scale. Only topmost visible native tiles are sampled.
+static NSArray<NFGridSample *> *gridSamples(NSArray<NFNativeTile *> *tiles,CGRect wanted,double sx,double sy,NSString **reason){
+  NSMutableArray<NSValue *> *remaining=[NSMutableArray arrayWithObject:[NSValue valueWithCGRect:wanted]];
+  NSMutableArray<NFGridSample *> *samples=[NSMutableArray array];double total=0;
+  for(NFNativeTile *tile in tiles.reverseObjectEnumerator){
+    CGImageRef image=tile.image.CGImage;NSUInteger iw=CGImageGetWidth(image),ih=CGImageGetHeight(image);
+    double tx=iw/tile.frame.size.width,ty=ih/tile.frame.size.height;
+    if(!iw||!ih||!isfinite(tx)||!isfinite(ty)||tx<=0||ty<=0){if(reason)*reason=@"invalid native tile grid";return nil;}
+    NSMutableArray<NSValue *> *next=[NSMutableArray array];
+    for(NSValue *v in remaining){
+      CGRect r=v.CGRectValue,i=CGRectIntersection(r,tile.frame);
+      if(!validRect(i)){[next addObject:v];continue;}
+      if(tx<sx*.99||ty<sy*.99){if(reason)*reason=@"topmost visible native tile undersampled";return nil;}
+      double x0=fmax(0,floor((CGRectGetMinX(i)-tile.frame.origin.x)*tx+1e-7));
+      double y0=fmax(0,floor((CGRectGetMinY(i)-tile.frame.origin.y)*ty+1e-7));
+      double x1=fmin(iw,ceil((CGRectGetMaxX(i)-tile.frame.origin.x)*tx-1e-7));
+      double y1=fmin(ih,ceil((CGRectGetMaxY(i)-tile.frame.origin.y)*ty-1e-7));
+      if(x1<=x0||y1<=y0){if(reason)*reason=@"empty native crop";return nil;}
+      NSUInteger w=(NSUInteger)(x1-x0),h=(NSUInteger)(y1-y0);total+=w*(double)h;
+      if(w>4096||h>4096||total>12000000||samples.count>=64){if(reason)*reason=@"native grid sample budget exceeded";return nil;}
+      CGImageRef crop=CGImageCreateWithImageInRect(image,CGRectMake(x0,y0,w,h));
+      if(!crop||CGImageGetWidth(crop)!=w||CGImageGetHeight(crop)!=h){if(crop)CGImageRelease(crop);if(reason)*reason=@"native crop failed";return nil;}
+      NFGridSample *sample=[NFGridSample new];sample.image=[UIImage imageWithCGImage:crop];CGImageRelease(crop);
+      sample.w=w;sample.h=h;sample.rect=CGRectMake(tile.frame.origin.x+x0/tx,tile.frame.origin.y+y0/ty,w/tx,h/ty);
+      [samples addObject:sample];
+      CGRect parts[]={CGRectMake(r.origin.x,r.origin.y,r.size.width,i.origin.y-r.origin.y),
+        CGRectMake(r.origin.x,CGRectGetMaxY(i),r.size.width,CGRectGetMaxY(r)-CGRectGetMaxY(i)),
+        CGRectMake(r.origin.x,i.origin.y,i.origin.x-r.origin.x,i.size.height),
+        CGRectMake(CGRectGetMaxX(i),i.origin.y,CGRectGetMaxX(r)-CGRectGetMaxX(i),i.size.height)};
+      for(unsigned j=0;j<4;j++)if(validRect(parts[j])&&parts[j].size.width*sx>.05&&parts[j].size.height*sy>.05)[next addObject:[NSValue valueWithCGRect:parts[j]]];
+    }
+    remaining=next;if(!remaining.count)break;if(remaining.count>128){if(reason)*reason=@"native coverage fragmented";return nil;}
+  }
+  if(remaining.count||!samples.count){if(reason)*reason=@"native grid incomplete";return nil;}
+  return samples;
+}
+static void saveValidationReport(NSString *report){
+  if(!report.length)return;
+  if(!validationReports)validationReports=[NSMutableArray array];
+  [validationReports addObject:report.length>24000?[report substringToIndex:24000]:report];
+  if(validationReports.count>16)[validationReports removeObjectAtIndex:0];
 }
 static NSData *captureVectorPage(DrawPayload payload,CGRect rect,double scale){
   if(!validRect(rect)||rect.size.width>10000||rect.size.height>10000)return nil;
@@ -502,11 +544,11 @@ static NSData *captureVectorPage(DrawPayload payload,CGRect rect,double scale){
   NSData *data=nil;
   @try{
     data=[renderer PDFDataWithActions:^(UIGraphicsPDFRendererContext *context){
-      [context beginPage];p->called=NO;p->drawFlags=1;
+      [context beginPage];p->called=NO;p->drawFlags=p->drawMode?:1;
       CGContextSaveGState(context.CGContext);
       make((__bridge void *)context,0,&transform,NFDrawThunk,p,scale);
       CGContextRestoreGState(context.CGContext);
-      BOOL background=p->called;p->called=NO;p->drawFlags=14;
+      BOOL background=p->called;if(p->drawMode){complete=background;return;}p->called=NO;p->drawFlags=14;
       CGContextSaveGState(context.CGContext);
       make((__bridge void *)context,0,&transform,NFDrawThunk,p,scale);
       CGContextRestoreGState(context.CGContext);complete=background&&p->called;
@@ -526,55 +568,98 @@ static void installCover(NFViewportState *s,CALayer *l,CALayer *container,UIImag
   s.coverSX=(double)CGImageGetWidth(image.CGImage)/rect.size.width;
   s.coverSY=(double)CGImageGetHeight(image.CGImage)/rect.size.height;
   cover.contentsScale=MAX(s.coverSX,s.coverSY);cover.contentsGravity=kCAGravityResize;
-  cover.opaque=YES;cover.zPosition=container.zPosition;cover.masksToBounds=YES;
-  if(cover.superlayer!=l)[l insertSublayer:cover above:container];
+  // Replace only the native tile stack, not sibling live-ink/overlay layers.
+  cover.opaque=YES;cover.zPosition=0;cover.masksToBounds=YES;
+  for(CALayer *child in container.sublayers)if(child!=cover)cover.zPosition=MAX(cover.zPosition,child.zPosition);
+  if(cover.superlayer!=container)[container addSublayer:cover];
   [CATransaction commit];s.cover=cover;s.rect=rect;s.lastInstall=CACurrentMediaTime();successes++;
 }
 static void submitBuild(CALayer *l,NFViewportState *s,CALayer *container,DrawPayload payload,CGRect rect,double sx,double sy){
-  if(activeBuilds||s.pendingBuild||s.pendingRender||s.attempted||editBlocked())return;
+  if(activeBuilds||s.pendingBuild||s.pendingRender||s.attempted||editBlocked()||CACurrentMediaTime()<s.nextValidation)return;
   NSUInteger w=(NSUInteger)ceil(rect.size.width*sx),h=(NSUInteger)ceil(rect.size.height*sy);
   if(!w||!h||w>4096||h>4096||w*(double)h>6000000)return;
   NSArray<NFNativeTile *> *tiles=nativeReferenceTiles(container,rect,sx,sy);if(!tiles)return;
   dispatch_queue_t native=nativeQueue(l);if(!native)return;
   CGRect full=l.bounds;if(!validRect(full))return;
   NFContentToken *token=s.token;NSData *style=s.style;uintptr_t page=s.page;
-  uint64_t generation=s.generation,epoch=editEpoch;
+  uint64_t generation=s.generation,epoch=editEpoch,preview=s.previewRevision;
   s.pendingBuild=YES;s.attempted=YES;activeBuilds++;
   ev(69,l,w,h,sx,sy);
   ((void *(*)(void *))NFADDR(0x10138e258))((void *)page);
   __weak CALayer *weakLayer=l;
   dispatch_async(native,^{
     @autoreleasepool{
-      // Native queue owns private model reads. Reference uses already
-      // published native CGImages and is independent of the adapter.
-      UIImage *reference=composeReference(tiles,rect,w,h);
-      DrawPayload p=payload;
-      UIImage *bitmap=reference?renderPage(&p,rect,w/rect.size.width,h/rect.size.height):nil;
-      // Do not serialize if the two-pass bitmap failed even the opacity gate.
-      NSData *pdf=bitmap?captureVectorPage(payload,full,MAX(sx,sy)):nil;
+      // Source CGImages are retained on main and never reconstructed from the
+      // candidate draw adapter. Grid extraction and all comparisons are on
+      // workers. Test the full option mask, original dual pass, and original
+      // V4 tile pass independently; only a matching tile pass can replace
+      // the native tile stack, with native sibling ink untouched.
+      NSString *why=nil;
+      NSArray<NFGridSample *> *samples=gridSamples(tiles,rect,sx,sy,&why);
+      NSMutableString *report=[NSMutableString stringWithFormat:@"grid samples=%lu failure=%@\n",(unsigned long)samples.count,why?:@"none"];
+      const uint64_t modes[]={15,0,1};
+      uint64_t chosen=UINT64_MAX;NSUInteger passedTiles=0;
+      CFTimeInterval buildStart=CACurrentMediaTime();
+      for(unsigned j=0;samples.count&&j<sizeof(modes)/sizeof(modes[0]);j++){
+        NSUInteger passed=0;
+        for(NFGridSample *sample in samples){
+          @autoreleasepool{
+            DrawPayload p=payload;p.drawMode=modes[j];
+            UIImage *bitmap=renderPagePixels(&p,sample.rect,sample.w,sample.h);
+            NSString *detail=nil;
+            BOOL ok=bitmap&&NFCompareNativeImages(bitmap.CGImage,sample.image.CGImage,&detail);
+            [report appendFormat:@"mode=%llu tile=%lu size=%lux%lu result=%d native_code=%d %@\n",(unsigned long long)modes[j],(unsigned long)passed,(unsigned long)sample.w,(unsigned long)sample.h,ok,p.resultCode,detail?:@"no comparison"];
+            if(!ok)break;passed++;
+          }
+        }
+        passedTiles=MAX(passedTiles,passed);
+        if(passed==samples.count){chosen=modes[j];break;}
+      }
+      BOOL bitmapOK=chosen!=UINT64_MAX;
+      DrawPayload vectorPayload=payload;vectorPayload.drawMode=chosen;
+      NSData *pdf=bitmapOK?captureVectorPage(vectorPayload,full,MAX(sx,sy)):nil;
+      [report appendFormat:@"bitmap_ok=%d mode=%llu bitmap_ms=%.3f pdf_bytes=%lu\n",bitmapOK,(unsigned long long)chosen,(CACurrentMediaTime()-buildStart)*1000,(unsigned long)pdf.length];
       dispatch_async(gpuWork,^{
         @autoreleasepool{
-          NSString *report=nil;
-          BOOL bitmapOK=reference&&bitmap&&NFCompareNativeImages(bitmap.CGImage,reference.CGImage,&report);
-          id scene=bitmapOK&&pdf?NFBuildHybridScene(pdf,reference.CGImage,rect,full,MAX(sx,sy),&report):nil;
-          NSLog(@"[NFHybrid] validation bitmap=%d GPU=%d %@",bitmapOK,scene!=nil,report);
+          NSString *gpuReport=nil;NFGridSample *first=samples.firstObject;
+          id scene=bitmapOK&&pdf&&first?NFBuildHybridScene(pdf,first.image.CGImage,first.rect,full,MAX(sx,sy),&gpuReport):nil;
+          if(gpuReport)[report appendString:gpuReport];
+          // A single sample does not authorize a full viewport. Every
+          // native-grid region must independently accept the GPU scene.
+          NSUInteger gpuPassed=0;
+          if(scene){
+            for(NFGridSample *sample in samples){
+              @autoreleasepool{
+                CGImageRef frame=NFRenderHybridFrame(scene,sample.rect,full,sample.w,sample.h,NULL,NULL);
+                NSString *detail=nil;BOOL ok=frame&&NFCompareNativeImages(frame,sample.image.CGImage,&detail);
+                if(frame)CGImageRelease(frame);
+                [report appendFormat:@"gpu tile=%lu result=%d %@\n",(unsigned long)gpuPassed,ok,detail?:@"no comparison"];
+                if(!ok){scene=nil;break;}gpuPassed++;
+              }
+            }
+          }
+          NSLog(@"[NFHybrid] %@",report);
           dispatch_async(dispatch_get_main_queue(),^{
             ((void(*)(void *))NFADDR(0x10138e240))((void *)page);
             activeBuilds--;s.pendingBuild=NO;
             CALayer *layer=weakLayer;DrawPayload current={0};
+            saveValidationReport(report);
+            ev(80,layer,samples.count,passedTiles,gpuPassed,0);
             if(!currentIdentity(layer,s,&current,token,style,page,generation,epoch)||!CGRectEqualToRect(layer.bounds,full)||
-               objectField(layer,0x101b64ca8)!=s.nativeContainer||previewRevisionFor(layer)!=s.previewRevision){
-              if(s.generation==generation)s.attempted=NO;ev(76,layer,0,0,0,0);return;
+               objectField(layer,0x101b64ca8)!=s.nativeContainer||previewRevisionFor(layer)!=preview){
+              if(s.generation==generation){s.attempted=NO;s.nextValidation=CACurrentMediaTime()+.2;}ev(76,layer,0,0,0,0);return;
             }
-            if(!bitmapOK){ev(72,layer,0,0,0,0);return;}
-            s.bitmapValidated=YES;s.validatedRect=rect;s.captureRect=full;s.scene=scene;
-            ev(70,layer,w,h,0,0);if(scene)ev(71,layer,w,h,0,0);
+            if(!bitmapOK){s.attempted=NO;s.nextValidation=CACurrentMediaTime()+2;ev(72,layer,samples.count,passedTiles,0,0);ev(83,layer,samples.count,passedTiles,0,0);return;}
+            s.bitmapValidated=YES;s.drawMode=chosen;s.validatedRect=rect;s.captureRect=full;s.scene=scene;
+            ev(70,layer,w,h,chosen,0);if(scene)ev(71,layer,w,h,chosen,0);
+            ev(84,layer,samples.count,gpuPassed,chosen,scene!=nil);
           });
         }
       });
     }
   });
 }
+
 static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect rect,double sx,double sy){
   if(activeRenders>=2||s.pendingRender||s.pendingBuild||!s.bitmapValidated||editBlocked())return;
   if(!nearlyContains(s.validatedRect,rect,sx,sy))return;
@@ -584,7 +669,7 @@ static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect
   if(scene){w=(w+31)&~(NSUInteger)31;h=(h+31)&~(NSUInteger)31;}
   if(!w||!h||w>4096||h>4096||w*(double)h>8500000)return;
   const uint64_t generation=s.generation,epoch=editEpoch;const uintptr_t page=s.page;
-  NFContentToken *token=s.token;NSData *style=s.style;CGRect full=s.captureRect;
+  NFContentToken *token=s.token;NSData *style=s.style;CGRect full=s.captureRect;uint64_t mode=s.drawMode;
   s.pendingRender=YES;activeRenders++;s.lastScheduled=CACurrentMediaTime();CFTimeInterval submitted=s.lastScheduled;
   if(!scene)((void *(*)(void *))NFADDR(0x10138e258))((void *)page);
   ev(73,l,w,h,scene!=nil,0);__weak CALayer *weakLayer=l;
@@ -596,7 +681,7 @@ static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect
         CGImageRef cg=NFRenderHybridFrame(scene,rect,full,w,h,&gpuMs,&wallMs);
         if(cg){image=[UIImage imageWithCGImage:cg];CGImageRelease(cg);}
       }else{
-        DrawPayload p=payload;image=renderPage(&p,rect,w/rect.size.width,h/rect.size.height);
+        DrawPayload p=payload;p.drawMode=mode;image=renderPagePixels(&p,rect,w,h);
       }
       double elapsed=CACurrentMediaTime()-submitted;
       dispatch_async(dispatch_get_main_queue(),^{
@@ -677,7 +762,7 @@ static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect
     if(s.scene&&++visibleScenes>2){s.scene=nil;} // bounded geometry residency
     if(s.cover){
       CALayer *p=s.cover.presentationLayer;
-      ev(45,l,p!=nil,p.contents!=nil,p.opacity,s.cover.superlayer==l);
+      ev(45,l,p!=nil,p.contents!=nil,p.opacity,s.cover.superlayer==container);
       double density=coverDensity(s,sx,sy);
       if(density<.999||!nearlyContains(s.rect,r,sx,sy))hideCover(s);
     }
@@ -746,7 +831,7 @@ static __weak UIWindow *hostWindow;
 static UIButton *diagButton;
 static UILabel *diagLabel;
 static NSUInteger startSuccess, startFailure;
-static uint64_t initialCounts[80];
+static uint64_t initialCounts[88];
 @interface NFViewportDiagWindow:UIWindow
 @end
 @implementation NFViewportDiagWindow
@@ -764,7 +849,7 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  return [NSString stringWithFormat:@"Hybrid | frames %lu | pages %lu",(unsigned long)successes,(unsigned long)states.count];
+  return [NSString stringWithFormat:@"Hybrid 2 | frames %lu | pages %lu",(unsigned long)successes,(unsigned long)states.count];
 }
 @implementation NFViewportDiagControl
 -(void)toggle:(UIButton *)sender {
@@ -782,10 +867,14 @@ static NSString *statusText(void){
   [sender setTitle:@"Exporting..." forState:UIControlStateNormal];
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
-  uint64_t summary[80];memcpy(summary,counts,sizeof(summary));
-  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFHybrid diagnostic 1,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
+  uint64_t summary[88];memcpy(summary,counts,sizeof(summary));
+  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFHybrid diagnostic 2 native grid,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
+  for(NSString *report in validationReports){
+    [header appendString:@"# native_grid_validation_report\n"];
+    for(NSString *line in [report componentsSeparatedByString:@"\n"])if(line.length)[header appendFormat:@"# validation %@\n",line];
+  }
   [header appendString:@"time_s,frame,event,layer,a,b,c,d\n"];
   NSString *prefix=[header copy];
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
