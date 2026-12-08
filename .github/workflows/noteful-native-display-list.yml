@@ -1,0 +1,24 @@
+name: Noteful native display list
+on:
+  push:
+    branches: [noteful-native-display-list]
+    paths: ['noteful-presenter/**', '.github/workflows/noteful-native-display-list.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  abi:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect Core Graphics entry points
+        run: |
+          mkdir -p out
+          uname -m | tee out/architecture.txt
+          xcrun clang -std=c17 -O2 -Wall -Wextra -Werror -framework CoreGraphics \
+            noteful-presenter/tests/CGDisplayListABI.c -o /tmp/nf-display-list-abi
+          /tmp/nf-display-list-abi | tee out/cg-display-list-abi.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Noteful-Display-List-ABI
+          path: out/
