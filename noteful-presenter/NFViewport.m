@@ -173,7 +173,7 @@ static BOOL opaqueImage(CGImageRef image) {
   CGColorSpaceRelease(cs);if(!c)return NO;
   CGContextDrawImage(c,CGRectMake(0,0,8,8),image);
   CGContextRelease(c);
-  for(int i=3;i<sizeof(pixels);i+=4)if(pixels[i]<250)return NO;
+  for(size_t i=3;i<sizeof(pixels);i+=4)if(pixels[i]<250)return NO;
   return YES;
 }
 static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat sy) {
