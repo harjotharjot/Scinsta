@@ -310,7 +310,7 @@ static void checkThinInk(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTe
 static void checkPreparedPDFLease(NFIndependentPage *page,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
     CGRect camera=CGRectMake(0,0,200,150);
     NFIndependentFrameResult status;
-    NFPreparedPDFFrame *leases[3];
+    NFPreparedPDFFrame *leases[4];
     for (NFPreparedPDFFrame *__strong &lease:leases) {
         @autoreleasepool {
             lease=[page rasterizePDFViewport:camera width:texture.width height:texture.height result:&status];

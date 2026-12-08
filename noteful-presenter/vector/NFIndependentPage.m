@@ -26,11 +26,15 @@
     NSMutableArray<NFPDFFrame *> *_frames;
 }
 
+// CAMetalLayer may hold three submitted drawables while the worker prepares
+// the next camera. Reserve one slot for that work without growing the queue.
+static const NSUInteger NFPDFFrameLimit=4;
+
 - (instancetype)initWithDevice:(id<MTLDevice>)device recordings:(NSArray<NFNativeDisplayList *> *)recordings {
     if (!(self=[super init])) return nil;
     _device=device;
     _recordings=recordings;
-    _frames=[NSMutableArray arrayWithCapacity:3];
+    _frames=[NSMutableArray arrayWithCapacity:NFPDFFrameLimit];
     dispatch_queue_t events=dispatch_queue_create("noteful.pdf-transfer-events",DISPATCH_QUEUE_SERIAL);
     _transferListener=[[MTLSharedEventListener alloc] initWithDispatchQueue:events];
     return self;
@@ -40,6 +44,8 @@
                              result:(NFIndependentFrameResult *)result {
     @synchronized (_frames) {
         for (NFPDFFrame *frame in _frames) {
+            // The GPU can finish the copy before its callback is dispatched.
+            if (frame.inFlight && frame.transferDone.signaledValue>=frame.reservation) frame.inFlight=NO;
             if (!frame.inFlight && frame.target.width==width && frame.target.height==height) {
                 frame.inFlight=YES;
                 frame.reservation++;
@@ -53,7 +59,7 @@
             return !frame.inFlight;
         }];
         [_frames removeObjectsAtIndexes:outdated];
-        if (_frames.count>=3) {
+        if (_frames.count>=NFPDFFrameLimit) {
             *result=NFIndependentFramePDFSlotsBusy;
             return nil;
         }
