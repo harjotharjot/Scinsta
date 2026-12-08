@@ -574,16 +574,21 @@ static BOOL strictCompare(NSData*a,NSData*b,NSUInteger w,NSUInteger h,double *er
 }
 // Independent native bitmap conversion. No opaque fill that could hide
 // missing native tile coverage; both images must actually be opaque.
-static NSData *nativeBytes(CGImageRef image,NSUInteger w,NSUInteger h){
-  if(!image||!w||!h||CGImageGetWidth(image)!=w||CGImageGetHeight(image)!=h||w*(double)h>8500000)return nil;
+static NSData *nativeBytesReport(CGImageRef image,NSUInteger w,NSUInteger h,NSMutableString *report,NSString *label){
+  if(!image||!w||!h||CGImageGetWidth(image)!=w||CGImageGetHeight(image)!=h||w*(double)h>8500000){[report appendFormat:@"%@ image dimensions invalid actual=%lux%lu expected=%lux%lu\n",label,(unsigned long)(image?CGImageGetWidth(image):0),(unsigned long)(image?CGImageGetHeight(image):0),(unsigned long)w,(unsigned long)h];return nil;}
   NSMutableData *d=[NSMutableData dataWithLength:w*h*4];
   CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
   CGContextRef c=CGBitmapContextCreate(d.mutableBytes,w,h,8,w*4,cs,kCGImageAlphaPremultipliedFirst|kCGBitmapByteOrder32Little);
   CGColorSpaceRelease(cs);if(!c)return nil;
   CGContextSetBlendMode(c,kCGBlendModeCopy);CGContextDrawImage(c,CGRectMake(0,0,w,h),image);CGContextRelease(c);
   const uint8_t *p=d.bytes;
-  for(NSUInteger j=0;j<w*h;j++)if(p[4*j+3]<250)return nil;
+  NSUInteger alpha=0;unsigned minAlpha=255;
+  for(NSUInteger j=0;j<w*h;j++){unsigned a=p[4*j+3];alpha+=a<250;minAlpha=MIN(minAlpha,a);}
+  if(alpha){[report appendFormat:@"%@ alpha rejected pixels=%lu min=%u\n",label,(unsigned long)alpha,minAlpha];return nil;}
   return d;
+}
+static NSData *nativeBytes(CGImageRef image,NSUInteger w,NSUInteger h){
+  return nativeBytesReport(image,w,h,nil,nil);
 }
 // Global overlap alone can miss a small stroke on a large PDF. Require
 // localized signed RGB agreement and mutual neighborhood agreement as well.
@@ -591,9 +596,11 @@ static NSData *nativeBytes(CGImageRef image,NSUInteger w,NSUInteger h){
 // a claim of on-device fidelity.
 static BOOL independentCompare(NSData *a,NSData *b,NSUInteger w,NSUInteger h,NSMutableString *r){
   if(!a||!b||a.length!=w*h*4||b.length!=w*h*4||!w||!h)return NO;
-  if([a isEqualToData:b])return YES;
+  if([a isEqualToData:b]){[r appendString:@"exact native pixel match\n"];return YES;}
   double err=1,iou=0;
-  if(!strictCompare(a,b,w,h,&err,&iou,r))return NO;
+  BOOL strict=strictCompare(a,b,w,h,&err,&iou,r);
+  [r appendFormat:@"strict_gate=%d raw=%.6f iou=%.6f\n",strict,err,iou];
+  if(!strict)return NO;
   const uint8_t *x=a.bytes,*y=b.bytes;NSUInteger failed=0;
   for(unsigned offset=0;offset<2;offset++){
     for(NSInteger yy=-(NSInteger)(offset*8);yy<(NSInteger)h;yy+=16){
@@ -631,7 +638,8 @@ static BOOL independentCompare(NSData *a,NSData *b,NSUInteger w,NSUInteger h,NSM
 BOOL NFCompareNativeImages(CGImageRef candidate,CGImageRef reference,NSString **report){
   NSMutableString *r=[NSMutableString string];if(!reference||!candidate)return NO;
   NSUInteger w=CGImageGetWidth(reference),h=CGImageGetHeight(reference);
-  BOOL ok=independentCompare(nativeBytes(candidate,w,h),nativeBytes(reference,w,h),w,h,r);
+  NSData *a=nativeBytesReport(candidate,w,h,r,@"candidate"),*b=nativeBytesReport(reference,w,h,r,@"native");
+  BOOL ok=independentCompare(a,b,w,h,r);
   if(report)*report=r;return ok;
 }
 static CGRect modelToPDF(CGRect model,CGRect capture,CGRect box){
