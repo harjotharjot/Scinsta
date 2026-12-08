@@ -8,6 +8,9 @@
 #import <dlfcn.h>
 #import <stdio.h>
 #import <os/lock.h>
+#ifndef NF_ENABLE_INDEPENDENT_COMPARE
+#define NF_ENABLE_INDEPENDENT_COMPARE 0
+#endif
 #if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
 #import "NFNativeDisplayList.h"
 #if NF_ENABLE_DRAWABLE_REPLAY
@@ -267,7 +270,7 @@ static NFNativeDisplayList *recordPageCommands(DrawPayload payload, CGRect bound
 #endif
 }
 @end
-static NFContentToken *contentToken(DrawPayload *p){
+static NFContentToken *contentToken(DrawPayload *p,BOOL includeObjects){
   if(!p||!p->storage[0]||*(uint32_t *)NFADDR(0x10124676c)!=0xd100c3ff)return nil;
   void *page=*(void **)(p->storage[0]+0x10);
   if(!page)return nil;
@@ -284,14 +287,18 @@ static NFContentToken *contentToken(DrawPayload *p){
 #if NF_ENABLE_DRAWABLE_REPLAY
   // This is the additional retained object snapshot used by the native
   // pass at 0x100a42014. Each snapshot describes a distinct set of changes.
-  void *objectBox=*(void **)(p->storage[0]+0x28);
-  if (!objectBox) return nil;
-  ((void *(*)(void *))NFADDR(0x10138e258))(objectBox);
-  void *objects=NULL;
-  NFReadSnapshot((void *)NFADDR(0x10124676c),objectBox,&objects);
-  ((void(*)(void *))NFADDR(0x10138e240))(objectBox);
-  if (!objects) return nil;
-  token.objects=objects;
+  if (includeObjects) {
+    void *objectBox=*(void **)(p->storage[0]+0x28);
+    if (!objectBox) return nil;
+    ((void *(*)(void *))NFADDR(0x10138e258))(objectBox);
+    void *objects=NULL;
+    NFReadSnapshot((void *)NFADDR(0x10124676c),objectBox,&objects);
+    ((void(*)(void *))NFADDR(0x10138e240))(objectBox);
+    if (!objects) return nil;
+    token.objects=objects;
+  }
+#else
+  (void)includeObjects;
 #endif
   return token;
 }
@@ -358,7 +365,7 @@ static void resetReplay(NFViewportState *s) {
 }
 #endif
 static void clear(NFViewportState *s) {
-#if NF_ENABLE_DRAWABLE_REPLAY
+#if NF_ENABLE_DRAWABLE_REPLAY && !NF_ENABLE_INDEPENDENT_COMPARE
   if (s.replayToken) resetReplay(s);
 #endif
   if(s.cover)ev(46,s.cover.superlayer,0,0,0,0);
@@ -574,7 +581,7 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
            memcmp(current.audio,payload.audio,sizeof(payload.audio))){
           ev(60,layer,2,number,0,0);return;
         }
-        NFContentToken *currentToken=contentToken(&current);
+        NFContentToken *currentToken=contentToken(&current,NO);
         if(!currentToken||currentToken.rep!=token.rep){ev(62,layer,0,0,number,0);return;}
         id c=objectField(layer,0x101b64ca8);
         CALayer *container=[c isKindOfClass:CALayer.class]?c:nil;
@@ -715,7 +722,7 @@ static BOOL replayRevisionMatches(CALayer *page,NFViewportState *state) {
     CGRectEqualToRect(page.bounds,state.replayBounds)&&payloadFor(page,&live)&&
     live.storage[0]==state.replayPage&&
     [state.replayStyle isEqualToData:[NSData dataWithBytes:live.audio length:sizeof(live.audio)]]&&
-    sameReplayToken(contentToken(&live),state.replayToken);
+    sameReplayToken(contentToken(&live,YES),state.replayToken);
 }
 static CGSize replayPixelSize(UIWindow *window) {
   CGFloat scale=window.windowScene.screen.scale;
@@ -785,7 +792,7 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
       CFTimeInterval started=CACurrentMediaTime();
       NSString *reason=nil;
       DrawPayload livePayload=payload;
-      NSArray<NFVectorPaint *> *paints=sameReplayToken(contentToken(&livePayload),token)?
+      NSArray<NFVectorPaint *> *paints=sameReplayToken(contentToken(&livePayload,YES),token)?
         NFReadNativeInkPaints(token.rep,token.objects,bounds,&reason):nil;
       NFNativeDisplayList *paper=paints?recordPagePasses(payload,bounds,scale,YES):nil;
       ((void(*)(void *))NFADDR(0x10138e240))(page);
@@ -881,7 +888,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   if (inputBlocksReplay()) {ev(78,l,1,0,0,0);[s.presenter hide];return;}
   DrawPayload payload={0};
   if (!payloadFor(l,&payload)) {resetReplay(s);ev(78,l,2,0,0,0);return;}
-  NFContentToken *token=contentToken(&payload);
+  NFContentToken *token=contentToken(&payload,YES);
   if (!token) {resetReplay(s);ev(78,l,3,0,0,0);return;}
   NSData *style=[NSData dataWithBytes:payload.audio length:sizeof(payload.audio)];
   uint64_t preview=previewRevisionFor(l);
@@ -937,7 +944,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
 @implementation NFViewportController
 -(void)tick:(CADisplayLink *)link {
   if(!enabled||!drawableClass||!pageMetadata)return;
-#if NF_ENABLE_DRAWABLE_REPLAY
+#if NF_ENABLE_DRAWABLE_REPLAY && !NF_ENABLE_INDEPENDENT_COMPARE
   if (!capturing) return;
 #endif
   CFTimeInterval now=CACurrentMediaTime();diagFrame++;
@@ -954,15 +961,17 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   unsigned rendered=0;
 #if NF_ENABLE_DRAWABLE_REPLAY
   CALayer *primary=nil;
-  CGFloat largest=0;
-  for (CALayer *candidate in states.keyEnumerator) {
-    NFViewportState *state=[states objectForKey:candidate];
-    UIWindow *window=state.window;
-    if (!window||![window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]||
-        !inVisibleTree(candidate,window.layer)) continue;
-    CGRect overlap=CGRectIntersection(window.bounds,[window.layer convertRect:candidate.bounds fromLayer:candidate]);
-    CGFloat area=validRect(overlap)?overlap.size.width*overlap.size.height:0;
-    if (area>largest) {primary=candidate;largest=area;}
+  if (capturing) {
+    CGFloat largest=0;
+    for (CALayer *candidate in states.keyEnumerator) {
+      NFViewportState *state=[states objectForKey:candidate];
+      UIWindow *window=state.window;
+      if (!window||![window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]||
+          !inVisibleTree(candidate,window.layer)) continue;
+      CGRect overlap=CGRectIntersection(window.bounds,[window.layer convertRect:candidate.bounds fromLayer:candidate]);
+      CGFloat area=validRect(overlap)?overlap.size.width*overlap.size.height:0;
+      if (area>largest) {primary=candidate;largest=area;}
+    }
   }
 #endif
   if(!states.count)ev(53,nil,0,0,0,0);
@@ -992,8 +1001,10 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     BOOL zoom=zoomFlag(l)||scaleChanged;
     if(zoom)s.changed=now;
 #if NF_ENABLE_DRAWABLE_REPLAY
-    tickReplay(l,s,container,r,sx,sy,zoom,link,l==primary);
+    if (capturing) tickReplay(l,s,container,r,sx,sy,zoom,link,l==primary);
+#if !NF_ENABLE_INDEPENDENT_COMPARE
     continue;
+#endif
 #endif
     if(!zoom&&(!s.changed||now-s.changed>.40)){ev(22,l,scaleChanged,zoomFlag(l),now-s.changed,0);clear(s);continue;}
     if(!zoom&&nativeCoverage(container,s.cover,r,sx,sy)){
@@ -1003,7 +1014,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     if(!payloadFor(l,&payload)){clear(s);continue;}
     uint64_t preview=previewRevisionFor(l);
     if(preview!=s.previewRevision){ev(67,l,s.previewRevision,preview,0,0);s.previewRevision=preview;}
-    NFContentToken *token=contentToken(&payload);
+    NFContentToken *token=contentToken(&payload,NO);
     if(!token){ev(66,l,0,0,0,0);clear(s);continue;}
     if((s.cover&&(s.page!=payload.storage[0]||s.coverToken.rep!=token.rep))||
        (s.pending&&s.pendingToken&&(s.requestedPage!=payload.storage[0]||s.pendingToken.rep!=token.rep))){
@@ -1061,8 +1072,10 @@ static void start(void) {
   if(!pageMetadata){initStatus=4;ev(4,nil,0,0,0,0);return;}
   states=[NSMapTable weakToStrongObjectsMapTable];controller=[NFViewportController new];
 #if NF_ENABLE_DRAWABLE_REPLAY
-  Method sendEvent=class_getInstanceMethod(UIWindow.class,@selector(sendEvent:));
-  if (sendEvent) nativeSendEvent=method_setImplementation(sendEvent,(IMP)replaySendEvent);
+  if (!NF_ENABLE_INDEPENDENT_COMPARE) {
+    Method sendEvent=class_getInstanceMethod(UIWindow.class,@selector(sendEvent:));
+    if (sendEvent) nativeSendEvent=method_setImplementation(sendEvent,(IMP)replaySendEvent);
+  }
 #endif
   displayLink=[CADisplayLink displayLinkWithTarget:controller selector:@selector(tick:)];
   displayLink.preferredFrameRateRange=CAFrameRateRangeMake(60,120,120);
@@ -1118,7 +1131,7 @@ static NSString *statusText(void){
     pencilDown=singleTouch=pinchTouch=NO;
     editUntil=0;
 #endif
-#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
+#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE && !NF_ENABLE_INDEPENDENT_COMPARE
     captureRequested=YES;
 #endif
     ev(48,nil,initStatus,states.count,successes,failures);
