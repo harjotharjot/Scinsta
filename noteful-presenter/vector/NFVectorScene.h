@@ -34,5 +34,9 @@ typedef NS_ENUM(NSUInteger,NFVectorBlend) {
 - (BOOL)encodeViewport:(CGRect)viewport
                 texture:(id<MTLTexture>)texture
           commandBuffer:(id<MTLCommandBuffer>)commands;
+- (BOOL)encodeViewport:(CGRect)viewport
+                texture:(id<MTLTexture>)texture
+          commandBuffer:(id<MTLCommandBuffer>)commands
+        loadBackground:(BOOL)loadBackground;
 @end
 NS_ASSUME_NONNULL_END

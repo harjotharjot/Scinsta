@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/noteful-independent-vector.yml'
       - 'noteful-presenter/vector/**'
+      - 'noteful-presenter/NFParallelDisplayList.*'
+      - 'noteful-presenter/NFNativeDisplayList.*'
 permissions:
   contents: read
 jobs:
@@ -18,7 +20,8 @@ jobs:
           xcrun clang++ -std=c++17 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -framework Foundation -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore \
             noteful-presenter/vector/NFVectorScene.mm noteful-presenter/vector/NFVectorPDF.mm \
-            noteful-presenter/vector/NFInkOutline.mm \
+            noteful-presenter/vector/NFInkOutline.mm noteful-presenter/vector/NFIndependentPage.m \
+            noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m \
             noteful-presenter/vector/VectorSceneTest.mm \
             -o /tmp/nf-independent-vector
           set -o pipefail
@@ -34,6 +37,9 @@ jobs:
           xcrun --sdk iphoneos clang++ -std=c++17 -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -c noteful-presenter/vector/NFInkOutline.mm -o /tmp/NFInkOutline.o
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/vector/NFIndependentPage.m -o /tmp/NFIndependentPage.o
       - uses: actions/upload-artifact@v4
         if: always()
         with:

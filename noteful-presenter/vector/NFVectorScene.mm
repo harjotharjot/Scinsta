@@ -202,7 +202,7 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device paints:(NSArray<NFVectorPaint *> *)paints
                       background:(CGColorRef)background error:(NSError **)error {
-    if (!(self=[super init]) || !device || !paints.count || paints.count>16000) return nil;
+    if (!(self=[super init]) || !device || paints.count>16000) return nil;
     simd_float4 clear;
     if (!convertColor(background,&clear)||clear.a!=1) return nil;
     _background=MTLClearColorMake(clear.r,clear.g,clear.b,1);
@@ -239,7 +239,8 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
                               firstBin,count,(uint32_t)paint.evenOdd});
         _references.push_back({bounds,clip,paint.blend});
     }
-    if (primitives.empty() || indices.empty()) return nil;
+    if (primitives.empty()) return self;
+    if (indices.empty()) return nil;
     _primitives=[device newBufferWithBytes:primitives.data() length:primitives.size()*sizeof(Primitive) options:MTLResourceStorageModeShared];
     _curves=[device newBufferWithBytes:curves.data() length:curves.size()*sizeof(Curve) options:MTLResourceStorageModeShared];
     _bins=[device newBufferWithBytes:bins.data() length:bins.size()*sizeof(nf::Bin) options:MTLResourceStorageModeShared];
@@ -259,6 +260,11 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
 
 - (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
           commandBuffer:(id<MTLCommandBuffer>)commands {
+    return [self encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:NO];
+}
+
+- (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
+          commandBuffer:(id<MTLCommandBuffer>)commands loadBackground:(BOOL)loadBackground {
     if (!finiteRect(viewport) || !texture || !commands || texture.device!=_device ||
         commands.device!=_device || texture.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
         texture.sampleCount!=1 || !(texture.usage&MTLTextureUsageRenderTarget)) return NO;
@@ -292,7 +298,7 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
     }
     MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture=texture;
-    pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+    pass.colorAttachments[0].loadAction=loadBackground?MTLLoadActionLoad:MTLLoadActionClear;
     pass.colorAttachments[0].storeAction=MTLStoreActionStore;
     pass.colorAttachments[0].clearColor=_background;
     id<MTLRenderCommandEncoder> encoder=[commands renderCommandEncoderWithDescriptor:pass];

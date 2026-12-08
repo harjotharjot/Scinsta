@@ -1,5 +1,6 @@
 #import "NFVectorPDF.h"
 #import "NFInkOutline.h"
+#import "NFIndependentPage.h"
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
 #include <cassert>
@@ -47,7 +48,7 @@ static NSArray<NFVectorPaint *> *samplePaints(void) {
     return @[pen,highlighter,translucent,pressure];
 }
 
-static void checkViewport(NFVectorScene *scene,id<MTLCommandQueue> queue,id<MTLTexture> texture,
+static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> texture,
                           NSArray<NFVectorPaint *> *paints,CGRect viewport,CGPDFPageRef pdf=NULL) {
     NSUInteger width=texture.width,height=texture.height;
     id<MTLCommandBuffer> commands=[queue commandBuffer];
@@ -71,11 +72,13 @@ static void checkViewport(NFVectorScene *scene,id<MTLCommandQueue> queue,id<MTLT
     CGContextScaleCTM(context,width/viewport.size.width,-(double)height/viewport.size.height);
     CGContextTranslateCTM(context,-viewport.origin.x,-viewport.origin.y);
     if (pdf) {
+        CGContextSaveGState(context);
         CGContextTranslateCTM(context,0,150);
         CGContextScaleCTM(context,1,-1);
         CGContextDrawPDFPage(context,pdf);
-    } else {
-        for (NFVectorPaint *paint in paints) {
+        CGContextRestoreGState(context);
+    }
+    for (NFVectorPaint *paint in paints) {
             CGContextSaveGState(context);
             if (!CGRectIsNull(paint.clip)) CGContextClipToRect(context,paint.clip);
             CGContextSetFillColorWithColor(context,paint.color);
@@ -83,7 +86,6 @@ static void checkViewport(NFVectorScene *scene,id<MTLCommandQueue> queue,id<MTLT
             CGContextAddPath(context,paint.outline);
             if (paint.evenOdd) CGContextEOFillPath(context); else CGContextFillPath(context);
             CGContextRestoreGState(context);
-        }
     }
     CGContextRelease(context);
 
@@ -120,7 +122,8 @@ static CGPDFDocumentRef makePDF(NSString *content) {
         @"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         (@"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] "
          "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 "
-         "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> /Contents 4 0 R >>"),
+         "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> "
+         "/ExtGState << /G1 << /ca 0.56 /BM /Multiply >> >> >> /Contents 4 0 R >>"),
         [NSString stringWithFormat:@"<< /Length %lu >>\nstream\n%@\nendstream",
          (unsigned long)[content lengthOfBytesUsingEncoding:NSUTF8StringEncoding],content]
     ];
@@ -238,8 +241,22 @@ int main(void) {
         CGColorRelease(pdfPaper);
         assert(pdfScene);
         for (CGRect rect:cameras) checkViewport(pdfScene,queue,texture,pdf,rect);
-        checkViewport(pdfScene,queue,texture,pdf,cameras[0],CGPDFDocumentGetPage(pdfSource,1));
+        checkViewport(pdfScene,queue,texture,@[],cameras[0],CGPDFDocumentGetPage(pdfSource,1));
         CGPDFDocumentRelease(pdfSource);
+
+        // A blend state which the vector importer cannot translate has to
+        // remain in the PDF path. Both PDF and ink use the identical camera.
+        CGPDFDocumentRef composite=makePDF(@"0.4 0.65 0.8 rg 0 0 200 150 re f "
+                                          @"q /G1 gs 0.9 0.13 0.4 rg 32 32 130 56 re f Q");
+        CGPDFPageRef page=CGPDFDocumentGetPage(composite,1);
+        CGColorRef paper=color(1,1,1,1);
+        NFIndependentPage *combined=[[NFIndependentPage alloc] initWithDevice:device
+            bounds:CGRectMake(0,0,200,150) paper:paper PDFPage:page ink:sample error:&error];
+        CGColorRelease(paper);
+        assert(combined && combined.requiresPDFRasterization);
+        printf("checking_pdf_with_unsupported_blend_and_vector_ink\n");
+        for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
+        CGPDFDocumentRelease(composite);
         printf("immutable_geometry_bytes=%lu\n",(unsigned long)initial);
         benchmarkCamera(device,queue);
     }

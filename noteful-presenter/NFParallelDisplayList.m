@@ -103,6 +103,11 @@
 }
 
 - (BOOL)renderViewport:(CGRect)viewport modelYDown:(BOOL)yDown clip:(CGRect)clip {
+    return [self renderViewport:viewport modelYDown:yDown clip:clip background:NULL];
+}
+
+- (BOOL)renderViewport:(CGRect)viewport modelYDown:(BOOL)yDown clip:(CGRect)clip
+             background:(CGColorRef)background {
     if (!isfinite(viewport.origin.x) || !isfinite(viewport.origin.y) ||
         !isfinite(viewport.size.width) || !isfinite(viewport.size.height) ||
         viewport.size.width<=0 || viewport.size.height<=0) return NO;
@@ -114,7 +119,16 @@
         NFDisplayBand *band=self->_bands[i];
         CGContextRef context=band.context;
         CGContextSaveGState(context);
-        CGContextClearRect(context,CGRectMake(0,0,self->_width,CGBitmapContextGetHeight(context)));
+        CGRect pixels=CGRectMake(0,0,self->_width,CGBitmapContextGetHeight(context));
+        if (background) {
+            CGContextSaveGState(context);
+            CGContextSetBlendMode(context,kCGBlendModeCopy);
+            CGContextSetFillColorWithColor(context,background);
+            CGContextFillRect(context,pixels);
+            CGContextRestoreGState(context);
+        } else {
+            CGContextClearRect(context,pixels);
+        }
         CGContextTranslateCTM(context,0,-(CGFloat)band.bottom);
         if (yDown) CGContextTranslateCTM(context,0,(CGFloat)self->_height);
         CGContextScaleCTM(context,scaleX,yDown ? -scaleY : scaleY);

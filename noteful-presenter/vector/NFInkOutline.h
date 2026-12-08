@@ -9,6 +9,6 @@ typedef struct {
 
 // Creates model-space geometry from pen samples. Eraser footprints are
 // subtracted when the document changes and never applied as a screen mask.
-CGPathRef _Nullable NFCreateInkOutline(const NFInkSample *samples,size_t count,
+FOUNDATION_EXPORT CGPathRef _Nullable NFCreateInkOutline(const NFInkSample *samples,size_t count,
                                         CGPathRef _Nullable eraserFootprint) CF_RETURNS_RETAINED;
 NS_ASSUME_NONNULL_END
