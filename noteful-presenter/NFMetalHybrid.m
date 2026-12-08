@@ -714,6 +714,9 @@ static id<MTLBuffer> leaseBuffer(id<MTLDevice> device,NSUInteger bytes){
   else if(b.length!=bytes){os_unfair_lock_lock(&poolLock);bufferBytes=bufferBytes-bytes+b.length;os_unfair_lock_unlock(&poolLock);}
   return b;
 }
+void NFHybridPurgeFreeBuffers(void){
+  os_unfair_lock_lock(&poolLock);for(id<MTLBuffer>b in freeBuffers)bufferBytes-=b.length;[freeBuffers removeAllObjects];os_unfair_lock_unlock(&poolLock);
+}
 static void returnBuffer(id<MTLBuffer> b){
   if(!b)return;
   os_unfair_lock_lock(&poolLock);if(!freeBuffers)freeBuffers=[NSMutableArray array];[freeBuffers addObject:b];os_unfair_lock_unlock(&poolLock);
