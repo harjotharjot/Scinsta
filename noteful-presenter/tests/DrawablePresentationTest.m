@@ -1,5 +1,6 @@
 #import "../NFDrawablePresenter.h"
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <stdio.h>
 
 // Control for runner configurations where committing a drawable does not
