@@ -1,4 +1,4 @@
-#import "NFVectorScene.h"
+#import "NFVectorPDF.h"
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
 #include <cassert>
@@ -92,6 +92,50 @@ static void checkViewport(NFVectorScene *scene,id<MTLCommandQueue> queue,id<MTLT
     assert(flat==0&&changed<width*height/50);
 }
 
+static CGPDFDocumentRef makePDF(NSString *content) {
+    NSMutableString *pdf=[NSMutableString stringWithString:@"%PDF-1.4\n"];
+    NSArray<NSString *> *objects=@[
+        @"<< /Type /Catalog /Pages 2 0 R >>",
+        @"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        @"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] /Resources << >> /Contents 4 0 R >>",
+        [NSString stringWithFormat:@"<< /Length %lu >>\nstream\n%@\nendstream",
+         (unsigned long)[content lengthOfBytesUsingEncoding:NSUTF8StringEncoding],content]
+    ];
+    NSMutableArray<NSNumber *> *offsets=[NSMutableArray array];
+    for (NSUInteger i=0;i<objects.count;i++) {
+        [offsets addObject:@(pdf.length)];
+        [pdf appendFormat:@"%lu 0 obj\n%@\nendobj\n",(unsigned long)i+1,objects[i]];
+    }
+    NSUInteger xref=pdf.length;
+    [pdf appendString:@"xref\n0 5\n0000000000 65535 f \n"];
+    for (NSNumber *offset in offsets) [pdf appendFormat:@"%010llu 00000 n \n",offset.unsignedLongLongValue];
+    [pdf appendFormat:@"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%lu\n%%%%EOF\n",(unsigned long)xref];
+    NSData *data=[pdf dataUsingEncoding:NSUTF8StringEncoding];
+    CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
+    CGPDFDocumentRef document=CGPDFDocumentCreateWithProvider(provider);
+    CGDataProviderRelease(provider);
+    assert(document);
+    return document;
+}
+
+static NSArray<NFVectorPaint *> *pdfPaints(void) {
+    CGPDFDocumentRef document=makePDF(@"0.4 0.2 0.7 rg\n20 80 90 30 re 50 83 15 10 re f*\n"
+                                     @"q 1 0 0 1 5 0 cm 28 25 70 60 re W n\n"
+                                     @"0.1 0.5 0.8 RG 11 w 1 J 2 j\n20 36 m 50 91 78 2 98 58 c S Q");
+    CGRect bounds=CGRectZero;
+    NSString *failure=nil;
+    NSArray<NFVectorPaint *> *paint=NFReadVectorPDFPage(CGPDFDocumentGetPage(document,1),&bounds,&failure);
+    if (!paint) fprintf(stderr,"PDF import failed: %s\n",failure.UTF8String);
+    assert(paint.count==2 && paint[0].evenOdd && CGRectEqualToRect(bounds,CGRectMake(0,0,200,150)));
+    assert(CGRectEqualToRect(paint[1].clip,CGRectMake(33,65,70,60)));
+    CGPDFDocumentRelease(document);
+
+    CGPDFDocumentRef rejected=makePDF(@"0.8 g 20 20 10 10 re f BT (Unhandled text) Tj ET");
+    assert(!NFReadVectorPDFPage(CGPDFDocumentGetPage(rejected,1),NULL,&failure) && failure.length);
+    CGPDFDocumentRelease(rejected);
+    return paint;
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
@@ -119,6 +163,12 @@ int main(void) {
         NSUInteger initial=scene.residentGeometryBytes;
         for (CGRect rect:cameras) checkViewport(scene,queue,texture,sample,rect);
         assert(scene.residentGeometryBytes==initial);
+        NSArray<NFVectorPaint *> *pdf=pdfPaints();
+        CGColorRef pdfPaper=color(1,1,1,1);
+        NFVectorScene *pdfScene=[[NFVectorScene alloc] initWithDevice:device paints:pdf background:pdfPaper error:&error];
+        CGColorRelease(pdfPaper);
+        assert(pdfScene);
+        for (CGRect rect:cameras) checkViewport(pdfScene,queue,texture,pdf,rect);
         printf("immutable_geometry_bytes=%lu\n",(unsigned long)initial);
     }
     return 0;

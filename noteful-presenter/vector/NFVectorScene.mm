@@ -121,11 +121,11 @@ struct Primitive { float4 color; float2 extent; uint firstBin,binCount,evenOdd; 
 struct VisiblePaint { float4 rect,clip; float2 origin; uint primitive; };
 struct Camera { float2 inverseScale,clipScale; };
 struct RasterPoint { float4 position [[position]]; uint index [[flat]]; };
-vertex RasterPoint vectorVertex(uint vertex [[vertex_id]],uint index [[instance_id]],
+vertex RasterPoint vectorVertex(uint vertexIndex [[vertex_id]],uint index [[instance_id]],
                                 device const VisiblePaint *visible [[buffer(0)]],
                                 constant Camera &camera [[buffer(1)]]) {
     constexpr float2 points[]={ {0,0},{1,0},{0,1},{0,1},{1,0},{1,1} };
-    float2 pixel=mix(visible[index].rect.xy,visible[index].rect.zw,points[vertex]);
+    float2 pixel=mix(visible[index].rect.xy,visible[index].rect.zw,points[vertexIndex]);
     return {float4(pixel.x*camera.clipScale.x-1,1-pixel.y*camera.clipScale.y,0,1),index};
 }
 inline float2 cubic(Curve c,float t) {

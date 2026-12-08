@@ -17,7 +17,8 @@ jobs:
           mkdir -p out
           xcrun clang++ -std=c++17 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -framework Foundation -framework CoreGraphics -framework Metal -framework QuartzCore \
-            noteful-presenter/vector/NFVectorScene.mm noteful-presenter/vector/VectorSceneTest.mm \
+            noteful-presenter/vector/NFVectorScene.mm noteful-presenter/vector/NFVectorPDF.mm \
+            noteful-presenter/vector/VectorSceneTest.mm \
             -o /tmp/nf-independent-vector
           set -o pipefail
           /tmp/nf-independent-vector | tee out/vector-comparison.txt
@@ -26,6 +27,9 @@ jobs:
           xcrun --sdk iphoneos clang++ -std=c++17 -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -c noteful-presenter/vector/NFVectorScene.mm -o /tmp/NFVectorScene.o
+          xcrun --sdk iphoneos clang++ -std=c++17 -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/vector/NFVectorPDF.mm -o /tmp/NFVectorPDF.o
       - uses: actions/upload-artifact@v4
         if: always()
         with:
