@@ -8,6 +8,9 @@
 #import <dlfcn.h>
 #import <stdio.h>
 #import <os/lock.h>
+#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
+#import "NFNativeDisplayList.h"
+#endif
 
 // Noteful 1.5.3 V4 only. Native page draw ABI reconstructed from ARM64.
 static uintptr_t slide;
@@ -28,6 +31,9 @@ static NFEvent events[NF_CAP];
 static NSUInteger nEvents, dropped;
 static uint32_t diagFrame;
 static BOOL capturing, exporting;
+#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
+static BOOL captureRequested;
+#endif
 static CFTimeInterval epoch;
 static NSInteger initStatus;
 static uint64_t counts[80];
@@ -42,7 +48,7 @@ static NSString *const eventNames[] = {
  @"cover_reused",@"cooldown",@"frame_budget",@"image_size_limit",@"draw_begin",@"callback",
  @"draw_end",@"callback_missing",@"image_not_opaque",@"cover_installed",@"cover_presentation",
  @"cover_removed",@"frame_end",@"record_start",@"record_stop",@"layer_class_other",@"payload_ok",
- @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled"
+ @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled",@"native_list_recorded"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
@@ -62,11 +68,12 @@ typedef struct {
   BOOL called;
   double drawMs;
   int resultCode;
+  uint64_t drawOptions;
 } DrawPayload;
 extern void NFDrawThunk(void);
 extern void NFReadSnapshot(void *fn, void *box, void **result);
 extern void NFInvokePage(void *fn, void *storage, void *ctx, void *ctxWitness,
-                         void *metadata, void *pageWitness, CGRect rect);
+                         void *metadata, void *pageWitness, CGRect rect, uint64_t options);
 __asm__(".text\n"
 ".p2align 2\n"
 ".private_extern _NFReadSnapshot\n"
@@ -94,7 +101,7 @@ __asm__(".text\n"
 "mov x20,x1\n"
 "mov x0,x2\n"
 "mov x1,x3\n"
-"mov x2,#1\n"
+"mov x2,x6\n"
 "mov x3,#0\n"
 "blr x16\n"
 "ldp x20,x30,[sp],#16\n"
@@ -107,7 +114,7 @@ void NFDrawCallbackC(void *ctx, void *ctxWitness, DrawPayload *p) {
   memcpy((uint8_t *)ctx+0x18,p->audio,16);
   memcpy((uint8_t *)ctx+0x28,p->audio+16,1);
   NFInvokePage((void *)NFADDR(0x100a42388),p->storage,ctx,ctxWitness,
-               (void *)p->storage[3],(void *)p->storage[4],p->rect);
+               (void *)p->storage[3],(void *)p->storage[4],p->rect,p->drawOptions);
 }
 typedef void (*NativeContext)(void *,uint64_t,const CGAffineTransform *,void (*)(void),void *,double);
 static BOOL inImage(uintptr_t p){return p>=NFADDR(0x100000000)&&p<NFADDR(0x101c00000);}
@@ -180,6 +187,7 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
   format.scale=1;format.opaque=NO;format.preferredRange=UIGraphicsImageRendererFormatRangeStandard;
   UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(width,height) format:format];
   payload->rect=rect;
+  payload->drawOptions=1;
   NativeContext make=(NativeContext)NFADDR(0x100a45190);
   UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
     make((__bridge void *)ctx,0,&transform,NFDrawThunk,payload,MAX(sx,sy));
@@ -189,6 +197,37 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
   if(!opaqueImage(image.CGImage)){payload->resultCode=43;return nil;}
   payload->resultCode=0;return image;
 }
+#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
+// 0x100a45190 sends the Objective-C CGContext getter to its first argument.
+// Recording substitutes the underlying context while keeping the original
+// page draw callback, native paint behavior and Swift witness table.
+@interface NFRecordingContextProvider : NSObject
+@property(nonatomic,assign) CGContextRef CGContext;
+@end
+@implementation NFRecordingContextProvider
+@end
+
+static NFNativeDisplayList *recordPageCommands(DrawPayload payload, CGRect bounds, CGFloat scale) {
+  if (!validRect(bounds) || bounds.size.width>10000 || bounds.size.height>10000 ||
+      !isfinite(scale) || scale<=0) return nil;
+
+  DrawPayload *request=&payload;
+  request->rect=bounds;
+  // Compare the combined native pass independently before using this
+  // recording for presentation. The V4 viewport pass still uses its flag 1.
+  request->drawOptions=15;
+  request->called=NO;
+  return [NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
+    NFRecordingContextProvider *provider=[NFRecordingContextProvider new];
+    provider.CGContext=context;
+    CGAffineTransform identity=CGAffineTransformIdentity;
+    NativeContext make=(NativeContext)NFADDR(0x100a45190);
+    make((__bridge void *)provider,0,&identity,NFDrawThunk,request,scale);
+    return request->called;
+  }];
+}
+#endif
+
 // This is the same lock-protected optional display-page-representation
 // accessor used in the native page draw at 0x100a41ff4..0x100a42010.
 // Returned Swift class reference is owned; keep it alive across each job
@@ -400,6 +439,11 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
   os_unfair_lock_unlock(&mailboxLock);
   ev(57,l,number,rect.size.width*sx,rect.size.height*sy,previewRevisionFor(l));
   __weak CALayer *weakLayer=l;
+#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
+  BOOL compareNativeList=capturing&&captureRequested;
+  CGRect pageBounds=l.bounds;
+  if (compareNativeList) captureRequested=NO;
+#endif
   dispatch_async(queue,^{
     @autoreleasepool {
       // No layer/UI hierarchy reads on the worker. Use the exact same native
@@ -418,10 +462,23 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
       BOOL called=p.called;
       int result=p.resultCode;
       double drawMs=p.drawMs;
+#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
+      size_t recordedEntries=0;
+      double recordMs=0;
+      if (!cancelled&&compareNativeList) {
+        CFTimeInterval recordStart=CACurrentMediaTime();
+        NFNativeDisplayList *displayList=recordPageCommands(payload,pageBounds,MAX(request.sx,request.sy));
+        recordedEntries=displayList.entryCount;
+        recordMs=(CACurrentMediaTime()-recordStart)*1000;
+      }
+#endif
       dispatch_async(dispatch_get_main_queue(),^{
         jobInFlight=NO;s.pending=NO;s.pendingToken=nil;
         ((ReleaseFn)NFADDR(0x10138e240))(object);
         CALayer *layer=weakLayer;
+#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
+        if (compareNativeList) ev(69,layer,recordedEntries,recordMs,0,0);
+#endif
         ev(59,layer,number,wait*1000,work*1000,(CACurrentMediaTime()-submitted)*1000);
         ev(65,layer,number,(started-request.requested)*1000,request.sx,request.sy);
         if(cancelled){ev(68,layer,number,0,0,0);return;}
@@ -623,6 +680,9 @@ static NSString *statusText(void){
     nEvents=dropped=0;epoch=CACurrentMediaTime();diagFrame=0;
     startSuccess=successes;startFailure=failures;
     memcpy(initialCounts,counts,sizeof(counts));capturing=YES;
+#if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
+    captureRequested=YES;
+#endif
     ev(48,nil,initStatus,states.count,successes,failures);
     [sender setTitle:@"Stop + export" forState:UIControlStateNormal];
     return;
