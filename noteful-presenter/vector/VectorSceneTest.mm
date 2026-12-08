@@ -158,6 +158,52 @@ static NSArray<NFVectorPaint *> *pdfPaints(CGPDFDocumentRef *document) {
     return paint;
 }
 
+static void benchmarkCamera(id<MTLDevice> device,id<MTLCommandQueue> queue) {
+    NSMutableArray<NFVectorPaint *> *paints=[NSMutableArray array];
+    for (NSUInteger i=0;i<1600;i++) {
+        CGRect shape=CGRectMake(7+(i%32)*26,11+(i/32)*21,21,12);
+        CGPathRef outline=CGPathCreateWithEllipseInRect(shape,NULL);
+        BOOL highlight=i%9==0;
+        [paints addObject:paint(outline,highlight?1:.16,highlight?.64:.26,highlight?.05:.54,
+                               highlight?.65:1,CGRectNull,NO,
+                               highlight?NFVectorBlendMultiply:NFVectorBlendNormal)];
+        CGPathRelease(outline);
+    }
+    CGColorRef background=color(.99,.97,.92,1);
+    NSError *error=nil;
+    NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:paints
+                                                       background:background error:&error];
+    CGColorRelease(background);
+    assert(scene);
+    MTLTextureDescriptor *descriptor=[MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:2732 height:2048 mipmapped:NO];
+    descriptor.storageMode=MTLStorageModePrivate;
+    descriptor.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> texture=[device newTextureWithDescriptor:descriptor];
+    assert(texture);
+    std::vector<double> timings;
+    for (NSUInteger frame=0;frame<32;frame++) {
+        @autoreleasepool {
+            CGFloat zoom=1+((frame*7)%23)*.38;
+            CGFloat w=840/zoom,h=1050/zoom;
+            CGRect camera=CGRectMake((840-w)*(.36+.12*cos(frame*1.7)),
+                                     (1050-h)*(.43+.17*sin(frame*2.1)),w,h);
+            CFTimeInterval start=CACurrentMediaTime();
+            id<MTLCommandBuffer> commands=[queue commandBuffer];
+            assert([scene encodeViewport:camera texture:texture commandBuffer:commands]);
+            [commands commit];
+            [commands waitUntilCompleted];
+            assert(commands.status==MTLCommandBufferStatusCompleted);
+            if (frame>=2) timings.push_back((CACurrentMediaTime()-start)*1000);
+        }
+    }
+    std::sort(timings.begin(),timings.end());
+    NSUInteger over=std::count_if(timings.begin(),timings.end(),[](double ms){return ms>16.667;});
+    printf("camera_frames=%zu offscreen_p50_ms=%.3f offscreen_p95_ms=%.3f over_16_7ms=%lu "
+           "persistent_bytes=%lu\n",timings.size(),timings[timings.size()/2],
+           timings[(timings.size()*95)/100],(unsigned long)over,(unsigned long)scene.residentGeometryBytes);
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
@@ -195,6 +241,7 @@ int main(void) {
         checkViewport(pdfScene,queue,texture,pdf,cameras[0],CGPDFDocumentGetPage(pdfSource,1));
         CGPDFDocumentRelease(pdfSource);
         printf("immutable_geometry_bytes=%lu\n",(unsigned long)initial);
+        benchmarkCamera(device,queue);
     }
     return 0;
 }
