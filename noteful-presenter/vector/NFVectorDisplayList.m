@@ -17,7 +17,7 @@ typedef struct {
     bool (*infiniteClip)(const void *);
     CGRect (*clipRect)(const void *);
     unsigned pathType, normalMode, evenOddMode, normalBlend, multiplyBlend;
-    BOOL verified;
+    BOOL pathInRecordingSpace,verified;
 } NFEntryAPI;
 
 static BOOL finiteRect(CGRect r) {
@@ -112,9 +112,14 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
             failure=[NSString stringWithFormat:@"Geometry probe entry %u lacks a path or color",visit];
             valid=NO;*stop=true;return;
         }
-        CGRect actual=CGRectApplyAffineTransform(CGPathGetPathBoundingBox(path),api.transform(entry));
+        CGRect stored=CGPathGetPathBoundingBox(path);
+        CGRect transformed=CGRectApplyAffineTransform(stored,api.transform(entry));
         CGRect expected=visit==1?CGRectApplyAffineTransform(shape,CGAffineTransformMake(1.5,0,0,.75,7,5)):
             (visit==0?plain:clippedShape);
+        // Core Graphics may store the path in recording coordinates and
+        // preserve the original CTM for other drawing state such as dashes.
+        if (visit==1) verified.pathInRecordingSpace=rectNear(stored,expected);
+        CGRect actual=verified.pathInRecordingSpace?stored:transformed;
         if (!rectNear(actual,expected)) {
             failure=[NSString stringWithFormat:@"Geometry probe entry %u has bounds (%g,%g,%g,%g)",
                 visit,actual.origin.x,actual.origin.y,actual.size.width,actual.size.height];
@@ -189,7 +194,7 @@ NSArray<NFVectorPaint *> *NFImportVectorDisplayList(NFNativeDisplayList *list,CG
             failure=@"The recording has an invalid native fill";
             *stop=true;return;
         }
-        CGAffineTransform transform=api.transform(entry);
+        CGAffineTransform transform=api.pathInRecordingSpace?CGAffineTransformIdentity:api.transform(entry);
         CGPathRef outline=CGPathCreateCopyByTransformingPath(path,&transform);
         CGColorRef adjusted=CGColorCreateCopyWithAlpha(color,CGColorGetAlpha(color)*alpha);
         if (!outline||!adjusted) failure=@"Unable to retain native fill geometry";

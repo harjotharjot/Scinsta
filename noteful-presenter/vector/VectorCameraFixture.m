@@ -1,4 +1,5 @@
 #import "NFVectorCameraView.h"
+#import "NFVectorDisplayList.h"
 #import <math.h>
 
 @interface NFVectorFixtureApp : UIResponder <UIApplicationDelegate>
@@ -86,9 +87,26 @@ static CGPDFDocumentRef fixturePDF(void) {
     CGPDFDocumentRef document=fixturePDF();
     CGPDFPageRef pdf=CGPDFDocumentGetPage(document,1);
     CGRect modelBounds=CGRectMake(0,0,840,1050);
+    NFNativeDisplayList *inkRecording=[NFNativeDisplayList recordBounds:modelBounds draw:^BOOL(CGContextRef context) {
+        for (NFVectorPaint *paint in paints) {
+            CGContextSetFillColorWithColor(context,paint.color);
+            CGContextSetBlendMode(context,paint.blend==NFVectorBlendMultiply?kCGBlendModeMultiply:kCGBlendModeNormal);
+            CGContextAddPath(context,paint.outline);
+            if (paint.evenOdd) CGContextEOFillPath(context); else CGContextFillPath(context);
+        }
+        return YES;
+    }];
+    NSString *importFailure=nil;
+    NSArray<NFVectorPaint *> *nativeInk=inkRecording?NFImportVectorDisplayList(inkRecording,modelBounds,&importFailure):nil;
+    if (nativeInk.count!=paints.count) {
+        CGPDFDocumentRelease(document);
+        CGColorRelease(background);
+        [self writeReport:@{@"scene":@NO,@"reason":importFailure?:@"Incomplete native ink recording"}];
+        return YES;
+    }
     _original=[[NFIndependentPage alloc] initWithDevice:_view.device bounds:modelBounds
-                                                 paper:background PDFPage:pdf ink:paints error:&error];
-    _erased=[_original pageByReplacingInk:[paints subarrayWithRange:NSMakeRange(120,paints.count-120)]
+                                                 paper:background PDFPage:pdf ink:nativeInk error:&error];
+    _erased=[_original pageByReplacingInk:[nativeInk subarrayWithRange:NSMakeRange(120,nativeInk.count-120)]
                                   error:&error];
     CGPathRef newInk=CGPathCreateWithEllipseInRect(CGRectMake(384,494,34,20),NULL);
     CGColorRef purple=fixtureColor(.49,.16,.67,1);
@@ -96,7 +114,7 @@ static CGPDFDocumentRef fixturePDF(void) {
                                                      evenOdd:NO blend:NFVectorBlendNormal];
     CGColorRelease(purple);
     CGPathRelease(newInk);
-    _edited=[_original pageByReplacingInk:[paints arrayByAddingObject:added] error:&error];
+    _edited=[_original pageByReplacingInk:[nativeInk arrayByAddingObject:added] error:&error];
     CGPDFDocumentRelease(document);
     CGColorRelease(background);
     if (!_original || !_edited || !_erased || ![_view installPage:_original revision:1]) {
