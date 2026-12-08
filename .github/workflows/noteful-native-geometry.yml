@@ -1,0 +1,32 @@
+name: Noteful native geometry components
+on:
+  push:
+    branches: [noteful-native-geometry]
+    paths:
+      - 'noteful-presenter/native/**'
+      - '.github/workflows/noteful-native-geometry.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  component-checks:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Portable cubic geometry tests
+        run: |
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror noteful-presenter/native/tests/geometry_test.cpp -o /tmp/nf-geometry-test
+          /tmp/nf-geometry-test
+      - name: Compile ARM64 iOS component library
+        run: |
+          mkdir -p out
+          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -std=c++17 -O2 -Wall -Wextra -c noteful-presenter/native/NFStrokeGPU.mm -o /tmp/NFStrokeGPU.o
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -O2 -Wall -Wextra -c noteful-presenter/native/NFNativeStrokeModel.m -o /tmp/NFNativeStrokeModel.o
+          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=16.4 -dynamiclib -install_name @rpath/NFNativeGeometry.dylib -framework Foundation -framework CoreGraphics -framework Metal /tmp/NFStrokeGPU.o /tmp/NFNativeStrokeModel.o -o out/NFNativeGeometry.dylib
+          xcrun otool -L out/NFNativeGeometry.dylib
+          shasum -a 256 out/NFNativeGeometry.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Noteful-NativeGeometry-Components
+          path: out/
+          retention-days: 7
