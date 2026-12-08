@@ -1,0 +1,318 @@
+#import "NFVectorScene.h"
+#include "NFBezierCore.hpp"
+#import <simd/simd.h>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+@implementation NFVectorPaint
+- (instancetype)initWithOutline:(CGPathRef)outline color:(CGColorRef)color
+                            clip:(CGRect)clip evenOdd:(BOOL)evenOdd blend:(NFVectorBlend)blend {
+    if (!outline || CGPathIsEmpty(outline) || !color || blend>NFVectorBlendMultiply ||
+        (!CGRectIsNull(clip) && (CGRectIsEmpty(clip) || CGRectIsInfinite(clip)))) return nil;
+    if ((self=[super init])) {
+        _outline=CGPathCreateCopy(outline);
+        _color=CGColorRetain(color);
+        _clip=clip;
+        _evenOdd=evenOdd;
+        _blend=blend;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_outline) CGPathRelease(_outline);
+    if (_color) CGColorRelease(_color);
+}
+@end
+
+namespace {
+struct Curve { simd_float2 p0,p1,p2,p3; };
+struct Primitive {
+    simd_float4 color;
+    simd_float2 extent;
+    uint32_t firstBin,binCount,evenOdd;
+};
+struct VisiblePaint {
+    simd_float4 rect,clip;
+    simd_float2 origin;
+    uint32_t primitive;
+};
+struct Camera { simd_float2 inverseScale,clipScale; };
+struct Reference { CGRect bounds,clip; NFVectorBlend blend; };
+static_assert(sizeof(Curve)==32 && sizeof(Primitive)==48 && sizeof(VisiblePaint)==48);
+static_assert(sizeof(nf::Bin)==8 && sizeof(Camera)==16);
+
+struct Contours {
+    std::vector<nf::C> curves;
+    nf::P origin{},start{},last{};
+    bool open=false,valid=true;
+
+    nf::P local(CGPoint point) const { return {point.x-origin.x,point.y-origin.y}; }
+
+    void add(nf::C curve) {
+        for (const auto &point:curve.p) {
+            if (!std::isfinite(point.x)||!std::isfinite(point.y)||
+                std::abs(point.x)>1e7||std::abs(point.y)>1e7) {
+                valid=false;
+                return;
+            }
+        }
+        if (curves.size()>=32768) { valid=false; return; }
+        nf::monotone(curve,curves);
+    }
+
+    void close() {
+        if (!open) return;
+        if (last.x!=start.x || last.y!=start.y) add(nf::line(last,start));
+        last=start;
+    }
+};
+
+static void visitElement(void *info,const CGPathElement *element) {
+    auto &c=*static_cast<Contours *>(info);
+    if (!c.valid) return;
+    const CGPoint *p=element->points;
+    switch (element->type) {
+        case kCGPathElementMoveToPoint:
+            c.close();c.start=c.last=c.local(p[0]);c.open=true;break;
+        case kCGPathElementAddLineToPoint:
+            c.add(nf::line(c.last,c.local(p[0])));c.last=c.local(p[0]);break;
+        case kCGPathElementAddQuadCurveToPoint:
+            c.add(nf::quadratic(c.last,c.local(p[0]),c.local(p[1])));c.last=c.local(p[1]);break;
+        case kCGPathElementAddCurveToPoint:
+            c.add({{c.last,c.local(p[0]),c.local(p[1]),c.local(p[2])}});c.last=c.local(p[2]);break;
+        case kCGPathElementCloseSubpath:
+            c.close();break;
+    }
+}
+
+static BOOL finiteRect(CGRect rect) {
+    return isfinite(rect.origin.x)&&isfinite(rect.origin.y)&&isfinite(rect.size.width)&&
+           isfinite(rect.size.height)&&rect.size.width>0&&rect.size.height>0;
+}
+
+static BOOL convertColor(CGColorRef source,simd_float4 *output) {
+    if (!source) return NO;
+    CGColorSpaceRef sRGB=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!sRGB) return NO;
+    CGColorRef converted=CGColorCreateCopyByMatchingToColorSpace(
+        sRGB,kCGRenderingIntentRelativeColorimetric,source,NULL);
+    CGColorSpaceRelease(sRGB);
+    if (!converted || CGColorGetNumberOfComponents(converted)!=4) {
+        if (converted) CGColorRelease(converted);
+        return NO;
+    }
+    const CGFloat *c=CGColorGetComponents(converted);
+    for (size_t i=0;i<4;i++) {
+        if (!isfinite(c[i])) { CGColorRelease(converted);return NO; }
+        (*output)[i]=(float)std::clamp(c[i],0.,1.);
+    }
+    CGColorRelease(converted);
+    return YES;
+}
+
+static NSString *const shader=@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+struct Curve { float2 p0,p1,p2,p3; };
+struct Bin { uint first,count; };
+struct Primitive { float4 color; float2 extent; uint firstBin,binCount,evenOdd; };
+struct VisiblePaint { float4 rect,clip; float2 origin; uint primitive; };
+struct Camera { float2 inverseScale,clipScale; };
+struct RasterPoint { float4 position [[position]]; uint index [[flat]]; };
+vertex RasterPoint vectorVertex(uint vertex [[vertex_id]],uint index [[instance_id]],
+                                device const VisiblePaint *visible [[buffer(0)]],
+                                constant Camera &camera [[buffer(1)]]) {
+    constexpr float2 points[]={ {0,0},{1,0},{0,1},{0,1},{1,0},{1,1} };
+    float2 pixel=mix(visible[index].rect.xy,visible[index].rect.zw,points[vertex]);
+    return {float4(pixel.x*camera.clipScale.x-1,1-pixel.y*camera.clipScale.y,0,1),index};
+}
+inline float2 cubic(Curve c,float t) {
+    float2 a=mix(c.p0,c.p1,t),b=mix(c.p1,c.p2,t),e=mix(c.p2,c.p3,t);
+    return mix(mix(a,b,t),mix(b,e,t),t);
+}
+inline int crossing(Curve c,float2 p) {
+    float low=min(c.p0.y,c.p3.y),high=max(c.p0.y,c.p3.y);
+    if (p.y<low || p.y>=high || low==high) return 0;
+    float left=min(min(c.p0.x,c.p1.x),min(c.p2.x,c.p3.x));
+    float right=max(max(c.p0.x,c.p1.x),max(c.p2.x,c.p3.x));
+    bool upward=c.p3.y>c.p0.y;
+    int winding=upward?1:-1;
+    if (p.x>=right) return 0;
+    if (p.x<left) return winding;
+    float a=0,b=1;
+    for (uint i=0;i<22;i++) {
+        float t=(a+b)*.5;
+        if ((cubic(c,t).y>p.y)==upward) b=t;
+        else a=t;
+    }
+    return cubic(c,(a+b)*.5).x>p.x?winding:0;
+}
+fragment float4 vectorFragment(RasterPoint point [[stage_in]],
+                               device const VisiblePaint *visible [[buffer(0)]],
+                               constant Camera &camera [[buffer(1)]],
+                               device const Primitive *paints [[buffer(2)]],
+                               device const Curve *curves [[buffer(3)]],
+                               device const Bin *bins [[buffer(4)]],
+                               device const uint *indices [[buffer(5)]]) {
+    VisiblePaint instance=visible[point.index];
+    Primitive paint=paints[instance.primitive];
+    constexpr float2 samples[]={ {-.25,-.25},{.25,-.25},{-.25,.25},{.25,.25} };
+    float covered=0;
+    for (uint s=0;s<4;s++) {
+        float2 screen=point.position.xy+samples[s];
+        if (any(screen<instance.clip.xy)||any(screen>=instance.clip.zw)) continue;
+        float2 p=(screen-instance.origin)*camera.inverseScale;
+        if (p.y<0||p.y>=paint.extent.y) continue;
+        uint row=min(paint.binCount-1,uint(p.y/paint.extent.y*paint.binCount));
+        Bin bin=bins[paint.firstBin+row];
+        int wind=0;
+        for (uint i=0;i<bin.count;i++) wind+=crossing(curves[indices[bin.first+i]],p);
+        covered+=paint.evenOdd!=0?float((abs(wind)&1)!=0):float(wind!=0);
+    }
+    float alpha=paint.color.a*covered*.25;
+    return float4(paint.color.rgb*alpha,alpha);
+}
+)metal";
+
+static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrary> library,
+                                               MTLBlendFactor source,NSError **error) {
+    MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
+    d.vertexFunction=[library newFunctionWithName:@"vectorVertex"];
+    d.fragmentFunction=[library newFunctionWithName:@"vectorFragment"];
+    MTLRenderPipelineColorAttachmentDescriptor *attachment=d.colorAttachments[0];
+    attachment.pixelFormat=MTLPixelFormatBGRA8Unorm;
+    attachment.blendingEnabled=YES;
+    attachment.sourceRGBBlendFactor=source;
+    attachment.destinationRGBBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+    attachment.sourceAlphaBlendFactor=MTLBlendFactorOne;
+    attachment.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+    return [device newRenderPipelineStateWithDescriptor:d error:error];
+}
+}
+
+@implementation NFVectorScene {
+    id<MTLDevice> _device;
+    id<MTLRenderPipelineState> _normalPipeline,_multiplyPipeline;
+    id<MTLBuffer> _primitives,_curves,_bins,_indices;
+    std::vector<Reference> _references;
+    MTLClearColor _background;
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device paints:(NSArray<NFVectorPaint *> *)paints
+                      background:(CGColorRef)background error:(NSError **)error {
+    if (!(self=[super init]) || !device || !paints.count || paints.count>16000) return nil;
+    simd_float4 clear;
+    if (!convertColor(background,&clear)||clear.a!=1) return nil;
+    _background=MTLClearColorMake(clear.r,clear.g,clear.b,1);
+    _device=device;
+    std::vector<Primitive> primitives;
+    std::vector<Curve> curves;
+    std::vector<nf::Bin> bins;
+    std::vector<uint32_t> indices;
+    for (NFVectorPaint *paint in paints) {
+        CGRect bounds=CGPathGetBoundingBox(paint.outline);
+        if (!finiteRect(bounds)) return nil;
+        CGRect clip=CGRectIsNull(paint.clip)?bounds:CGRectIntersection(paint.clip,bounds);
+        if (CGRectIsEmpty(clip)) continue;
+        simd_float4 color;
+        if (!convertColor(paint.color,&color)) return nil;
+        Contours geometry;
+        geometry.origin={bounds.origin.x,bounds.origin.y};
+        CGPathApply(paint.outline,&geometry,visitElement);
+        geometry.close();
+        if (!geometry.valid || geometry.curves.empty()) return nil;
+        nf::Bins local;
+        uint32_t count=(uint32_t)std::clamp<size_t>(geometry.curves.size()/8,4,128);
+        double maxY=std::nextafter(bounds.size.height,std::numeric_limits<double>::infinity());
+        if (!nf::buildBins(geometry.curves,-1e-10,maxY,count,1000000,local)) return nil;
+        if (curves.size()+geometry.curves.size()>750000 || indices.size()+local.indices.size()>7000000)
+            return nil;
+        uint32_t firstCurve=(uint32_t)curves.size(),firstBin=(uint32_t)bins.size();
+        for (const auto &c:geometry.curves)
+            curves.push_back({{(float)c.p[0].x,(float)c.p[0].y},{(float)c.p[1].x,(float)c.p[1].y},
+                              {(float)c.p[2].x,(float)c.p[2].y},{(float)c.p[3].x,(float)c.p[3].y}});
+        for (auto b:local.bins) bins.push_back({b.first+(uint32_t)indices.size(),b.count});
+        for (auto i:local.indices) indices.push_back(firstCurve+i);
+        primitives.push_back({color,{(float)bounds.size.width,(float)bounds.size.height},
+                              firstBin,count,(uint32_t)paint.evenOdd});
+        _references.push_back({bounds,clip,paint.blend});
+    }
+    if (primitives.empty() || indices.empty()) return nil;
+    _primitives=[device newBufferWithBytes:primitives.data() length:primitives.size()*sizeof(Primitive) options:MTLResourceStorageModeShared];
+    _curves=[device newBufferWithBytes:curves.data() length:curves.size()*sizeof(Curve) options:MTLResourceStorageModeShared];
+    _bins=[device newBufferWithBytes:bins.data() length:bins.size()*sizeof(nf::Bin) options:MTLResourceStorageModeShared];
+    _indices=[device newBufferWithBytes:indices.data() length:indices.size()*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!_primitives || !_curves || !_bins || !_indices) return nil;
+    id<MTLLibrary> library=[device newLibraryWithSource:shader options:nil error:error];
+    if (!library) return nil;
+    _normalPipeline=makePipeline(device,library,MTLBlendFactorOne,error);
+    if (!_normalPipeline) return nil;
+    _multiplyPipeline=makePipeline(device,library,MTLBlendFactorDestinationColor,error);
+    return _multiplyPipeline?self:nil;
+}
+
+- (NSUInteger)residentGeometryBytes {
+    return _primitives.length+_curves.length+_bins.length+_indices.length;
+}
+
+- (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
+          commandBuffer:(id<MTLCommandBuffer>)commands {
+    if (!finiteRect(viewport) || !texture || !commands || texture.device!=_device ||
+        commands.device!=_device || texture.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
+        texture.sampleCount!=1 || !(texture.usage&MTLTextureUsageRenderTarget)) return NO;
+    double sx=texture.width/viewport.size.width,sy=texture.height/viewport.size.height;
+    if (!isfinite(sx)||!isfinite(sy)||sx>1e5||sy>1e5) return NO;
+    Camera camera={{(float)(1/sx),(float)(1/sy)},{(float)(2./texture.width),(float)(2./texture.height)}};
+    std::vector<VisiblePaint> visible;
+    std::vector<std::pair<uint32_t,NFVectorBlend>> groups;
+    CGRect expanded=CGRectInset(viewport,-1/sx,-1/sy);
+    for (size_t i=0;i<_references.size();i++) {
+        const auto &p=_references[i];
+        CGRect onScreen=CGRectIntersection(p.clip,expanded);
+        if (CGRectIsEmpty(onScreen)) continue;
+        if (groups.empty()||groups.back().second!=p.blend)
+            groups.push_back({(uint32_t)visible.size(),p.blend});
+        double left=(CGRectGetMinX(onScreen)-viewport.origin.x)*sx;
+        double top=(CGRectGetMinY(onScreen)-viewport.origin.y)*sy;
+        double right=(CGRectGetMaxX(onScreen)-viewport.origin.x)*sx;
+        double bottom=(CGRectGetMaxY(onScreen)-viewport.origin.y)*sy;
+        visible.push_back({{(float)std::max(0.,std::floor(left)),(float)std::max(0.,std::floor(top)),
+                            (float)std::min<double>(texture.width,std::ceil(right)),(float)std::min<double>(texture.height,std::ceil(bottom))},
+                           {(float)left,(float)top,(float)right,(float)bottom},
+                           {(float)((p.bounds.origin.x-viewport.origin.x)*sx),
+                            (float)((p.bounds.origin.y-viewport.origin.y)*sy)},(uint32_t)i});
+    }
+
+    id<MTLBuffer> encoded=nil;
+    if (!visible.empty()) {
+        encoded=[_device newBufferWithBytes:visible.data() length:visible.size()*sizeof(VisiblePaint) options:MTLResourceStorageModeShared];
+        if (!encoded) return NO;
+    }
+    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture=texture;
+    pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor=_background;
+    id<MTLRenderCommandEncoder> encoder=[commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return NO;
+    if (encoded) {
+        [encoder setVertexBuffer:encoded offset:0 atIndex:0];
+        [encoder setVertexBytes:&camera length:sizeof(camera) atIndex:1];
+        [encoder setFragmentBuffer:encoded offset:0 atIndex:0];
+        [encoder setFragmentBytes:&camera length:sizeof(camera) atIndex:1];
+        [encoder setFragmentBuffer:_primitives offset:0 atIndex:2];
+        [encoder setFragmentBuffer:_curves offset:0 atIndex:3];
+        [encoder setFragmentBuffer:_bins offset:0 atIndex:4];
+        [encoder setFragmentBuffer:_indices offset:0 atIndex:5];
+        for (size_t i=0;i<groups.size();i++) {
+            NSUInteger first=groups[i].first,last=i+1<groups.size()?groups[i+1].first:visible.size();
+            [encoder setRenderPipelineState:groups[i].second==NFVectorBlendMultiply?_multiplyPipeline:_normalPipeline];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:last-first baseInstance:first];
+        }
+    }
+    [encoder endEncoding];
+    return YES;
+}
+@end
