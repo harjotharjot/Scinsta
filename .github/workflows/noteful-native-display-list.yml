@@ -22,7 +22,7 @@ jobs:
         run: |
           xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -framework Foundation -framework CoreGraphics -framework Metal \
-            noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFMetalDisplayList.m \
+            noteful-presenter/NFNativeDisplayList.m \
             noteful-presenter/NFParallelDisplayList.m \
             noteful-presenter/tests/NativeDisplayListTest.m \
             -o /tmp/nf-display-list-test
@@ -31,7 +31,7 @@ jobs:
       - name: Measure full-size recording replay
         run: |
           xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
-            -framework Foundation -framework CoreGraphics -framework QuartzCore \
+            -framework Foundation -framework CoreGraphics -framework QuartzCore -framework Metal \
             noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m \
             noteful-presenter/tests/NativeDisplayListBenchmark.m \
             -o /tmp/nf-display-list-benchmark
@@ -44,7 +44,7 @@ jobs:
             -c noteful-presenter/NFNativeDisplayList.m -o /tmp/NFNativeDisplayList.o
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
-            -c noteful-presenter/NFMetalDisplayList.m -o /tmp/NFMetalDisplayList.o
+            -c noteful-presenter/NFParallelDisplayList.m -o /tmp/NFParallelDisplayList.o
       - name: Compile the native recording adapter
         run: |
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \

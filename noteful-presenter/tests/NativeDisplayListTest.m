@@ -1,4 +1,3 @@
-#import "../NFMetalDisplayList.h"
 #import "../NFParallelDisplayList.h"
 #import <assert.h>
 #import <dlfcn.h>
@@ -72,7 +71,8 @@ int main(void) {
         assert(pdf);
         id<MTLDevice> metalDevice = MTLCreateSystemDefaultDevice();
         if (!metalDevice) printf("Metal pixel comparison skipped: runner exposes no Metal device.\n");
-        BOOL metalCompared = NO;
+        id<MTLCommandQueue> commandQueue=[metalDevice newCommandQueue];
+        if (metalDevice) assert(commandQueue);
         const CGFloat scales[] = {1, 1.7, 2, 7.125, 16, 36};
         const CGPoint origins[] = {{0, 0}, {1.25, 3.75}, {0, 0}, {30, 22}, {80, 36}, {99.2, 38}};
         unsigned (*entryType)(const void *) = dlsym(RTLD_DEFAULT, "CGDisplayListEntryGetType");
@@ -161,18 +161,24 @@ int main(void) {
                     descriptor.storageMode = MTLStorageModeShared;
                     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
                     id<MTLTexture> texture = [metalDevice newTextureWithDescriptor:descriptor];
-                    if (NFDrawNativeDisplayListToTexture(list, texture, CGRectMake(0, 0, 384, 256))) {
-                        NSMutableData *pixels = [NSMutableData dataWithLength:reference.length];
-                        [texture getBytes:pixels.mutableBytes bytesPerRow:384 * 4
-                               fromRegion:MTLRegionMake2D(0, 0, 384, 256) mipmapLevel:0];
-                        printf("Metal exact pixel comparison erase=%u match=%d\n",
-                               erased, [pixels isEqualToData:reference]);
-                        metalCompared = YES;
-                    }
+                    NFParallelDisplayList *gpuTarget=[[NFParallelDisplayList alloc]
+                        initWithWidth:384 height:256 recordings:replicas metalDevice:metalDevice];
+                    assert(gpuTarget && texture);
+                    assert([gpuTarget renderViewport:viewport]);
+                    id<MTLCommandBuffer> commands=[commandQueue commandBuffer];
+                    assert([gpuTarget encodeBlitToTexture:texture commandBuffer:commands]);
+                    [commands commit];
+                    [commands waitUntilCompleted];
+                    assert(commands.status==MTLCommandBufferStatusCompleted);
+                    NSMutableData *pixels=[NSMutableData dataWithLength:reference.length];
+                    [texture getBytes:pixels.mutableBytes bytesPerRow:384*4
+                           fromRegion:MTLRegionMake2D(0,0,384,256) mipmapLevel:0];
+                    BOOL match=[pixels isEqualToData:reference];
+                    printf("Metal pixel transport erase=%u exact_match=%d\n", erased, match);
+                    allInteriorsMatch &= match;
                 }
             }
         }
-        if (metalDevice && !metalCompared) printf("Metal context unavailable for the test texture.\n");
         CGPDFDocumentRelease(document);
     }
     return allInteriorsMatch ? 0 : 1;
