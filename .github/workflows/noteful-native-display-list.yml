@@ -18,6 +18,18 @@ jobs:
           xcrun clang -std=c17 -O2 -Wall -Wextra -Werror -framework CoreGraphics \
             noteful-presenter/tests/CGDisplayListABI.c -o /tmp/nf-display-list-abi
           /tmp/nf-display-list-abi | tee out/cg-display-list-abi.txt
+      - name: Compare native PDF and path replay at six zoom scales
+        run: |
+          xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -framework Foundation -framework CoreGraphics \
+            noteful-presenter/NFNativeDisplayList.m noteful-presenter/tests/NativeDisplayListTest.m \
+            -o /tmp/nf-display-list-test
+          /tmp/nf-display-list-test | tee out/cg-display-list-test.txt
+      - name: Compile the recording for iOS ARM64
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/NFNativeDisplayList.m -o /tmp/NFNativeDisplayList.o
       - uses: actions/upload-artifact@v4
         with:
           name: Noteful-Display-List-ABI

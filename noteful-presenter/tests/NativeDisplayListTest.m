@@ -1,0 +1,122 @@
+#import "../NFNativeDisplayList.h"
+#import <assert.h>
+#import <dlfcn.h>
+#import <stdio.h>
+#import <string.h>
+
+static const CGRect page = {{0, 0}, {192, 128}};
+
+static NSData *makePDF(void) {
+    NSMutableData *bytes = [NSMutableData data];
+    CGDataConsumerRef consumer = CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)bytes);
+    CGContextRef context = CGPDFContextCreate(consumer, &page, NULL);
+    assert(context);
+    CGPDFContextBeginPage(context, NULL);
+    CGContextSetRGBFillColor(context, 0, 0.1, 0.65, 1);
+    CGContextFillRect(context, CGRectMake(10, 12, 152, 9));
+    CGContextFillEllipseInRect(context, CGRectMake(40, 36, 104, 64));
+    CGPDFContextEndPage(context);
+    CGPDFContextClose(context);
+    CGContextRelease(context);
+    CGDataConsumerRelease(consumer);
+    return bytes;
+}
+
+static void drawPage(CGContextRef context, CGPDFPageRef pdf, BOOL erased) {
+    CGContextSetRGBFillColor(context, 1, 1, 1, 1);
+    CGContextFillRect(context, page);
+    CGContextDrawPDFPage(context, pdf);
+    CGContextSaveGState(context);
+    CGContextClipToRect(context, CGRectMake(12, 11, 170, 102));
+    CGContextSetBlendMode(context, kCGBlendModeMultiply);
+    CGContextSetAlpha(context, 0.65);
+    CGContextSetRGBFillColor(context, 1, 0.82, 0.12, 1);
+    CGContextFillRect(context, CGRectMake(38, 29, 128, 15));
+    CGContextRestoreGState(context);
+
+    CGMutablePathRef outline = CGPathCreateMutable();
+    CGPathAddEllipseInRect(outline, NULL, CGRectMake(42, 33, 100, 29));
+    if (erased) CGPathAddEllipseInRect(outline, NULL, CGRectMake(81, 38, 29, 20));
+    CGContextSetRGBFillColor(context, 0.12, 0.03, 0.2, 1);
+    CGContextAddPath(context, outline);
+    CGContextEOFillPath(context);
+    CGPathRelease(outline);
+}
+
+static NSData *raster(CGPoint origin, CGFloat scale, void (^draw)(CGContextRef)) {
+    const size_t width = 384, height = 256, rowBytes = width * 4;
+    NSMutableData *bytes = [NSMutableData dataWithLength:rowBytes * height];
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(bytes.mutableBytes, width, height, 8, rowBytes,
+                                                 colorSpace, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(colorSpace);
+    assert(context);
+    CGContextScaleCTM(context, scale, scale);
+    CGContextTranslateCTM(context, -origin.x, -origin.y);
+    draw(context);
+    CGContextRelease(context);
+    return bytes;
+}
+
+int main(void) {
+    @autoreleasepool {
+        NSData *pdfBytes = makePDF();
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pdfBytes);
+        CGPDFDocumentRef document = CGPDFDocumentCreateWithProvider(provider);
+        CGDataProviderRelease(provider);
+        assert(document);
+
+        CGPDFPageRef pdf = CGPDFDocumentGetPage(document, 1);
+        assert(pdf);
+        const CGFloat scales[] = {1, 1.7, 2, 7.125, 16, 36};
+        const CGPoint origins[] = {{0, 0}, {1.25, 3.75}, {0, 0}, {30, 22}, {80, 36}, {99.2, 38}};
+        unsigned (*entryType)(const void *) = dlsym(RTLD_DEFAULT, "CGDisplayListEntryGetType");
+        assert(entryType);
+        for (unsigned erased = 0; erased <= 1; erased++) {
+            NFNativeDisplayList *list = [NFNativeDisplayList recordBounds:page draw:^BOOL(CGContextRef context) {
+                drawPage(context, pdf, erased != 0);
+                return YES;
+            }];
+            assert(list && list.entryCount);
+            __block size_t entries = 0;
+            NSMutableDictionary<NSNumber *, NSNumber *> *types = [NSMutableDictionary dictionary];
+            [list enumerateEntries:^(const void *entry, bool *stop) {
+                assert(entry && stop);
+                entries++;
+                NSNumber *kind = @(entryType(entry));
+                types[kind] = @([types[kind] unsignedIntValue] + 1);
+            }];
+            assert(entries == list.entryCount);
+            printf("erase=%u entries=%zu kinds=%s\n", erased, entries, types.description.UTF8String);
+            fflush(stdout);
+            for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+                CGFloat scale = scales[i];
+                NSData *reference = raster(origins[i], scale, ^(CGContextRef context) {
+                    drawPage(context, pdf, erased != 0);
+                });
+                NSData *replay = raster(origins[i], scale, ^(CGContextRef context) {
+                    [list drawInContext:context];
+                });
+                const uint8_t *a = reference.bytes, *b = replay.bytes;
+                unsigned maxDifference = 0;
+                size_t pixelsChanged = 0, pixelsOverTolerance = 0;
+                for (size_t j = 0; j < reference.length; j += 4) {
+                    unsigned difference = 0;
+                    for (size_t c = 0; c < 4; c++) {
+                        unsigned delta = (unsigned)abs(a[j+c] - b[j+c]);
+                        if (delta > difference) difference = delta;
+                    }
+                    pixelsChanged += difference != 0;
+                    pixelsOverTolerance += difference > 2;
+                    if (difference > maxDifference) maxDifference = difference;
+                }
+                printf("scale=%5.3f differing_pixels=%zu over_2=%zu max_delta=%u\n",
+                       scale, pixelsChanged, pixelsOverTolerance, maxDifference);
+                fflush(stdout);
+                assert(pixelsOverTolerance == 0);
+            }
+        }
+        CGPDFDocumentRelease(document);
+    }
+    return 0;
+}
