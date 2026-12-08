@@ -5,6 +5,7 @@
 @interface NFPreparedCameraFrame : NSObject
 @property(nonatomic,strong) id<MTLTexture> texture;
 @property(nonatomic) uint64_t revision;
+@property(nonatomic) uint64_t sequence;
 @property(nonatomic) CGRect camera;
 @property(nonatomic) CFTimeInterval cameraTime;
 @property(nonatomic) BOOL inUse;
@@ -20,8 +21,10 @@
     id<MTLCommandQueue> _preparationQueue;
     dispatch_queue_t _preparePDF;
     BOOL _preparing;
+    BOOL _deliveringPreparedFrame;
     NSMutableArray<NFPreparedCameraFrame *> *_workingFrames;
     NFPreparedCameraFrame *_readyFrame;
+    uint64_t _nextSequence,_newestReadySequence;
     CGRect _pinchStart;
     CGPoint _modelAnchor;
     CGRect _viewport;
@@ -160,7 +163,6 @@
 }
 
 - (void)finishPreparing:(NFPreparedCameraFrame *)frame result:(NFIndependentFrameResult)result {
-    _preparing=NO;
     if (result!=NFIndependentFrameEncoded) {
         frame.inUse=NO;
         [self encodingFailed:result];
@@ -173,24 +175,42 @@
         [self skip:NFVectorFrameSkipSupersededRevision];
         return;
     }
+    if (frame.sequence<=_newestReadySequence) {
+        frame.inUse=NO;
+        [self skip:NFVectorFrameSkipExpiredCamera];
+        return;
+    }
+    _newestReadySequence=frame.sequence;
     _readyFrame.inUse=NO;
     _readyFrame=frame;
+    if (self.paused || !self.window) return;
+    // MTKView services an explicit draw synchronously. This gives a ready
+    // frame a chance to reach the next refresh without waiting for the next
+    // scheduled draw callback to acquire its drawable.
+    _deliveringPreparedFrame=YES;
+    [self draw];
+    _deliveringPreparedFrame=NO;
 }
 
 - (void)preparePage:(NFIndependentPage *)page camera:(CGRect)camera size:(CGSize)size {
-    if (_preparing) return;
+    if (_preparing) {
+        [self skip:NFVectorFrameSkipPDFBusy];
+        return;
+    }
     NFPreparedCameraFrame *frame=[self acquireWorkingFrameForSize:size];
     if (!frame) {
         [self skip:NFVectorFrameSkipWorkingSurfacesBusy];
         return;
     }
     frame.revision=self.revision;
+    frame.sequence=++_nextSequence;
     frame.camera=camera;
     frame.cameraTime=_cameraTime;
     _preparing=YES;
     dispatch_async(_preparePDF,^{
         id<MTLCommandBuffer> commands=[self->_preparationQueue commandBuffer];
         NFIndependentFrameResult result=[page prepareViewport:camera texture:frame.texture commandBuffer:commands];
+        dispatch_async(dispatch_get_main_queue(),^{self->_preparing=NO;});
         if (result!=NFIndependentFrameEncoded) {
             dispatch_async(dispatch_get_main_queue(),^{[self finishPreparing:frame result:result];});
             return;
@@ -206,10 +226,7 @@
 
 - (void)presentPreparedFrameInView:(MTKView *)view {
     NFPreparedCameraFrame *frame=_readyFrame;
-    if (!frame) {
-        [self skip:NFVectorFrameSkipPDFBusy];
-        return;
-    }
+    if (!frame) return;
     _readyFrame=nil;
     // A prepared PDF and its ink share exactly one camera. Drop an expired
     // camera sample before it can replace a newer pose on screen.
@@ -248,7 +265,7 @@
     if (!page || CGRectIsEmpty(camera)) return;
     if (page.requiresPDFRasterization) {
         [self presentPreparedFrameInView:view];
-        [self preparePage:page camera:camera size:view.drawableSize];
+        if (!_deliveringPreparedFrame) [self preparePage:page camera:camera size:view.drawableSize];
         return;
     }
     id<CAMetalDrawable> frame=view.currentDrawable;
