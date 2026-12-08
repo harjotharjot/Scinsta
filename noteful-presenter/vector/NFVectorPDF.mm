@@ -1,9 +1,29 @@
 #import "NFVectorPDF.h"
+#import <CoreText/CoreText.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
+@interface NFVectorPDFFont : NSObject
+@property(nonatomic,assign) CTFontRef font;
+@property(nonatomic,assign) CGPDFArrayRef widths;
+@property(nonatomic) NSInteger firstCharacter;
+@property(nonatomic) CFStringEncoding encoding;
+@end
+
+@implementation NFVectorPDFFont
+- (void)dealloc {
+    if (_font) CFRelease(_font);
+}
+@end
+
 namespace {
+struct TextStyle {
+    NFVectorPDFFont *__unsafe_unretained font=nil;
+    CGFloat size=0,characterSpace=0,wordSpace=0,scale=1,leading=0,rise=0;
+    NSUInteger mode=0;
+};
 struct PaintColor { CGFloat red=0,green=0,blue=0,alpha=1; };
 struct GraphicsState {
     CGAffineTransform transform=CGAffineTransformIdentity;
@@ -13,14 +33,18 @@ struct GraphicsState {
     CGLineCap cap=kCGLineCapButt;
     CGLineJoin join=kCGLineJoinMiter;
     NFVectorBlend blend=NFVectorBlendNormal;
+    TextStyle text;
 };
 struct ImportState {
     GraphicsState state;
     std::vector<GraphicsState> saved;
     NSMutableArray<NFVectorPaint *> *__strong paints=[NSMutableArray array];
     NSString *__strong error=nil;
+    NSMutableDictionary<NSString *,NFVectorPDFFont *> *__strong fonts=[NSMutableDictionary dictionary];
     CGMutablePathRef path=CGPathCreateMutable();
-    bool pendingClip=false;
+    CGRect singleRectangle=CGRectNull;
+    CGAffineTransform textMatrix=CGAffineTransformIdentity,lineMatrix=CGAffineTransformIdentity;
+    bool pendingClip=false,inText=false;
     ~ImportState() { CGPathRelease(path); }
 
     void setError(NSString *reason) {
@@ -29,6 +53,7 @@ struct ImportState {
     void resetPath() {
         CGPathRelease(path);
         path=CGPathCreateMutable();
+        singleRectangle=CGRectNull;
     }
 };
 
@@ -48,20 +73,28 @@ static bool numbers(CGPDFScannerRef scanner,ImportState &s,CGFloat *values,size_
 static void move(CGPDFScannerRef scanner,void *info) {
     auto &s=*static_cast<ImportState *>(info);
     CGFloat p[2];
-    if (numbers(scanner,s,p,2)) CGPathMoveToPoint(s.path,&s.state.transform,p[0],p[1]);
+    if (numbers(scanner,s,p,2)) {
+        s.singleRectangle=CGRectNull;
+        CGPathMoveToPoint(s.path,&s.state.transform,p[0],p[1]);
+    }
 }
 
 static void line(CGPDFScannerRef scanner,void *info) {
     auto &s=*static_cast<ImportState *>(info);
     CGFloat p[2];
-    if (numbers(scanner,s,p,2)) CGPathAddLineToPoint(s.path,&s.state.transform,p[0],p[1]);
+    if (numbers(scanner,s,p,2)) {
+        s.singleRectangle=CGRectNull;
+        CGPathAddLineToPoint(s.path,&s.state.transform,p[0],p[1]);
+    }
 }
 
 static void curve(CGPDFScannerRef scanner,void *info) {
     auto &s=*static_cast<ImportState *>(info);
     CGFloat p[6];
-    if (numbers(scanner,s,p,6))
+    if (numbers(scanner,s,p,6)) {
+        s.singleRectangle=CGRectNull;
         CGPathAddCurveToPoint(s.path,&s.state.transform,p[0],p[1],p[2],p[3],p[4],p[5]);
+    }
 }
 
 static void closePath(CGPDFScannerRef,void *info) {
@@ -72,7 +105,12 @@ static void closePath(CGPDFScannerRef,void *info) {
 static void rect(CGPDFScannerRef scanner,void *info) {
     auto &s=*static_cast<ImportState *>(info);
     CGFloat p[4];
-    if (numbers(scanner,s,p,4)) CGPathAddRect(s.path,&s.state.transform,CGRectMake(p[0],p[1],p[2],p[3]));
+    if (!numbers(scanner,s,p,4)) return;
+    CGRect rect=CGRectMake(p[0],p[1],p[2],p[3]);
+    CGAffineTransform t=s.state.transform;
+    BOOL axisAligned=(fabs(t.b)<1e-12&&fabs(t.c)<1e-12)||(fabs(t.a)<1e-12&&fabs(t.d)<1e-12);
+    s.singleRectangle=CGPathIsEmpty(s.path)&&axisAligned?CGRectApplyAffineTransform(rect,t):CGRectNull;
+    CGPathAddRect(s.path,&t,rect);
 }
 
 static void save(CGPDFScannerRef,void *info) {
@@ -137,8 +175,8 @@ static void finish(CGPDFScannerRef,void *info) {
         if (placed) CGPathRelease(placed);
     }
     if (s.pendingClip) {
-        CGRect clip;
-        if (!CGPathIsRect(s.path,&clip)) s.setError(@"Nonrectangular PDF clipping requires stencil support");
+        CGRect clip=s.singleRectangle;
+        if (CGRectIsNull(clip)&&!CGPathIsRect(s.path,&clip)) s.setError(@"Nonrectangular PDF clipping requires stencil support");
         else s.state.clip=CGRectIntersection(s.state.clip,clip);
         s.pendingClip=false;
     }
@@ -174,6 +212,216 @@ static void clip(CGPDFScannerRef,void *info) {
     static_cast<ImportState *>(info)->pendingClip=true;
 }
 
+static NFVectorPDFFont *loadFont(CGPDFScannerRef scanner,const char *name) {
+    CGPDFContentStreamRef stream=CGPDFScannerGetContentStream(scanner);
+    CGPDFObjectRef resource=CGPDFContentStreamGetResource(stream,"Font",name);
+    CGPDFDictionaryRef fontData=NULL;
+    if (!resource || !CGPDFObjectGetValue(resource,kCGPDFObjectTypeDictionary,&fontData)) return nil;
+    const char *type=NULL,*fontName=NULL,*encoding=NULL;
+    CGPDFDictionaryGetName(fontData,"Subtype",&type);
+    CGPDFDictionaryGetName(fontData,"BaseFont",&fontName);
+    BOOL namesEncoding=CGPDFDictionaryGetName(fontData,"Encoding",&encoding);
+    CGPDFDictionaryRef specialEncoding=NULL;
+    if (!type || !fontName || (strcmp(type,"Type1")&&strcmp(type,"TrueType")) ||
+        CGPDFDictionaryGetDictionary(fontData,"Encoding",&specialEncoding)) return nil;
+    CFStringEncoding textEncoding=kCFStringEncodingASCII;
+    if (namesEncoding) {
+        if (!strcmp(encoding,"WinAnsiEncoding")) textEncoding=kCFStringEncodingWindowsLatin1;
+        else if (!strcmp(encoding,"MacRomanEncoding")) textEncoding=kCFStringEncodingMacRoman;
+        else if (strcmp(encoding,"StandardEncoding")) return nil;
+    }
+    CGPDFDictionaryRef descriptor=NULL;
+    CGPDFDictionaryGetDictionary(fontData,"FontDescriptor",&descriptor);
+    CGPDFStreamRef fontFile=NULL;
+    CGFontRef graphicsFont=NULL;
+    if (descriptor&&CGPDFDictionaryGetStream(descriptor,"FontFile2",&fontFile)) {
+        CGPDFDataFormat format;
+        CFDataRef data=CGPDFStreamCopyData(fontFile,&format);
+        if (!data) return nil;
+        if (CFDataGetLength(data)<=8*1024*1024) {
+            CGDataProviderRef provider=CGDataProviderCreateWithCFData(data);
+            if (provider) {
+                graphicsFont=CGFontCreateWithDataProvider(provider);
+                CGDataProviderRelease(provider);
+            }
+        }
+        CFRelease(data);
+    } else {
+        // Resolve only known standard families without an embedded file.
+        static const char *standard[]={"Helvetica","Helvetica-Bold","Helvetica-Oblique","Helvetica-BoldOblique",
+            "Times-Roman","Times-Bold","Times-Italic","Times-BoldItalic",
+            "Courier","Courier-Bold","Courier-Oblique","Courier-BoldOblique"};
+        BOOL known=NO;
+        for (const char *candidate:standard) known|=!strcmp(candidate,fontName);
+        if (known) {
+            NSString *postScriptName=[NSString stringWithUTF8String:fontName];
+            graphicsFont=CGFontCreateWithFontName((__bridge CFStringRef)postScriptName);
+        }
+    }
+    if (!graphicsFont) return nil;
+    CTFontRef font=CTFontCreateWithGraphicsFont(graphicsFont,1,NULL,NULL);
+    CGFontRelease(graphicsFont);
+    if (!font) return nil;
+    NFVectorPDFFont *entry=[NFVectorPDFFont new];
+    entry.font=font;
+    entry.encoding=textEncoding;
+    CGPDFArrayRef widths=NULL;
+    CGPDFInteger first=0;
+    CGPDFDictionaryGetArray(fontData,"Widths",&widths);
+    CGPDFDictionaryGetInteger(fontData,"FirstChar",&first);
+    entry.widths=widths;
+    entry.firstCharacter=first;
+    return entry;
+}
+
+static void selectFont(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    if (s.error) return;
+    CGPDFReal size;
+    const char *name;
+    if (!CGPDFScannerPopNumber(scanner,&size)||!CGPDFScannerPopName(scanner,&name)||
+        !std::isfinite(size)||size<=0||size>10000) { s.setError(@"Invalid PDF font selection");return; }
+    NSString *key=[NSString stringWithUTF8String:name];
+    NFVectorPDFFont *font=s.fonts[key];
+    if (!font) {
+        font=loadFont(scanner,name);
+        if (!font || !key.length) { s.setError(@"PDF font encoding or format requires another importer");return; }
+        s.fonts[key]=font;
+    }
+    s.state.text.font=font;
+    s.state.text.size=size;
+}
+
+static void textBegin(CGPDFScannerRef,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    if (s.inText) { s.setError(@"Nested PDF text objects");return; }
+    s.inText=true;
+    s.textMatrix=s.lineMatrix=CGAffineTransformIdentity;
+}
+
+static void textEnd(CGPDFScannerRef,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    if (!s.inText) s.setError(@"Unbalanced PDF text object");
+    s.inText=false;
+}
+
+template<char parameter>
+static void textStyle(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    CGFloat f;
+    if (!numbers(scanner,s,&f,1)) return;
+    if (parameter=='c') s.state.text.characterSpace=f;
+    if (parameter=='w') s.state.text.wordSpace=f;
+    if (parameter=='z') s.state.text.scale=f/100;
+    if (parameter=='l') s.state.text.leading=f;
+    if (parameter=='s') s.state.text.rise=f;
+    if (parameter=='r') {
+        if (f==0||f==3) s.state.text.mode=(NSUInteger)f;
+        else s.setError(@"Unsupported PDF text stroke or clipping mode");
+    }
+}
+
+static void setTextMatrix(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    CGFloat p[6];
+    if (numbers(scanner,s,p,6))
+        s.textMatrix=s.lineMatrix=CGAffineTransformMake(p[0],p[1],p[2],p[3],p[4],p[5]);
+}
+
+template<bool leading>
+static void moveText(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    CGFloat p[2];
+    if (!numbers(scanner,s,p,2)) return;
+    if (leading) s.state.text.leading=-p[1];
+    s.lineMatrix=CGAffineTransformTranslate(s.lineMatrix,p[0],p[1]);
+    s.textMatrix=s.lineMatrix;
+}
+
+static void nextTextLine(CGPDFScannerRef,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    s.lineMatrix=CGAffineTransformTranslate(s.lineMatrix,0,-s.state.text.leading);
+    s.textMatrix=s.lineMatrix;
+}
+
+static void showString(ImportState &s,CGPDFStringRef string) {
+    NFVectorPDFFont *font=s.state.text.font;
+    if (s.error) return;
+    if (!s.inText||!font) { s.setError(@"PDF text has no current font");return; }
+    const unsigned char *bytes=CGPDFStringGetBytePtr(string);
+    size_t len=CGPDFStringGetLength(string);
+    if (len>20000 || s.paints.count+len>16000) { s.setError(@"PDF glyph budget exceeded");return; }
+    const TextStyle &t=s.state.text;
+    for (size_t i=0;i<len;i++) {
+        unsigned char byte=bytes[i];
+        UniChar ch=byte;
+        if (font.encoding==kCFStringEncodingASCII) {
+            if (byte<32||byte>126) { s.setError(@"Unsupported StandardEncoding glyph");return; }
+            if (byte==39) ch=0x2019;
+            if (byte==96) ch=0x2018;
+        } else if (byte>=128) {
+            CFStringRef decoded=CFStringCreateWithBytes(kCFAllocatorDefault,&byte,1,font.encoding,false);
+            if (!decoded || CFStringGetLength(decoded)!=1) {
+                if (decoded) CFRelease(decoded);
+                s.setError(@"Missing PDF glyph character");
+                return;
+            }
+            ch=CFStringGetCharacterAtIndex(decoded,0);
+            CFRelease(decoded);
+        }
+        CGGlyph glyph=0;
+        if (!CTFontGetGlyphsForCharacters(font.font,&ch,&glyph,1)) {
+            s.setError(@"PDF glyph unavailable in the selected font");
+            return;
+        }
+        CGPDFReal width;
+        CGFloat advance;
+        NSInteger index=(NSInteger)byte-font.firstCharacter;
+        if (font.widths && index>=0 && CGPDFArrayGetNumber(font.widths,(size_t)index,&width))
+            advance=width/1000;
+        else {
+            CGSize metrics=CGSizeZero;
+            CTFontGetAdvancesForGlyphs(font.font,kCTFontOrientationHorizontal,&glyph,&metrics,1);
+            advance=metrics.width;
+        }
+        if (t.mode==0) {
+            CGAffineTransform transform=CGAffineTransformMake(t.size*t.scale,0,0,t.size,0,t.rise);
+            transform=CGAffineTransformConcat(CGAffineTransformConcat(transform,s.textMatrix),s.state.transform);
+            CGPathRef path=CTFontCreatePathForGlyph(font.font,glyph,&transform);
+            if (path) { stage(s,path,s.state.fill,NO);CGPathRelease(path); }
+        }
+        CGFloat spacing=t.characterSpace+(byte==32?t.wordSpace:0);
+        s.textMatrix=CGAffineTransformTranslate(s.textMatrix,(advance*t.size+spacing)*t.scale,0);
+    }
+}
+
+static void showText(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    CGPDFStringRef string;
+    if (CGPDFScannerPopString(scanner,&string)) showString(s,string);
+    else s.setError(@"Malformed PDF text string");
+}
+
+static void showSpacedText(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    CGPDFArrayRef parts;
+    if (!CGPDFScannerPopArray(scanner,&parts)) { s.setError(@"Malformed PDF text array");return; }
+    for (size_t i=0;i<CGPDFArrayGetCount(parts)&&!s.error;i++) {
+        CGPDFStringRef string;
+        CGPDFReal adjustment;
+        if (CGPDFArrayGetString(parts,i,&string)) showString(s,string);
+        else if (CGPDFArrayGetNumber(parts,i,&adjustment)&&std::isfinite(adjustment)) {
+            CGFloat dx=-adjustment/1000*s.state.text.size*s.state.text.scale;
+            s.textMatrix=CGAffineTransformTranslate(s.textMatrix,dx,0);
+        } else s.setError(@"Malformed PDF text spacing");
+    }
+}
+
+static void showNextLine(CGPDFScannerRef scanner,void *info) {
+    nextTextLine(scanner,info);
+    showText(scanner,info);
+}
+
 static void unsupported(CGPDFScannerRef,void *info) {
     static_cast<ImportState *>(info)->setError(@"PDF page requires unsupported text, image, or paint operations");
 }
@@ -205,9 +453,14 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
         {"b*",finish<true,true,true,true>},{"n",finish<false,false,false,false>},
         {"rg",rgb<false,false>},{"RG",rgb<true,false>},{"g",rgb<false,true>},{"G",rgb<true,true>},
         {"w",strokeStyle<'w'>},{"J",strokeStyle<'J'>},{"j",strokeStyle<'j'>},{"M",strokeStyle<'M'>},
+        {"BT",textBegin},{"ET",textEnd},{"Tf",selectFont},{"Tm",setTextMatrix},
+        {"Td",moveText<false>},{"TD",moveText<true>},{"T*",nextTextLine},
+        {"Tc",textStyle<'c'>},{"Tw",textStyle<'w'>},{"Tz",textStyle<'z'>},
+        {"TL",textStyle<'l'>},{"Ts",textStyle<'s'>},{"Tr",textStyle<'r'>},
+        {"Tj",showText},{"TJ",showSpacedText},{"'",showNextLine},
     };
     for (auto op:supported) CGPDFOperatorTableSetCallback(table,op.name,op.callback);
-    for (const char *op:{"BT","Do","sh","SC","SCN","sc","scn","cs","CS","gs","k","K","d","v","y","BI","ID","EI","BDC"})
+    for (const char *op:{"Do","sh","SC","SCN","sc","scn","cs","CS","gs","k","K","d","v","y","BI","ID","EI","BDC","\""})
         CGPDFOperatorTableSetCallback(table,op,unsupported);
     CGPDFContentStreamRef stream=CGPDFContentStreamCreateWithPage(page);
     CGPDFScannerRef scanner=stream?CGPDFScannerCreate(stream,table,&state):NULL;
@@ -215,7 +468,7 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
     if (scanner) CGPDFScannerRelease(scanner);
     if (stream) CGPDFContentStreamRelease(stream);
     CGPDFOperatorTableRelease(table);
-    if (!parsed||state.error||state.pendingClip||!state.saved.empty()) {
+    if (!parsed||state.error||state.pendingClip||state.inText||!state.saved.empty()) {
         if (failure) *failure=state.error?:@"Invalid or incomplete PDF drawing stream";
         return nil;
     }

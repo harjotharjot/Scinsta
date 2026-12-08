@@ -39,7 +39,7 @@ static NSArray<NFVectorPaint *> *samplePaints(void) {
 }
 
 static void checkViewport(NFVectorScene *scene,id<MTLCommandQueue> queue,id<MTLTexture> texture,
-                          NSArray<NFVectorPaint *> *paints,CGRect viewport) {
+                          NSArray<NFVectorPaint *> *paints,CGRect viewport,CGPDFPageRef pdf=NULL) {
     NSUInteger width=texture.width,height=texture.height;
     id<MTLCommandBuffer> commands=[queue commandBuffer];
     assert([scene encodeViewport:viewport texture:texture commandBuffer:commands]);
@@ -61,14 +61,20 @@ static void checkViewport(NFVectorScene *scene,id<MTLCommandQueue> queue,id<MTLT
     CGContextTranslateCTM(context,0,height);
     CGContextScaleCTM(context,width/viewport.size.width,-(double)height/viewport.size.height);
     CGContextTranslateCTM(context,-viewport.origin.x,-viewport.origin.y);
-    for (NFVectorPaint *paint in paints) {
-        CGContextSaveGState(context);
-        if (!CGRectIsNull(paint.clip)) CGContextClipToRect(context,paint.clip);
-        CGContextSetFillColorWithColor(context,paint.color);
-        CGContextSetBlendMode(context,paint.blend==NFVectorBlendMultiply?kCGBlendModeMultiply:kCGBlendModeNormal);
-        CGContextAddPath(context,paint.outline);
-        if (paint.evenOdd) CGContextEOFillPath(context); else CGContextFillPath(context);
-        CGContextRestoreGState(context);
+    if (pdf) {
+        CGContextTranslateCTM(context,0,150);
+        CGContextScaleCTM(context,1,-1);
+        CGContextDrawPDFPage(context,pdf);
+    } else {
+        for (NFVectorPaint *paint in paints) {
+            CGContextSaveGState(context);
+            if (!CGRectIsNull(paint.clip)) CGContextClipToRect(context,paint.clip);
+            CGContextSetFillColorWithColor(context,paint.color);
+            CGContextSetBlendMode(context,paint.blend==NFVectorBlendMultiply?kCGBlendModeMultiply:kCGBlendModeNormal);
+            CGContextAddPath(context,paint.outline);
+            if (paint.evenOdd) CGContextEOFillPath(context); else CGContextFillPath(context);
+            CGContextRestoreGState(context);
+        }
     }
     CGContextRelease(context);
 
@@ -97,7 +103,9 @@ static CGPDFDocumentRef makePDF(NSString *content) {
     NSArray<NSString *> *objects=@[
         @"<< /Type /Catalog /Pages 2 0 R >>",
         @"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        @"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] /Resources << >> /Contents 4 0 R >>",
+        @"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] "
+         "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 "
+         "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> /Contents 4 0 R >>",
         [NSString stringWithFormat:@"<< /Length %lu >>\nstream\n%@\nendstream",
          (unsigned long)[content lengthOfBytesUsingEncoding:NSUTF8StringEncoding],content]
     ];
@@ -118,18 +126,17 @@ static CGPDFDocumentRef makePDF(NSString *content) {
     return document;
 }
 
-static NSArray<NFVectorPaint *> *pdfPaints(void) {
-    CGPDFDocumentRef document=makePDF(@"0.4 0.2 0.7 rg\n20 80 90 30 re 50 83 15 10 re f*\n"
+static NSArray<NFVectorPaint *> *pdfPaints(CGPDFDocumentRef *document) {
+    *document=makePDF(@"0.4 0.2 0.7 rg\n20 80 90 30 re 50 83 15 10 re f*\n"
                                      @"q 1 0 0 1 5 0 cm 28 25 70 60 re W n\n"
-                                     @"0.1 0.5 0.8 RG 11 w 1 J 2 j\n20 36 m 50 91 78 2 98 58 c S Q");
+                                     @"0.1 0.5 0.8 RG 11 w 1 J 2 j\n20 36 m 50 91 78 2 98 58 c S Q\n"
+                                     @"0.1 0.15 0.3 rg BT /F1 17 Tf 1 0 0 1 25 127 Tm [(Zoom) 20 ( in)] TJ ET");
     CGRect bounds=CGRectZero;
     NSString *failure=nil;
-    NSArray<NFVectorPaint *> *paint=NFReadVectorPDFPage(CGPDFDocumentGetPage(document,1),&bounds,&failure);
+    NSArray<NFVectorPaint *> *paint=NFReadVectorPDFPage(CGPDFDocumentGetPage(*document,1),&bounds,&failure);
     if (!paint) fprintf(stderr,"PDF import failed: %s\n",failure.UTF8String);
-    assert(paint.count==2 && paint[0].evenOdd && CGRectEqualToRect(bounds,CGRectMake(0,0,200,150)));
+    assert(paint.count==8 && paint[0].evenOdd && CGRectEqualToRect(bounds,CGRectMake(0,0,200,150)));
     assert(CGRectEqualToRect(paint[1].clip,CGRectMake(33,65,70,60)));
-    CGPDFDocumentRelease(document);
-
     CGPDFDocumentRef rejected=makePDF(@"0.8 g 20 20 10 10 re f BT (Unhandled text) Tj ET");
     assert(!NFReadVectorPDFPage(CGPDFDocumentGetPage(rejected,1),NULL,&failure) && failure.length);
     CGPDFDocumentRelease(rejected);
@@ -163,12 +170,15 @@ int main(void) {
         NSUInteger initial=scene.residentGeometryBytes;
         for (CGRect rect:cameras) checkViewport(scene,queue,texture,sample,rect);
         assert(scene.residentGeometryBytes==initial);
-        NSArray<NFVectorPaint *> *pdf=pdfPaints();
+        CGPDFDocumentRef pdfSource=NULL;
+        NSArray<NFVectorPaint *> *pdf=pdfPaints(&pdfSource);
         CGColorRef pdfPaper=color(1,1,1,1);
         NFVectorScene *pdfScene=[[NFVectorScene alloc] initWithDevice:device paints:pdf background:pdfPaper error:&error];
         CGColorRelease(pdfPaper);
         assert(pdfScene);
         for (CGRect rect:cameras) checkViewport(pdfScene,queue,texture,pdf,rect);
+        checkViewport(pdfScene,queue,texture,pdf,cameras[0],CGPDFDocumentGetPage(pdfSource,1));
+        CGPDFDocumentRelease(pdfSource);
         printf("immutable_geometry_bytes=%lu\n",(unsigned long)initial);
     }
     return 0;

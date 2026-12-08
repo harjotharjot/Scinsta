@@ -16,7 +16,7 @@ jobs:
         run: |
           mkdir -p out
           xcrun clang++ -std=c++17 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
-            -framework Foundation -framework CoreGraphics -framework Metal -framework QuartzCore \
+            -framework Foundation -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore \
             noteful-presenter/vector/NFVectorScene.mm noteful-presenter/vector/NFVectorPDF.mm \
             noteful-presenter/vector/VectorSceneTest.mm \
             -o /tmp/nf-independent-vector
