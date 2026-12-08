@@ -29,6 +29,7 @@ static dispatch_queue_t gpuWork;
 extern id NFBuildHybridScene(NSData *,CGImageRef,CGRect,CGRect,double,NSString **);
 extern BOOL NFCompareNativeImages(CGImageRef,CGImageRef,NSString **);
 extern CGImageRef NFRenderHybridFrame(id,CGRect,CGRect,NSUInteger,NSUInteger,double *,double *) CF_RETURNS_RETAINED;
+extern void NFHybridPurgeFreeBuffers(void);
 // Main-thread instrumentation; bounded memory, no I/O in the rendering loop.
 typedef struct { double t,a,b,c,d; uint64_t layer; uint32_t frame; uint16_t event; } NFEvent;
 enum { NF_CAP=100000 };
@@ -257,6 +258,7 @@ static NFContentToken *contentToken(DrawPayload *p){
 }
 @interface NFViewportState:NSObject
 @property(nonatomic,weak) UIWindow *window;
+@property(nonatomic,weak) CALayer *nativeContainer;
 @property(nonatomic,strong) CALayer *cover;
 @property(nonatomic,strong) NFContentToken *token;
 @property(nonatomic,strong) NSData *style;
@@ -266,6 +268,8 @@ static NFContentToken *contentToken(DrawPayload *p){
 @property(nonatomic) CGFloat sx,sy,coverSX,coverSY;
 @property(nonatomic) CFTimeInterval changed,lastSample,stableSince,lastScheduled,lastInstall;
 @property(nonatomic) double logVelocity,renderLatency;
+@property(nonatomic) NSUInteger gpuMisses;
+@property(nonatomic) CFTimeInterval gpuRetryAfter;
 @property(nonatomic) uint64_t generation,previewRevision;
 @property(nonatomic) BOOL pendingBuild,pendingRender,bitmapValidated,attempted;
 @end
@@ -277,7 +281,7 @@ static void hideCover(NFViewportState *s){
 }
 static void clear(NFViewportState *s){
   hideCover(s);s.generation++;s.token=nil;s.style=nil;s.scene=nil;s.page=0;
-  s.bitmapValidated=s.attempted=NO;s.validatedRect=CGRectNull;s.captureRect=CGRectNull;s.stableSince=0;
+  s.bitmapValidated=s.attempted=NO;s.gpuMisses=0;s.gpuRetryAfter=0;s.nativeContainer=nil;s.validatedRect=CGRectNull;s.captureRect=CGRectNull;s.stableSince=0;
   // Do not clear pending flags until the owning worker returns.
 }
 static BOOL editBlocked(void){return penDown||directSuppressed||CACurrentMediaTime()<editUntil;}
@@ -548,7 +552,6 @@ static void submitBuild(CALayer *l,NFViewportState *s,CALayer *container,DrawPay
       UIImage *bitmap=reference?renderPage(&p,rect,w/rect.size.width,h/rect.size.height):nil;
       // Do not serialize if the two-pass bitmap failed even the opacity gate.
       NSData *pdf=bitmap?captureVectorPage(payload,full,MAX(sx,sy)):nil;
-      ((void(*)(void *))NFADDR(0x10138e240))((void *)page);
       dispatch_async(gpuWork,^{
         @autoreleasepool{
           NSString *report=nil;
@@ -556,9 +559,11 @@ static void submitBuild(CALayer *l,NFViewportState *s,CALayer *container,DrawPay
           id scene=bitmapOK&&pdf?NFBuildHybridScene(pdf,reference.CGImage,rect,full,MAX(sx,sy),&report):nil;
           NSLog(@"[NFHybrid] validation bitmap=%d GPU=%d %@",bitmapOK,scene!=nil,report);
           dispatch_async(dispatch_get_main_queue(),^{
+            ((void(*)(void *))NFADDR(0x10138e240))((void *)page);
             activeBuilds--;s.pendingBuild=NO;
             CALayer *layer=weakLayer;DrawPayload current={0};
-            if(!currentIdentity(layer,s,&current,token,style,page,generation,epoch)||!CGRectEqualToRect(layer.bounds,full)){
+            if(!currentIdentity(layer,s,&current,token,style,page,generation,epoch)||!CGRectEqualToRect(layer.bounds,full)||
+               objectField(layer,0x101b64ca8)!=s.nativeContainer||previewRevisionFor(layer)!=s.previewRevision){
               if(s.generation==generation)s.attempted=NO;ev(76,layer,0,0,0,0);return;
             }
             if(!bitmapOK){ev(72,layer,0,0,0,0);return;}
@@ -573,7 +578,7 @@ static void submitBuild(CALayer *l,NFViewportState *s,CALayer *container,DrawPay
 static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect rect,double sx,double sy){
   if(activeRenders>=2||s.pendingRender||s.pendingBuild||!s.bitmapValidated||editBlocked())return;
   if(!nearlyContains(s.validatedRect,rect,sx,sy))return;
-  id scene=s.scene;
+  id scene=CACurrentMediaTime()>=s.gpuRetryAfter?s.scene:nil;
   dispatch_queue_t q=scene?gpuWork:nativeQueue(l);if(!q)return;
   NSUInteger w=(NSUInteger)ceil(rect.size.width*sx),h=(NSUInteger)ceil(rect.size.height*sy);
   if(scene){w=(w+31)&~(NSUInteger)31;h=(h+31)&~(NSUInteger)31;}
@@ -592,20 +597,21 @@ static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect
         if(cg){image=[UIImage imageWithCGImage:cg];CGImageRelease(cg);}
       }else{
         DrawPayload p=payload;image=renderPage(&p,rect,w/rect.size.width,h/rect.size.height);
-        ((void(*)(void *))NFADDR(0x10138e240))((void *)page);
       }
       double elapsed=CACurrentMediaTime()-submitted;
       dispatch_async(dispatch_get_main_queue(),^{
+        if(!scene)((void(*)(void *))NFADDR(0x10138e240))((void *)page);
         activeRenders--;s.pendingRender=NO;CALayer *layer=weakLayer;
         ev(74,layer,gpuMs,elapsed*1000,(started-submitted)*1000,scene!=nil);
-        if(!image){failures++;if(s.generation==generation&&scene)s.scene=nil;return;}
+        if(!image){failures++;if(s.generation==generation&&scene){s.gpuMisses++;s.gpuRetryAfter=CACurrentMediaTime()+fmin(2.0,.1*s.gpuMisses);}return;}
+        if(s.generation==generation&&scene)s.gpuMisses=0;
         DrawPayload current={0};
         if(!currentIdentity(layer,s,&current,token,style,page,generation,epoch)||!CGRectEqualToRect(layer.bounds,full)){
           ev(76,layer,1,0,0,0);return;
         }
         id c=objectField(layer,0x101b64ca8);CALayer *container=[c isKindOfClass:CALayer.class]?c:nil;
         CGRect wanted;CGFloat cx,cy;
-        if(!container||!actualViewport(layer,container,s.window,&wanted,&cx,&cy)){
+        if(!container||container!=s.nativeContainer||previewRevisionFor(layer)!=s.previewRevision||!actualViewport(layer,container,s.window,&wanted,&cx,&cy)){
           ev(76,layer,2,0,0,0);return;
         }
         double density=fmin(CGImageGetWidth(image.CGImage)/(rect.size.width*cx),CGImageGetHeight(image.CGImage)/(rect.size.height*cy));
@@ -658,10 +664,14 @@ static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect
     NFContentToken *token=contentToken(&payload);if(!token){if(s.token||s.cover)clear(s);continue;}
     NSData *style=[NSData dataWithBytes:payload.audio length:sizeof(payload.audio)];
     uintptr_t page=payload.storage[0];uint64_t preview=previewRevisionFor(l);
-    if(preview!=s.previewRevision){ev(67,l,s.previewRevision,preview,0,0);s.previewRevision=preview;}
-    if(!sameToken(s.token,token)||s.page!=page||![s.style isEqual:style]||
+    BOOL previewChanged=preview!=s.previewRevision;
+    if(previewChanged){ev(67,l,s.previewRevision,preview,0,0);s.previewRevision=preview;}
+    // Preview creation can also follow a zoom. Do not rebuild on every
+    // scale-driven preview, but invalidate unexpected idle preview changes.
+    BOOL idleUpdate=previewChanged&&!zoom&&now-s.changed>.25&&s.bitmapValidated;
+    if(!sameToken(s.token,token)||s.page!=page||![s.style isEqual:style]||s.nativeContainer!=container||idleUpdate||
        (s.bitmapValidated&&!CGRectEqualToRect(s.captureRect,l.bounds))){
-      ev(79,l,0,0,0,0);clear(s);s.token=token;s.style=style;s.page=page;
+      ev(79,l,0,0,0,0);clear(s);s.token=token;s.style=style;s.page=page;s.nativeContainer=container;
       if(!zoom)s.stableSince=now;
     }
     if(s.scene&&++visibleScenes>2){s.scene=nil;} // bounded geometry residency
@@ -671,7 +681,7 @@ static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect
       double density=coverDensity(s,sx,sy);
       if(density<.999||!nearlyContains(s.rect,r,sx,sy))hideCover(s);
     }
-    BOOL nativeSharp=nativeCoverage(container,s.cover,r,sx,sy);
+    BOOL nativeSharp=!zoom&&nativeCoverage(container,s.cover,r,sx,sy);
     if(!zoom&&nativeSharp){hideCover(s);}
     // Rebuild only for changed content or a newly exposed unvalidated region.
     if(s.bitmapValidated&&!nearlyContains(s.validatedRect,r,sx,sy)){
@@ -688,7 +698,7 @@ static void submitFrame(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect
     if(!zoom&&nativeSharp)continue;
     if(s.cover&&nearlyContains(s.rect,r,sx,sy)&&coverDensity(s,sx,sy)>=1.10)continue;
     if(s.pendingRender||s.pendingBuild||activeRenders>=2)continue;
-    if(CACurrentMediaTime()-now>.0035)break; // leave main-thread frame budget to UIKit
+    if(CACurrentMediaTime()-now>.0035)continue; // leave main-thread frame budget to UIKit
     // Positive velocity oversamples within a bounded guard band. Sharp
     // frames are retained only while they cover the actual current viewport.
     double latency=s.renderLatency>0?s.renderLatency:(s.scene?.014:.045);
@@ -722,7 +732,7 @@ static void start(void) {
   states=[NSMapTable weakToStrongObjectsMapTable];
   gpuWork=dispatch_queue_create("NFHybrid.gpu",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,QOS_CLASS_USER_INITIATED,0));
   installInputGuard();controller=[NFViewportController new];
-  [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification*n){hideForInput(YES);}];
+  [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification*n){hideForInput(YES);NFHybridPurgeFreeBuffers();}];
   [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification*n){beginEdit();penDown=directSession=directMulti=directMoved=directSuppressed=NO;}];
   displayLink=[CADisplayLink displayLinkWithTarget:controller selector:@selector(tick:)];
   displayLink.preferredFrameRateRange=CAFrameRateRangeMake(60,120,120);
