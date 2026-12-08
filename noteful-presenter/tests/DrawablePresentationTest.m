@@ -2,6 +2,41 @@
 #import <AppKit/AppKit.h>
 #import <stdio.h>
 
+// Control for runner configurations where committing a drawable does not
+// yield a physical presentation timestamp.
+static CFTimeInterval controlPresentation(CALayer *root) {
+    id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+    CAMetalLayer *layer=[CAMetalLayer layer];
+    layer.device=device;
+    layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
+    layer.frame=CGRectMake(0,0,128,128);
+    layer.drawableSize=CGSizeMake(128,128);
+    [root addSublayer:layer];
+    [CATransaction flush];
+    id<CAMetalDrawable> drawable=[layer nextDrawable];
+    if (!drawable) return 0;
+    id<MTLCommandQueue> queue=[device newCommandQueue];
+    id<MTLCommandBuffer> buffer=[queue commandBuffer];
+    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture=drawable.texture;
+    pass.colorAttachments[0].loadAction=MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor=MTLClearColorMake(.1,.3,.7,1);
+    [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+    [buffer presentDrawable:drawable];
+    [buffer commit];
+    [buffer waitUntilCompleted];
+    CFTimeInterval end=CACurrentMediaTime()+1;
+    while (CACurrentMediaTime()<end&&drawable.presentedTime<=0) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode,.016,false);
+    }
+    CFTimeInterval observed=drawable.presentedTime;
+    printf("control_gpu_status=%lu control_presented_time=%.6f\n",
+           (unsigned long)buffer.status,observed);
+    [layer removeFromSuperlayer];
+    return observed;
+}
+
 int main(void) {
     @autoreleasepool {
         if (!CGDisplayIsActive(CGMainDisplayID()) || !MTLCreateSystemDefaultDevice()) {
@@ -72,9 +107,10 @@ int main(void) {
         printf("submitted=%lu committed=%lu presented=%lu superseded=%lu unavailable=%lu hidden=%d\n",
                (unsigned long)submitted,(unsigned long)committed,(unsigned long)beforeHide,(unsigned long)stale,
                (unsigned long)unavailable,hidden);
+        CFTimeInterval control=displayed?0:controlPresentation(page);
         [window orderOut:nil];
         if (!hidden || !committed) return 1;
-        if (!displayed) return 77;
+        if (!displayed) return control>0?1:77;
         return displayed>=4&&last>previous ? 0 : 1;
     }
 }
