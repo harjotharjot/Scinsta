@@ -42,10 +42,15 @@ class GateTests(unittest.TestCase):
         self.assertFalse(accept(self.frame,self.view,(2,2),self.key,(1,2,3,9,5)))
     def test_native_passes(self):
         s=(ROOT/'NFViewportHybrid.m').read_text()
-        self.assertIn('payload->drawFlags=1;',s)
+        self.assertIn('payload->drawFlags=payload->drawMode?:1;',s)
+        self.assertIn('const uint64_t modes[]={15,0,1}',s)
         self.assertIn('payload->drawFlags=14;',s)
         self.assertIn('a.objects==b.objects',s)
         self.assertIn('nativeReferenceTiles(container,rect,sx,sy)',s)
+        self.assertIn('gridSamples(tiles,rect,sx,sy,&why)',s)
+        self.assertIn('renderPagePixels(&p,sample.rect,sample.w,sample.h)',s)
+        self.assertIn('NFCompareNativeImages(frame,sample.image.CGImage,&detail)',s)
+        self.assertIn('[container addSublayer:cover]',s)
         self.assertIn('density<.999',s)
     def test_no_main_thread_gpu_wait(self):
         s=(ROOT/'NFMetalHybrid.m').read_text()
@@ -54,6 +59,18 @@ class GateTests(unittest.TestCase):
         self.assertIn('NSThread.isMainThread||!scene',s)
         self.assertIn('releaseFrameProvider',s)
         self.assertIn('bufferBudget=192u*1024u*1024u',s)
+    def test_native_grid_crop(self):
+        import math
+        # 512 pixels at a 7.25-pixel/model-unit tile grid. The viewport
+        # lies on a different pinch grid; do not resample the reference.
+        origin, scale, start, end = 3.75, 7.25, 9.213, 21.541
+        x0 = math.floor((start-origin)*scale+1e-7)
+        x1 = math.ceil((end-origin)*scale-1e-7)
+        model_origin = origin+x0/scale
+        model_width = (x1-x0)/scale
+        self.assertLessEqual(model_origin,start)
+        self.assertGreaterEqual(model_origin+model_width,end)
+        self.assertAlmostEqual(model_width*scale,x1-x0)
     def test_independent_gate(self):
         s=(ROOT/'NFMetalHybrid.m').read_text()
         self.assertIn('independentCompare(candidate,reference,w,h,r)',s)
