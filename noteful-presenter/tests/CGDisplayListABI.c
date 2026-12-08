@@ -21,6 +21,11 @@ int main(void) {
         "CGDisplayListEntryStateGetAlpha",
         "CGDisplayListEntryStateGetCompositeOperation",
         "CGDisplayListRelease",
+        "CGMetalContextCreate",
+        "CGMetalContextGetTexture",
+        "CGMetalContextCreateImage",
+        "CGContextFlush",
+        "CGContextSynchronize",
     };
     void *framework = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
                              RTLD_LOCAL | RTLD_NOW);
