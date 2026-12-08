@@ -11,6 +11,7 @@
 int main(void) {
     const char *names[] = {
         "CGDisplayListCreate",
+        "CGDisplayListCreateCopy",
         "CGDisplayListCreateWithRect",
         "CGDisplayListContextCreate",
         "CGDisplayListDrawInContext",
