@@ -19,29 +19,23 @@ static unsigned difference(const uint8_t *a,const uint8_t *b) {
     return worst;
 }
 
-NFNativeTileComparison NFCompareNativeTile(NFNativeDisplayList *recording,
-                                           CGImageRef image,CGRect frame) {
+NFNativeTileComparison NFCompareNativeTilePixels(CGImageRef image,NSData *pixels,size_t bytesPerRow) {
     NFNativeTileComparison result={0};
-    if (!recording || !image || CGRectIsEmpty(frame)) return result;
+    if (!image) return result;
     const size_t w=CGImageGetWidth(image), h=CGImageGetHeight(image);
-    if (w<5 || h<5 || w>2048 || h>2048 || w*h>2000000) return result;
+    if (w<5 || h<5 || w>2048 || h>2048 || w*h>2000000 ||
+        bytesPerRow<w*4 || bytesPerRow>pixels.length/h) return result;
     NSMutableData *reference=[NSMutableData dataWithLength:w*h*4];
-    NSMutableData *candidate=[NSMutableData dataWithLength:w*h*4];
-    CGContextRef ref=contextFor(reference,w,h), replay=contextFor(candidate,w,h);
-    if (ref && replay) {
+    CGContextRef ref=contextFor(reference,w,h);
+    if (ref) {
         CGContextSetInterpolationQuality(ref,kCGInterpolationNone);
         CGContextDrawImage(ref,CGRectMake(0,0,w,h),image);
-        CGContextTranslateCTM(replay,0,h);
-        CGContextScaleCTM(replay,w/frame.size.width,-(CGFloat)h/frame.size.height);
-        CGContextTranslateCTM(replay,-frame.origin.x,-frame.origin.y);
-        [recording drawInContext:replay];
         CGContextFlush(ref);
-        CGContextFlush(replay);
-        const uint8_t *a=reference.bytes, *b=candidate.bytes;
+        const uint8_t *a=reference.bytes, *b=pixels.bytes;
         const size_t stride=w*4;
         for (size_t y=2;y<h-2;y++) {
             for (size_t x=2;x<w-2;x++) {
-                const uint8_t *p=a+y*stride+x*4, *q=b+y*stride+x*4;
+                const uint8_t *p=a+y*stride+x*4, *q=b+y*bytesPerRow+x*4;
                 result.pixels++;
                 unsigned delta=difference(p,q);
                 BOOL edge=difference(p,p-4)>6 || difference(p,p+4)>6 ||
@@ -53,6 +47,23 @@ NFNativeTileComparison NFCompareNativeTile(NFNativeDisplayList *recording,
         }
     }
     if (ref) CGContextRelease(ref);
-    if (replay) CGContextRelease(replay);
     return result;
+}
+
+NFNativeTileComparison NFCompareNativeTile(NFNativeDisplayList *recording,
+                                           CGImageRef image,CGRect frame) {
+    NFNativeTileComparison result={0};
+    if (!recording || !image || CGRectIsEmpty(frame)) return result;
+    const size_t w=CGImageGetWidth(image), h=CGImageGetHeight(image);
+    if (w<5 || h<5 || w>2048 || h>2048 || w*h>2000000) return result;
+    NSMutableData *candidate=[NSMutableData dataWithLength:w*h*4];
+    CGContextRef replay=contextFor(candidate,w,h);
+    if (!replay) return result;
+    CGContextTranslateCTM(replay,0,h);
+    CGContextScaleCTM(replay,w/frame.size.width,-(CGFloat)h/frame.size.height);
+    CGContextTranslateCTM(replay,-frame.origin.x,-frame.origin.y);
+    [recording drawInContext:replay];
+    CGContextFlush(replay);
+    CGContextRelease(replay);
+    return NFCompareNativeTilePixels(image,candidate,w*4);
 }

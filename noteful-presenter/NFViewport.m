@@ -13,6 +13,11 @@
 #if NF_ENABLE_DRAWABLE_REPLAY
 #import "NFDrawablePresenter.h"
 #import "NFNativeTileCheck.h"
+#if NF_ENABLE_INDEPENDENT_COMPARE
+#import "NFParallelDisplayList.h"
+#import "vector/NFVectorScene.h"
+#import "vector/model/NFNativeInkInput.h"
+#endif
 #endif
 #endif
 
@@ -30,7 +35,7 @@ static uint64_t jobNumber;
 static double renderLatency=.035;
 // Main-thread instrumentation; bounded memory, no I/O in the rendering loop.
 typedef struct { double t,a,b,c,d; uint64_t layer; uint32_t frame; uint16_t event; } NFEvent;
-enum { NF_CAP=100000 };
+enum { NF_CAP=100000, NF_EVENT_COUNT=88 };
 static NFEvent events[NF_CAP];
 static NSUInteger nEvents, dropped;
 static uint32_t diagFrame;
@@ -40,7 +45,7 @@ static BOOL captureRequested;
 #endif
 static CFTimeInterval epoch;
 static NSInteger initStatus;
-static uint64_t counts[86];
+static uint64_t counts[NF_EVENT_COUNT];
 static NSString *const eventNames[] = {
  @"unused",@"init_attempt",@"signature_mismatch",@"class_missing",@"metadata_missing",@"initialized",
  @"tick",@"scan",@"found_layer",@"container_missing",@"container_parent",@"dark_mode",
@@ -55,8 +60,10 @@ static NSString *const eventNames[] = {
  @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled",@"native_list_recorded",
  @"drawable_submitted",@"drawable_busy",@"drawable_unavailable",
  @"drawable_superseded",@"drawable_presented",@"drawable_hidden",
- @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera",@"drawable_committed",@"drawable_discarded",@"drawable_partial",@"drawable_gpu_completed",@"drawable_behind_native",@"drawable_acquired"
+ @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera",@"drawable_committed",@"drawable_discarded",@"drawable_partial",@"drawable_gpu_completed",@"drawable_behind_native",@"drawable_acquired",
+ @"independent_native_source",@"independent_native_pixels"
 };
+_Static_assert(sizeof(eventNames)/sizeof(eventNames[0])==NF_EVENT_COUNT,"Viewport event table size");
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
   counts[code]++;
@@ -210,7 +217,7 @@ static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat s
 @implementation NFRecordingContextProvider
 @end
 
-static NFNativeDisplayList *recordPageCommands(DrawPayload payload, CGRect bounds, CGFloat scale) {
+static NFNativeDisplayList *recordPagePasses(DrawPayload payload, CGRect bounds, CGFloat scale, BOOL backgroundOnly) {
   if (!validRect(bounds) || bounds.size.width>10000 || bounds.size.height>10000 ||
       !isfinite(scale) || scale<=0) return nil;
 
@@ -224,7 +231,8 @@ static NFNativeDisplayList *recordPageCommands(DrawPayload payload, CGRect bound
     provider.CGContext=context;
     CGAffineTransform identity=CGAffineTransformIdentity;
     NativeContext make=(NativeContext)NFADDR(0x100a45190);
-    for (size_t i=0;i<sizeof(passes)/sizeof(*passes);i++) {
+    size_t count=backgroundOnly?1:sizeof(passes)/sizeof(*passes);
+    for (size_t i=0;i<count;i++) {
       request->drawOptions=passes[i];
       request->called=NO;
       CGContextSaveGState(context);
@@ -234,6 +242,10 @@ static NFNativeDisplayList *recordPageCommands(DrawPayload payload, CGRect bound
     }
     return YES;
   }];
+}
+
+static NFNativeDisplayList *recordPageCommands(DrawPayload payload, CGRect bounds, CGFloat scale) {
+  return recordPagePasses(payload,bounds,scale,NO);
 }
 #endif
 
@@ -709,6 +721,99 @@ static CGSize replayPixelSize(UIWindow *window) {
   CGFloat scale=window.windowScene.screen.scale;
   return CGSizeMake(ceil(window.bounds.size.width*scale),ceil(window.bounds.size.height*scale));
 }
+#if NF_ENABLE_INDEPENDENT_COMPARE
+static NFNativeTileComparison compareIndependentTiles(NSArray<NFVectorPaint *> *paints,
+    NSArray<NFNativeDisplayList *> *background,NSArray<NFReplayGrid *> *grids,CGRect bounds) {
+  NFNativeTileComparison total={0};
+  if (background.count!=4 || !paints) return total;
+  id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+  if (!device) return total;
+  id<MTLCommandQueue> queue=[device newCommandQueue];
+  CGColorSpaceRef rgb=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  if (!queue||!rgb) {
+    if (rgb) CGColorSpaceRelease(rgb);
+    return total;
+  }
+  CGColorRef white=CGColorCreate(rgb,(CGFloat[]){1,1,1,1});
+  CGColorSpaceRelease(rgb);
+  if (!white) return total;
+  NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:paints background:white error:NULL];
+  CGColorRelease(white);
+  if (!scene) return total;
+  for (NFReplayGrid *grid in grids) {
+    CGImageRef image=grid.image.CGImage;
+    size_t width=CGImageGetWidth(image),height=CGImageGetHeight(image);
+    MTLTextureDescriptor *spec=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                          width:width height:height mipmapped:NO];
+    spec.usage=MTLTextureUsageRenderTarget;
+    spec.storageMode=MTLStorageModeShared;
+    id<MTLTexture> texture=[device newTextureWithDescriptor:spec];
+    NFParallelDisplayList *paper=[[NFParallelDisplayList alloc] initWithWidth:width height:height
+        recordings:background metalDevice:device];
+    id<MTLCommandBuffer> commands=[queue commandBuffer];
+    if (!texture||!commands||![paper renderViewport:grid.rect modelYDown:YES clip:bounds]||
+        ![paper encodeBlitToTexture:texture commandBuffer:commands]||
+        ![scene encodeViewport:grid.rect texture:texture commandBuffer:commands loadBackground:YES]) continue;
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status!=MTLCommandBufferStatusCompleted) continue;
+    NSMutableData *pixels=[NSMutableData dataWithLength:width*height*4];
+    [texture getBytes:pixels.mutableBytes bytesPerRow:width*4 fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
+    NFNativeTileComparison result=NFCompareNativeTilePixels(image,pixels,width*4);
+    total.pixels+=result.pixels;
+    total.different+=result.different;
+    total.interior+=result.interior;
+    total.textured+=result.textured;
+  }
+  return total;
+}
+
+static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPayload payload,
+    NFContentToken *token,NSArray<NFReplayGrid *> *grids,CGFloat scale) {
+  dispatch_queue_t renderQueue=nativeQueue(layer);
+  if (!renderQueue||replayBuildPending||!grids.count) return;
+  replayBuildPending=YES;
+  // Verify once per retained snapshot, away from active gestures.
+  state.replayRetry=INFINITY;
+  uint64_t serial=++state.replaySerial;
+  CGRect bounds=state.replayBounds;
+  void *page=(void *)payload.storage[0];
+  ((void *(*)(void *))NFADDR(0x10138e258))(page);
+  __weak CALayer *weakLayer=layer;
+  dispatch_async(renderQueue,^{
+    @autoreleasepool {
+      CFTimeInterval started=CACurrentMediaTime();
+      NSString *reason=nil;
+      DrawPayload livePayload=payload;
+      NSArray<NFVectorPaint *> *paints=sameReplayToken(contentToken(&livePayload),token)?
+        NFReadNativeInkPaints(token.rep,token.objects,bounds,&reason):nil;
+      NFNativeDisplayList *paper=paints?recordPagePasses(payload,bounds,scale,YES):nil;
+      ((void(*)(void *))NFADDR(0x10138e240))(page);
+      NSMutableArray<NFNativeDisplayList *> *copies=[NSMutableArray array];
+      if (paper) {
+        [copies addObject:paper];
+        while (copies.count<4) {
+          NFNativeDisplayList *copy=[paper independentCopy];
+          if (!copy) break;
+          [copies addObject:copy];
+        }
+      }
+      double decodeMs=(CACurrentMediaTime()-started)*1000;
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NFNativeTileComparison result=compareIndependentTiles(paints,copies,grids,bounds);
+        dispatch_async(dispatch_get_main_queue(),^{
+          replayBuildPending=NO;
+          CALayer *live=weakLayer;
+          if (!capturing||serial!=state.replaySerial||!replayRevisionMatches(live,state)) return;
+          ev(86,live,paints!=nil,paints.count,copies.count,decodeMs);
+          ev(87,live,result.pixels,result.different,result.interior,result.textured);
+          if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
+        });
+      });
+    }
+  });
+}
+#else
 static void buildReplay(CALayer *l,NFViewportState *s,DrawPayload payload,
                         NSArray<NFReplayGrid *> *grids,CGFloat scale) {
   dispatch_queue_t queue=nativeQueue(l);
@@ -767,6 +872,7 @@ static void buildReplay(CALayer *l,NFViewportState *s,DrawPayload payload,
     }
   });
 }
+#endif
 static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect visible,
                        CGFloat sx,CGFloat sy,BOOL zoom,CADisplayLink *link,BOOL primary) {
   if (!primary||!capturing||![s.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
@@ -797,7 +903,13 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     if (!zoom&&now-s.replayStableSince>.15&&now>=s.replayRetry&&
         !replayBuildPending) {
       NSArray<NFReplayGrid *> *grids=tileGrids(container,visible,sx,sy);
-      if (grids.count) buildReplay(l,s,payload,grids,MAX(sx,sy));
+      if (grids.count) {
+#if NF_ENABLE_INDEPENDENT_COMPARE
+        compareIndependentPage(l,s,payload,token,grids,MAX(sx,sy));
+#else
+        buildReplay(l,s,payload,grids,MAX(sx,sy));
+#endif
+      }
       else {s.replayRetry=now+.5;ev(78,l,6,0,0,0);}
     }
     return;
@@ -964,7 +1076,7 @@ static __weak UIWindow *hostWindow;
 static UIButton *diagButton;
 static UILabel *diagLabel;
 static NSUInteger startSuccess, startFailure;
-static uint64_t initialCounts[86];
+static uint64_t initialCounts[NF_EVENT_COUNT];
 @interface NFViewportDiagWindow:UIWindow
 @end
 @implementation NFViewportDiagWindow
@@ -982,7 +1094,9 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  #if NF_ENABLE_DRAWABLE_REPLAY
+  #if NF_ENABLE_INDEPENDENT_COMPARE
+  return capturing?@"Comparing independent ink":@"Start vector comparison";
+  #elif NF_ENABLE_DRAWABLE_REPLAY
   if (!capturing) return @"Tap to start native replay";
   for (NFViewportState *state in states.objectEnumerator) {
     if (state.presenter) return [NSString stringWithFormat:@"Ready | %lu presented",(unsigned long)(successes-startSuccess)];
@@ -1019,7 +1133,7 @@ static NSString *statusText(void){
   [sender setTitle:@"Exporting..." forState:UIControlStateNormal];
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
-  uint64_t summary[86];memcpy(summary,counts,sizeof(summary));
+  uint64_t summary[NF_EVENT_COUNT];memcpy(summary,counts,sizeof(summary));
   NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
