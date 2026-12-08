@@ -63,3 +63,27 @@ native Metal backend for complete committed pages, PDF graphics or erasures.
 The separate native geometry branch preserves raw stroke style bytes and
 erasure counts. Those values alone do not supply the final painted geometry,
 the ordered blend operations or the content for non-stroke objects.
+
+## Native producer experiment
+
+The UIKit call at `0x100a449c8` is `imageWithActions:`. Its block forwards to
+the tile factory's drawing-context constructor before running the native
+callback. The foreground action at `0x100a4169c` supplies the inputs to the
+stock tile routine. The new opt-in capture matches the return address and
+the block's forwarding functions before reading the descriptor. It skips
+partial updates, which can refer to existing destination pixels. The app
+would still return its own native image. A separate recording is compared
+to the complete image in the same RGB space.
+
+Executing `0x100a4124c` from both the V4 and Retention executables in an ARM64
+emulator verified all four combinations of `drawWithRenderer` and the optional
+on-top object. The calls dispatch the selected witness with flag 14, in
+renderer-then-object order when both are present. The test stubs Swift
+ownership helpers and the graphics drawing calls. It verifies arguments and
+control flow. It supplies no evidence about the on-screen bitmap.
+
+The production adapter is compiled as an opt-in experiment. Its hosted tile
+fixture draws native-format opaque and transparent bitmaps including a PDF,
+erased ink, multiply blending, and a translucent object drawn on top. Exact
+matching must detect a missing on-top object before using a recording beyond
+its production pixel grid. The adapter does not enable a new visible renderer.
