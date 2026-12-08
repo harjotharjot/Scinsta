@@ -130,18 +130,30 @@ jobs:
           xcrun simctl boot "$device"
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" "$RUNNER_TEMP/NFVectorCamera.app"
-          xcrun simctl launch "$device" com.scinsta.vector-camera-test
           data=$(xcrun simctl get_app_container "$device" com.scinsta.vector-camera-test data)
-          for ((i=0;i<25;i++)); do
-            if [[ -s "$data/Documents/VectorCameraResults.json" ]]; then
-              cp "$data/Documents/VectorCameraResults.json" results/
-              break
-            fi
-            sleep 1
+          report="$data/Documents/VectorCameraResults.json"
+          for trial in 1 2 3; do
+            rm -f "$report"
+            xcrun simctl launch --terminate-running-process "$device" com.scinsta.vector-camera-test
+            for ((i=0;i<25;i++)); do
+              if [[ -s "$report" ]]; then
+                break
+              fi
+              sleep 1
+            done
+            cp "$report" "results/VectorCameraResults-$trial.json"
           done
-          cat results/VectorCameraResults.json
           xcrun simctl io "$device" screenshot results/vector-camera.png
-          python3 -c 'import json; r=json.load(open("results/VectorCameraResults.json")); assert r["scene"] and r["completed_gpu_commands"]>0 and r["failed_gpu_commands"]==0 and r["revision"]==4 and r["revision_changes"]==3 and r["stale_revision_rejected"] and r["raster_pdf"], r'
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for trial in sorted(Path('results').glob('VectorCameraResults-*.json')):
+              r = json.loads(trial.read_text())
+              print(trial.name, json.dumps(r, sort_keys=True))
+              assert r['scene'] and r['completed_gpu_commands'] > 0 and r['failed_gpu_commands'] == 0, r
+              assert r['revision'] == 4 and r['revision_changes'] == 3 and r['stale_revision_rejected'], r
+              assert r['raster_pdf'] and r['encoding_failures']['pdf_slots_busy'] == 0, r
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
