@@ -192,9 +192,38 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
 }
 }
 
+@interface NFVectorPipelines : NSObject
+@property(nonatomic,strong) id<MTLRenderPipelineState> normal;
+@property(nonatomic,strong) id<MTLRenderPipelineState> multiply;
+@end
+@implementation NFVectorPipelines
+@end
+
+static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) {
+    static NSMapTable<id<MTLDevice>,NFVectorPipelines *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        cache=[NSMapTable mapTableWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
+                                  valueOptions:NSPointerFunctionsStrongMemory];
+    });
+    @synchronized (cache) {
+        NFVectorPipelines *cached=[cache objectForKey:device];
+        if (cached) return cached;
+        id<MTLLibrary> library=[device newLibraryWithSource:shader options:nil error:error];
+        if (!library) return nil;
+        NFVectorPipelines *compiled=[NFVectorPipelines new];
+        compiled.normal=makePipeline(device,library,MTLBlendFactorOne,error);
+        if (!compiled.normal) return nil;
+        compiled.multiply=makePipeline(device,library,MTLBlendFactorDestinationColor,error);
+        if (!compiled.multiply) return nil;
+        [cache setObject:compiled forKey:device];
+        return compiled;
+    }
+}
+
 @implementation NFVectorScene {
     id<MTLDevice> _device;
-    id<MTLRenderPipelineState> _normalPipeline,_multiplyPipeline;
+    NFVectorPipelines *_pipelines;
     id<MTLBuffer> _primitives,_curves,_bins,_indices;
     std::vector<Reference> _references;
     MTLClearColor _background;
@@ -246,12 +275,8 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
     _bins=[device newBufferWithBytes:bins.data() length:bins.size()*sizeof(nf::Bin) options:MTLResourceStorageModeShared];
     _indices=[device newBufferWithBytes:indices.data() length:indices.size()*sizeof(uint32_t) options:MTLResourceStorageModeShared];
     if (!_primitives || !_curves || !_bins || !_indices) return nil;
-    id<MTLLibrary> library=[device newLibraryWithSource:shader options:nil error:error];
-    if (!library) return nil;
-    _normalPipeline=makePipeline(device,library,MTLBlendFactorOne,error);
-    if (!_normalPipeline) return nil;
-    _multiplyPipeline=makePipeline(device,library,MTLBlendFactorDestinationColor,error);
-    return _multiplyPipeline?self:nil;
+    _pipelines=devicePipelines(device,error);
+    return _pipelines?self:nil;
 }
 
 - (NSUInteger)residentGeometryBytes {
@@ -314,7 +339,7 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
         [encoder setFragmentBuffer:_indices offset:0 atIndex:5];
         for (size_t i=0;i<groups.size();i++) {
             NSUInteger first=groups[i].first,last=i+1<groups.size()?groups[i+1].first:visible.size();
-            [encoder setRenderPipelineState:groups[i].second==NFVectorBlendMultiply?_multiplyPipeline:_normalPipeline];
+            [encoder setRenderPipelineState:groups[i].second==NFVectorBlendMultiply?_pipelines.multiply:_pipelines.normal];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:last-first baseInstance:first];
         }
     }
