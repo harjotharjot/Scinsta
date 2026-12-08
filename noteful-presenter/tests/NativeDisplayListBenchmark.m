@@ -1,4 +1,4 @@
-#import "../NFNativeDisplayList.h"
+#import "../NFParallelDisplayList.h"
 #import <QuartzCore/QuartzCore.h>
 #import <stdlib.h>
 
@@ -48,9 +48,21 @@ int main(void) {
                 return 1;
             }
 
+            NSMutableArray<NFNativeDisplayList *> *replicas=[NSMutableArray arrayWithObject:list];
+            for (NSUInteger band=1;band<4;band++) {
+                NFNativeDisplayList *copy=[NFNativeDisplayList recordBounds:page draw:^BOOL(CGContextRef recording) {
+                    drawInk(recording,strokeCount);
+                    return YES;
+                }];
+                if (!copy) return 1;
+                [replicas addObject:copy];
+            }
+            NFParallelDisplayList *parallel=[[NFParallelDisplayList alloc] initWithWidth:width height:height recordings:replicas];
+            if (!parallel) return 1;
+
             enum { Trials = 48 };
-            double replay[Trials];
-            size_t misses = 0;
+            double replay[Trials], bandReplay[Trials];
+            size_t misses = 0, bandMisses = 0;
             for (size_t i = 0; i < Trials; i++) {
                 CGFloat scale = scales[i % (sizeof(scales) / sizeof(scales[0]))];
                 CGFloat offsetX = (i * 59 % 330) * scale;
@@ -64,12 +76,23 @@ int main(void) {
                 CGContextRestoreGState(context);
                 replay[i] = (CACurrentMediaTime() - start) * 1000;
                 misses += replay[i] > 1000.0 / 60.0;
+
+                CGRect viewport=CGRectMake(offsetX/scale,offsetY/scale,width/scale,height/scale);
+                start=CACurrentMediaTime();
+                if (![parallel renderViewport:viewport]) return 1;
+                bandReplay[i]=(CACurrentMediaTime()-start)*1000;
+                bandMisses+=bandReplay[i]>1000.0/60.0;
             }
             qsort(replay, Trials, sizeof(replay[0]), compareTimes);
             printf("entries=%zu record_ms=%.3f replay_p50_ms=%.3f replay_p95_ms=%.3f "
                    "replay_max_ms=%.3f over_16_67_ms=%zu/%d\n",
                    list.entryCount, recordMs, replay[Trials/2], replay[(Trials*95)/100],
                    replay[Trials-1], misses, Trials);
+            qsort(bandReplay,Trials,sizeof(bandReplay[0]),compareTimes);
+            printf("entries=%zu bands=%zu replay_p50_ms=%.3f replay_p95_ms=%.3f "
+                   "replay_max_ms=%.3f over_16_67_ms=%zu/%d\n",
+                   list.entryCount,replicas.count,bandReplay[Trials/2],bandReplay[(Trials*95)/100],
+                   bandReplay[Trials-1],bandMisses,Trials);
         }
         CGContextRelease(context);
     }

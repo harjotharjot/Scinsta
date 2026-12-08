@@ -1,4 +1,5 @@
 #import "../NFMetalDisplayList.h"
+#import "../NFParallelDisplayList.h"
 #import <assert.h>
 #import <dlfcn.h>
 #import <stdio.h>
@@ -91,6 +92,17 @@ int main(void) {
                 types[kind] = @([types[kind] unsignedIntValue] + 1);
             }];
             assert(entries == list.entryCount);
+            NSMutableArray<NFNativeDisplayList *> *replicas=[NSMutableArray arrayWithObject:list];
+            for (NSUInteger band=1;band<4;band++) {
+                NFNativeDisplayList *copy=[NFNativeDisplayList recordBounds:page draw:^BOOL(CGContextRef context) {
+                    drawPage(context,pdf,erased!=0);
+                    return YES;
+                }];
+                assert(copy);
+                [replicas addObject:copy];
+            }
+            NFParallelDisplayList *parallel=[[NFParallelDisplayList alloc] initWithWidth:384 height:256 recordings:replicas];
+            assert(parallel);
             printf("erase=%u entries=%zu kinds=%s\n", erased, entries, types.description.UTF8String);
             fflush(stdout);
             for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
@@ -135,6 +147,16 @@ int main(void) {
                 fflush(stdout);
                 allInteriorsMatch &= (interiorDifferences == 0);
                 if (i == 0) allInteriorsMatch &= (pixelsOverTolerance == 0);
+                CGRect viewport=CGRectMake(origins[i].x,origins[i].y,384.0/scale,256.0/scale);
+                assert([parallel renderViewport:viewport]);
+                const uint8_t *bands=parallel.pixels;
+                size_t bandDifferences=0;
+                for (size_t row=0;row<256;row++) {
+                    const uint8_t *src=b+row*384*4, *dst=bands+row*parallel.bytesPerRow;
+                    if (memcmp(src,dst,384*4)!=0) bandDifferences++;
+                }
+                printf("band_replay_differing_rows=%zu\n",bandDifferences);
+                allInteriorsMatch &= (bandDifferences==0);
                 if (metalDevice && i == 0) {
                     MTLTextureDescriptor *descriptor =
                         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm

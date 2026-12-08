@@ -23,6 +23,7 @@ jobs:
           xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -framework Foundation -framework CoreGraphics -framework Metal \
             noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFMetalDisplayList.m \
+            noteful-presenter/NFParallelDisplayList.m \
             noteful-presenter/tests/NativeDisplayListTest.m \
             -o /tmp/nf-display-list-test
           set -o pipefail
@@ -31,7 +32,8 @@ jobs:
         run: |
           xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -framework Foundation -framework CoreGraphics -framework QuartzCore \
-            noteful-presenter/NFNativeDisplayList.m noteful-presenter/tests/NativeDisplayListBenchmark.m \
+            noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m \
+            noteful-presenter/tests/NativeDisplayListBenchmark.m \
             -o /tmp/nf-display-list-benchmark
           set -o pipefail
           /tmp/nf-display-list-benchmark | tee out/cg-display-list-benchmark.txt
