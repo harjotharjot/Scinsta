@@ -5,6 +5,8 @@
 
 @interface NFPDFFrame : NSObject
 @property(nonatomic,strong) NFParallelDisplayList *target;
+@property(nonatomic,strong) id<MTLSharedEvent> transferDone;
+@property(nonatomic) uint64_t reservation;
 @property(nonatomic) BOOL inFlight;
 @end
 @implementation NFPDFFrame
@@ -13,10 +15,11 @@
 @interface NFPDFBackdrop : NSObject
 @property(nonatomic,readonly) id<MTLDevice> device;
 @property(nonatomic,readonly) NSArray<NFNativeDisplayList *> *recordings;
+@property(nonatomic,readonly) MTLSharedEventListener *transferListener;
 - (instancetype)initWithDevice:(id<MTLDevice>)device recordings:(NSArray<NFNativeDisplayList *> *)recordings;
 - (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height
                              result:(NFIndependentFrameResult *)result;
-- (void)releaseFrame:(NFPDFFrame *)frame;
+- (void)releaseFrame:(NFPDFFrame *)frame reservation:(uint64_t)reservation;
 @end
 
 @implementation NFPDFBackdrop {
@@ -28,6 +31,8 @@
     _device=device;
     _recordings=recordings;
     _frames=[NSMutableArray arrayWithCapacity:3];
+    dispatch_queue_t events=dispatch_queue_create("noteful.pdf-transfer-events",DISPATCH_QUEUE_SERIAL);
+    _transferListener=[[MTLSharedEventListener alloc] initWithDispatchQueue:events];
     return self;
 }
 
@@ -37,6 +42,7 @@
         for (NFPDFFrame *frame in _frames) {
             if (!frame.inFlight && frame.target.width==width && frame.target.height==height) {
                 frame.inFlight=YES;
+                frame.reservation++;
                 return frame;
             }
         }
@@ -58,14 +64,18 @@
             *result=NFIndependentFramePDFTargetAllocationFailed;
             return nil;
         }
+        frame.transferDone=[_device newSharedEvent];
+        frame.reservation=1;
         frame.inFlight=YES;
         [_frames addObject:frame];
         return frame;
     }
 }
 
-- (void)releaseFrame:(NFPDFFrame *)frame {
-    @synchronized (_frames) { frame.inFlight=NO; }
+- (void)releaseFrame:(NFPDFFrame *)frame reservation:(uint64_t)reservation {
+    @synchronized (_frames) {
+        if (frame.reservation==reservation) frame.inFlight=NO;
+    }
 }
 @end
 
@@ -217,6 +227,8 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     NFIndependentFrameResult result=NFIndependentFrameEncoded;
     NFPDFFrame *pdfFrame=[backdrop acquireFrameForWidth:texture.width height:texture.height result:&result];
     if (!pdfFrame) return result;
+    const uint64_t reservation=pdfFrame.reservation;
+    id<MTLSharedEvent> transfer=pdfFrame.transferDone;
     BOOL rendered;
     @synchronized (backdrop.recordings) {
         rendered=[pdfFrame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
@@ -224,14 +236,28 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     if (!rendered) result=NFIndependentFramePDFDrawingFailed;
     else if (![pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands])
         result=NFIndependentFramePDFTransferFailed;
-    else if (![_scene encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:YES])
-        result=NFIndependentFrameInkEncodingFailed;
+    else {
+        // The upload buffers are only read by the blit. Reuse them once the
+        // copy is done even if ink rendering and drawable presentation wait.
+        if (transfer) [commands encodeSignalEvent:transfer value:reservation];
+        if (![_scene encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:YES])
+            result=NFIndependentFrameInkEncodingFailed;
+    }
     if (result!=NFIndependentFrameEncoded) {
-        [backdrop releaseFrame:pdfFrame];
+        [backdrop releaseFrame:pdfFrame reservation:reservation];
         return result;
     }
+    if (transfer) {
+        __weak NFPDFBackdrop *weakBackdrop=backdrop;
+        __weak NFPDFFrame *weakFrame=pdfFrame;
+        [transfer notifyListener:backdrop.transferListener atValue:reservation
+                           block:^(__unused id<MTLSharedEvent> event,uint64_t value) {
+            NFPDFFrame *frame=weakFrame;
+            if (frame && value>=reservation) [weakBackdrop releaseFrame:frame reservation:reservation];
+        }];
+    }
     [commands addCompletedHandler:^(__unused id<MTLCommandBuffer> complete) {
-        [backdrop releaseFrame:pdfFrame];
+        [backdrop releaseFrame:pdfFrame reservation:reservation];
     }];
     return NFIndependentFrameEncoded;
 }
