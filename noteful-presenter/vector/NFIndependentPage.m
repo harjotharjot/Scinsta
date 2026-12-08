@@ -23,13 +23,18 @@ static BOOL validBounds(CGRect r) {
            isfinite(r.size.height)&&r.size.width>0&&r.size.height>0;
 }
 
-static NSArray<NFVectorPaint *> *placePDF(NSArray<NFVectorPaint *> *paints,
-                                         CGRect source,CGRect bounds) {
-    if (!paints || !validBounds(source)) return nil;
-    CGFloat s=MIN(bounds.size.width/source.size.width,bounds.size.height/source.size.height);
-    CGAffineTransform t=CGAffineTransformMake(s,0,0,s,
-        CGRectGetMidX(bounds)-CGRectGetMidX(source)*s,
-        CGRectGetMidY(bounds)-CGRectGetMidY(source)*s);
+static BOOL validTransform(CGAffineTransform t) {
+    CGFloat det=t.a*t.d-t.b*t.c;
+    return isfinite(t.a)&&isfinite(t.b)&&isfinite(t.c)&&isfinite(t.d)&&
+           isfinite(t.tx)&&isfinite(t.ty)&&isfinite(det)&&fabs(det)>1e-12;
+}
+
+static NSArray<NFVectorPaint *> *placePDF(NSArray<NFVectorPaint *> *paints,CGRect bounds,
+                                         CGAffineTransform t) {
+    if (!paints || !validTransform(t)) return nil;
+    // The vector renderer clips with axis-aligned rectangles. A slanted clip
+    // must use the PDF renderer to preserve the crop exactly.
+    if (!((fabs(t.b)<1e-12&&fabs(t.c)<1e-12)||(fabs(t.a)<1e-12&&fabs(t.d)<1e-12))) return nil;
     NSMutableArray<NFVectorPaint *> *result=[NSMutableArray arrayWithCapacity:paints.count];
     for (NFVectorPaint *paint in paints) {
         CGPathRef outline=CGPathCreateCopyByTransformingPath(paint.outline,&t);
@@ -46,13 +51,13 @@ static NSArray<NFVectorPaint *> *placePDF(NSArray<NFVectorPaint *> *paints,
     return result;
 }
 
-static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds) {
+static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,CGAffineTransform placement) {
+    CGRect crop=CGPDFPageGetBoxRect(pdf,kCGPDFCropBox);
     NFNativeDisplayList *list=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
         CGContextSaveGState(context);
         CGContextClipToRect(context,bounds);
-        CGContextTranslateCTM(context,0,CGRectGetMinY(bounds)+CGRectGetMaxY(bounds));
-        CGContextScaleCTM(context,1,-1);
-        CGContextConcatCTM(context,CGPDFPageGetDrawingTransform(pdf,kCGPDFCropBox,bounds,0,true));
+        CGContextConcatCTM(context,placement);
+        CGContextClipToRect(context,crop);
         CGContextDrawPDFPage(context,pdf);
         CGContextRestoreGState(context);
         return YES;
@@ -70,19 +75,40 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds)
 - (instancetype)initWithDevice:(id<MTLDevice>)device bounds:(CGRect)bounds
                              paper:(CGColorRef)paper PDFPage:(CGPDFPageRef)pdf
                                ink:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error {
+    CGAffineTransform placement=pdf&&validBounds(bounds)?NFPDFTransformToBounds(pdf,bounds):CGAffineTransformIdentity;
+    return [self initWithDevice:device bounds:bounds paper:paper PDFPage:pdf
+                     pdfToModel:placement ink:ink error:error];
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device bounds:(CGRect)bounds
+                             paper:(CGColorRef)paper PDFPage:(CGPDFPageRef)pdf
+                        pdfToModel:(CGAffineTransform)placement
+                               ink:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error {
     if (!(self=[super init]) || !device || !validBounds(bounds) || !paper || CGColorGetAlpha(paper)!=1) return nil;
     _device=device;
     _bounds=bounds;
     _paper=CGColorRetain(paper);
     NSArray<NFVectorPaint *> *paints=ink;
     if (pdf) {
+        if (!validTransform(placement)) {
+            if (error) *error=[NSError errorWithDomain:@"NFIndependentPage" code:2
+                userInfo:@{NSLocalizedDescriptionKey:@"The PDF placement is invalid."}];
+            return nil;
+        }
         CGRect local=CGRectNull;
         NSArray<NFVectorPaint *> *parsed=NFReadVectorPDFPage(pdf,&local,NULL);
-        NSArray<NFVectorPaint *> *pdfPaint=placePDF(parsed,local,bounds);
+        NSArray<NFVectorPaint *> *pdfPaint=nil;
+        if (parsed&&validBounds(local)) {
+            CGAffineTransform source=NFPDFTransformToBounds(pdf,local);
+            if (validTransform(source)) {
+                CGAffineTransform intoModel=CGAffineTransformConcat(CGAffineTransformInvert(source),placement);
+                pdfPaint=placePDF(parsed,bounds,intoModel);
+            }
+        }
         if (pdfPaint) {
             paints=[pdfPaint arrayByAddingObjectsFromArray:ink];
         } else {
-            _PDFCopies=recordPDF(pdf,bounds);
+            _PDFCopies=recordPDF(pdf,bounds,placement);
             if (!_PDFCopies) {
                 if (error) *error=[NSError errorWithDomain:@"NFIndependentPage" code:1
                    userInfo:@{NSLocalizedDescriptionKey:@"The PDF page could not be prepared."}];

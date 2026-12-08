@@ -49,7 +49,9 @@ static NSArray<NFVectorPaint *> *samplePaints(void) {
 }
 
 static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> texture,
-                          NSArray<NFVectorPaint *> *paints,CGRect viewport,CGPDFPageRef pdf=NULL) {
+                          NSArray<NFVectorPaint *> *paints,CGRect viewport,CGPDFPageRef pdf=NULL,
+                          CGAffineTransform placement=CGAffineTransformMake(1,0,0,-1,0,150),
+                          CGRect pageBounds=CGRectMake(0,0,200,150)) {
     NSUInteger width=texture.width,height=texture.height;
     id<MTLCommandBuffer> commands=[queue commandBuffer];
     assert([scene encodeViewport:viewport texture:texture commandBuffer:commands]);
@@ -73,8 +75,9 @@ static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> text
     CGContextTranslateCTM(context,-viewport.origin.x,-viewport.origin.y);
     if (pdf) {
         CGContextSaveGState(context);
-        CGContextTranslateCTM(context,0,150);
-        CGContextScaleCTM(context,1,-1);
+        CGContextClipToRect(context,pageBounds);
+        CGContextConcatCTM(context,placement);
+        CGContextClipToRect(context,CGPDFPageGetBoxRect(pdf,kCGPDFCropBox));
         CGContextDrawPDFPage(context,pdf);
         CGContextRestoreGState(context);
     }
@@ -115,15 +118,15 @@ static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> text
     assert(flat==0&&changed<width*height/50);
 }
 
-static CGPDFDocumentRef makePDF(NSString *content) {
+static CGPDFDocumentRef makePDF(NSString *content,NSString *attributes=@"") {
     NSMutableString *pdf=[NSMutableString stringWithString:@"%PDF-1.4\n"];
     NSArray<NSString *> *objects=@[
         @"<< /Type /Catalog /Pages 2 0 R >>",
         @"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        (@"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] "
+        [NSString stringWithFormat:@"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] %@ "
          "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 "
          "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> "
-         "/ExtGState << /G1 << /ca 0.56 /BM /Multiply >> >> >> /Contents 4 0 R >>"),
+         "/ExtGState << /G1 << /ca 0.56 /BM /Multiply >> >> >> /Contents 4 0 R >>",attributes],
         [NSString stringWithFormat:@"<< /Length %lu >>\nstream\n%@\nendstream",
          (unsigned long)[content lengthOfBytesUsingEncoding:NSUTF8StringEncoding],content]
     ];
@@ -142,6 +145,33 @@ static CGPDFDocumentRef makePDF(NSString *content) {
     CGDataProviderRelease(provider);
     assert(document);
     return document;
+}
+
+static void checkPlacedPDF(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture,
+                           NSArray<NFVectorPaint *> *ink) {
+    NSString *pageAttributes=@"/CropBox [23 16 170 121] /Rotate 90";
+    NSString *content=@"0.4 0.65 0.8 rg 0 0 200 150 re f 0.9 0.1 0.3 rg 32 32 91 57 re f";
+    CGPDFDocumentRef document=makePDF(content,pageAttributes);
+    CGPDFPageRef pdf=CGPDFDocumentGetPage(document,1);
+    CGRect bounds=CGRectMake(12,8,168,132);
+    CGColorRef paper=color(1,1,1,1);
+    NSError *error=nil;
+    const CGAffineTransform axisAligned=CGAffineTransformMake(0,.82,.90,0,15,-5);
+    const CGAffineTransform tilted=CGAffineTransformMake(.25,.82,.90,.13,0,-12);
+    for (CGAffineTransform placement:{axisAligned,tilted}) {
+        NFIndependentPage *page=[[NFIndependentPage alloc] initWithDevice:device bounds:bounds
+            paper:paper PDFPage:pdf pdfToModel:placement ink:ink error:&error];
+        assert(page && page.requiresPDFRasterization==CGAffineTransformEqualToTransform(placement,tilted));
+        for (CGRect camera:{CGRectMake(0,0,200,150),CGRectMake(6.2,5.4,161.2,120.9),
+                            CGRectMake(34.25,16.875,8,6),CGRectMake(91,48,48,36)}) {
+            checkViewport(page,queue,texture,ink,camera,pdf,placement,bounds);
+        }
+    }
+    NFIndependentPage *invalid=[[NFIndependentPage alloc] initWithDevice:device bounds:bounds
+        paper:paper PDFPage:pdf pdfToModel:CGAffineTransformMakeScale(0,1) ink:ink error:&error];
+    assert(!invalid && error);
+    CGColorRelease(paper);
+    CGPDFDocumentRelease(document);
 }
 
 static NSArray<NFVectorPaint *> *pdfPaints(CGPDFDocumentRef *document) {
@@ -257,6 +287,8 @@ int main(void) {
         printf("checking_pdf_with_unsupported_blend_and_vector_ink\n");
         for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
         CGPDFDocumentRelease(composite);
+        printf("checking_rotated_and_cropped_pdf_placement\n");
+        checkPlacedPDF(device,queue,texture,sample);
         printf("immutable_geometry_bytes=%lu\n",(unsigned long)initial);
         benchmarkCamera(device,queue);
     }

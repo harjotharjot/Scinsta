@@ -10,6 +10,15 @@ NS_ASSUME_NONNULL_BEGIN
                                   paper:(CGColorRef)paper
                                 PDFPage:(nullable CGPDFPageRef)pdfPage
                                     ink:(NSArray<NFVectorPaint *> *)ink
+                                  error:(NSError **)error;
+// pdfToModel maps the PDF's original user-space coordinates into the same
+// y-down coordinates as the ink. Use the document's placement if supplied.
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                                 bounds:(CGRect)bounds
+                                  paper:(CGColorRef)paper
+                                PDFPage:(nullable CGPDFPageRef)pdfPage
+                             pdfToModel:(CGAffineTransform)pdfToModel
+                                    ink:(NSArray<NFVectorPaint *> *)ink
                                   error:(NSError **)error NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 @property(nonatomic,readonly) CGRect bounds;

@@ -427,6 +427,12 @@ static void unsupported(CGPDFScannerRef,void *info) {
 }
 }
 
+CGAffineTransform NFPDFTransformToBounds(CGPDFPageRef page,CGRect bounds) {
+    CGAffineTransform placement=CGPDFPageGetDrawingTransform(page,kCGPDFCropBox,bounds,0,true);
+    CGAffineTransform reflect=CGAffineTransformMake(1,0,0,-1,0,CGRectGetMinY(bounds)+CGRectGetMaxY(bounds));
+    return CGAffineTransformConcat(placement,reflect);
+}
+
 NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,NSString **failure) {
     if (!page) return nil;
     CGRect box=CGPDFPageGetBoxRect(page,kCGPDFCropBox);
@@ -437,9 +443,7 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
 
     ImportState state;
     state.state.clip=target;
-    state.state.transform=CGPDFPageGetDrawingTransform(page,kCGPDFCropBox,target,0,true);
-    CGAffineTransform reflect=CGAffineTransformMake(1,0,0,-1,0,target.size.height);
-    state.state.transform=CGAffineTransformConcat(state.state.transform,reflect);
+    state.state.transform=NFPDFTransformToBounds(page,target);
 
     CGPDFOperatorTableRef table=CGPDFOperatorTableCreate();
     if (!table) return nil;
