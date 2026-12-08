@@ -34,12 +34,13 @@ int main(void) {
             if (!copy) return 1;
             [copies addObject:copy];
         }
-        __block NSUInteger displayed=0, submitted=0, stale=0, unavailable=0;
+        __block NSUInteger displayed=0, submitted=0, committed=0, stale=0, unavailable=0;
         __block CFTimeInterval last=0, previous=0;
         NFDrawablePresenter *presenter=[[NFDrawablePresenter alloc] initWithRecordings:copies pageBounds:bounds
                                                                 report:^(NFDrawableResult result,uint64_t frame,
                                                 CFTimeInterval requested,CFTimeInterval presented,double detail) {
             if (result==NFDrawableSubmitted) submitted++;
+            if (result==NFDrawableCommitted) committed++;
             if (result==NFDrawableSuperseded) stale++;
             if (result==NFDrawableUnavailable) unavailable++;
             if (result==NFDrawablePresented&&presented>0) {
@@ -54,23 +55,25 @@ int main(void) {
         [presenter preparePixelWidth:640 pixelHeight:480];
         CFTimeInterval end=CACurrentMediaTime()+3.0;
         while (CACurrentMediaTime()<end && displayed<4) {
-            const CGRect camera=CGRectOffset(bounds,displayed*4,displayed);
-            [presenter showInPage:page aboveTiles:tiles viewport:camera pixelWidth:640 pixelHeight:480
-                         deadline:CACurrentMediaTime()+1.0/60 validContent:^BOOL {return YES;}];
-            NSDate *until=[NSDate dateWithTimeIntervalSinceNow:.008];
-            NSEvent *event=[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until
-                                                  inMode:NSDefaultRunLoopMode dequeue:YES];
-            if (event) [NSApp sendEvent:event];
-            [NSApp updateWindows];
+            @autoreleasepool {
+                const CGRect camera=CGRectOffset(bounds,displayed*4,displayed);
+                [presenter showInPage:page aboveTiles:tiles viewport:camera pixelWidth:640 pixelHeight:480
+                             deadline:CACurrentMediaTime()+1.0/60 validContent:^BOOL {return YES;}];
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode,.008,false);
+                NSEvent *event=[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:NSDate.distantPast
+                                                      inMode:NSDefaultRunLoopMode dequeue:YES];
+                if (event) [NSApp sendEvent:event];
+                [NSApp updateWindows];
+            }
         }
         NSUInteger beforeHide=displayed;
         [presenter hide];
         BOOL hidden=page.sublayers.count==1&&page.sublayers.firstObject==tiles;
-        printf("submitted=%lu presented=%lu superseded=%lu unavailable=%lu hidden=%d\n",
-               (unsigned long)submitted,(unsigned long)beforeHide,(unsigned long)stale,
+        printf("submitted=%lu committed=%lu presented=%lu superseded=%lu unavailable=%lu hidden=%d\n",
+               (unsigned long)submitted,(unsigned long)committed,(unsigned long)beforeHide,(unsigned long)stale,
                (unsigned long)unavailable,hidden);
         [window orderOut:nil];
-        if (!hidden || !submitted) return 1;
+        if (!hidden || !committed) return 1;
         if (!displayed) return 77;
         return displayed>=4&&last>previous ? 0 : 1;
     }

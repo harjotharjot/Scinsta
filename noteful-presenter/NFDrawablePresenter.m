@@ -198,6 +198,7 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
                 self->_presentedViewport=renderRect;
                 self->_presentedCamera=viewport;
                 [CATransaction commit];
+                self->_report(NFDrawableCommitted,frame,requested,0,renderMs);
             });
         }];
         [buffer commit];

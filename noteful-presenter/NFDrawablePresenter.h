@@ -10,6 +10,7 @@ typedef NS_ENUM(NSUInteger, NFDrawableResult) {
     NFDrawableSuperseded,
     NFDrawablePresented,
     NFDrawableHidden,
+    NFDrawableCommitted,
 };
 
 typedef void (^NFDrawableReport)(NFDrawableResult result, uint64_t frame,
