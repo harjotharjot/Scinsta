@@ -97,6 +97,19 @@ static void curve(CGPDFScannerRef scanner,void *info) {
     }
 }
 
+template<bool implicitStart>
+static void shorthandCurve(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    CGFloat values[4];
+    if (!numbers(scanner,s,values,4)) return;
+    CGPoint control=CGPointApplyAffineTransform(CGPointMake(values[0],values[1]),s.state.transform);
+    CGPoint end=CGPointApplyAffineTransform(CGPointMake(values[2],values[3]),s.state.transform);
+    CGPoint first=implicitStart?CGPathGetCurrentPoint(s.path):control;
+    CGPoint second=implicitStart?control:end;
+    s.singleRectangle=CGRectNull;
+    CGPathAddCurveToPoint(s.path,NULL,first.x,first.y,second.x,second.y,end.x,end.y);
+}
+
 static void closePath(CGPDFScannerRef,void *info) {
     auto &s=*static_cast<ImportState *>(info);
     if (!s.error) CGPathCloseSubpath(s.path);
@@ -210,6 +223,44 @@ static void strokeStyle(CGPDFScannerRef scanner,void *info) {
 
 static void clip(CGPDFScannerRef,void *info) {
     static_cast<ImportState *>(info)->pendingClip=true;
+}
+
+static void readGraphicsState(const char *key,CGPDFObjectRef value,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    if (s.error) return;
+    if (!strcmp(key,"ca")||!strcmp(key,"CA")) {
+        CGPDFReal alpha;
+        if (CGPDFObjectGetValue(value,kCGPDFObjectTypeReal,&alpha)&&std::isfinite(alpha)&&alpha>=0&&alpha<=1) {
+            (key[0]=='c'?s.state.fill:s.state.stroke).alpha=alpha;
+            return;
+        }
+    } else if (!strcmp(key,"BM")||!strcmp(key,"Type")) {
+        const char *name;
+        if (CGPDFObjectGetValue(value,kCGPDFObjectTypeName,&name)) {
+            if (!strcmp(key,"Type")&&!strcmp(name,"ExtGState")) return;
+            if (!strcmp(key,"BM")&&(!strcmp(name,"Normal")||!strcmp(name,"Multiply"))) {
+                s.state.blend=!strcmp(name,"Normal")?NFVectorBlendNormal:NFVectorBlendMultiply;
+                return;
+            }
+        }
+    }
+    s.setError(@"PDF graphics state needs the system PDF renderer");
+}
+
+static void extendedGraphicsState(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    if (s.error) return;
+    const char *name;
+    CGPDFDictionaryRef state;
+    if (CGPDFScannerPopName(scanner,&name)) {
+        CGPDFContentStreamRef stream=CGPDFScannerGetContentStream(scanner);
+        CGPDFObjectRef resource=CGPDFContentStreamGetResource(stream,"ExtGState",name);
+        if (resource&&CGPDFObjectGetValue(resource,kCGPDFObjectTypeDictionary,&state)) {
+            CGPDFDictionaryApplyFunction(state,readGraphicsState,&s);
+            return;
+        }
+    }
+    s.setError(@"Invalid PDF graphics state resource");
 }
 
 static NFVectorPDFFont *loadFont(CGPDFScannerRef scanner,const char *name) {
@@ -435,6 +486,11 @@ CGAffineTransform NFPDFTransformToBounds(CGPDFPageRef page,CGRect bounds) {
 
 NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,NSString **failure) {
     if (!page) return nil;
+    CGPDFObjectRef group;
+    if (CGPDFDictionaryGetObject(CGPDFPageGetDictionary(page),"Group",&group)) {
+        if (failure) *failure=@"PDF page transparency groups require page-level composition";
+        return nil;
+    }
     CGRect box=CGPDFPageGetBoxRect(page,kCGPDFCropBox);
     int rotation=CGPDFPageGetRotationAngle(page)%180;
     CGSize size=rotation?CGSizeMake(box.size.height,box.size.width):box.size;
@@ -448,8 +504,9 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
     CGPDFOperatorTableRef table=CGPDFOperatorTableCreate();
     if (!table) return nil;
     const struct { const char *name; CGPDFOperatorCallback callback; } supported[]={
-        {"m",move},{"l",line},{"c",curve},{"h",closePath},{"re",rect},
-        {"q",save},{"Q",restore},{"cm",matrix},{"W",clip},{"W*",clip},
+        {"m",move},{"l",line},{"c",curve},{"v",shorthandCurve<true>},{"y",shorthandCurve<false>},
+        {"h",closePath},{"re",rect},{"q",save},{"Q",restore},{"cm",matrix},{"W",clip},{"W*",clip},
+        {"gs",extendedGraphicsState},
         {"f",finish<true,false,false,false>},{"F",finish<true,false,false,false>},
         {"f*",finish<true,false,true,false>},{"S",finish<false,true,false,false>},
         {"s",finish<false,true,false,true>},{"B",finish<true,true,false,false>},
@@ -464,7 +521,7 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
         {"Tj",showText},{"TJ",showSpacedText},{"'",showNextLine},
     };
     for (auto op:supported) CGPDFOperatorTableSetCallback(table,op.name,op.callback);
-    for (const char *op:{"Do","sh","SC","SCN","sc","scn","cs","CS","gs","k","K","d","v","y","BI","ID","EI","BDC","\""})
+    for (const char *op:{"Do","sh","SC","SCN","sc","scn","cs","CS","k","K","d","BI","ID","EI","BDC","\""})
         CGPDFOperatorTableSetCallback(table,op,unsupported);
     CGPDFContentStreamRef stream=CGPDFContentStreamCreateWithPage(page);
     CGPDFScannerRef scanner=stream?CGPDFScannerCreate(stream,table,&state):NULL;

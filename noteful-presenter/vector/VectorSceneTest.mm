@@ -126,7 +126,8 @@ static CGPDFDocumentRef makePDF(NSString *content,NSString *attributes=@"") {
         [NSString stringWithFormat:@"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] %@ "
          "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 "
          "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> "
-         "/ExtGState << /G1 << /ca 0.56 /BM /Multiply >> >> >> /Contents 4 0 R >>",attributes],
+         "/ExtGState << /G1 << /ca 0.56 /CA 0.7 /BM /Multiply >> "
+         "/G2 << /ca 0.56 /BM /Screen >> >> >> /Contents 4 0 R >>",attributes],
         [NSString stringWithFormat:@"<< /Length %lu >>\nstream\n%@\nendstream",
          (unsigned long)[content lengthOfBytesUsingEncoding:NSUTF8StringEncoding],content]
     ];
@@ -279,19 +280,22 @@ int main(void) {
         checkViewport(pdfScene,queue,texture,@[],cameras[0],CGPDFDocumentGetPage(pdfSource,1));
         CGPDFDocumentRelease(pdfSource);
 
-        // A blend state which the vector importer cannot translate has to
-        // remain in the PDF path. Both PDF and ink use the identical camera.
-        CGPDFDocumentRef composite=makePDF(@"0.4 0.65 0.8 rg 0 0 200 150 re f "
-                                          @"q /G1 gs 0.9 0.13 0.4 rg 32 32 130 56 re f Q");
-        CGPDFPageRef page=CGPDFDocumentGetPage(composite,1);
         CGColorRef paper=color(1,1,1,1);
-        NFIndependentPage *combined=[[NFIndependentPage alloc] initWithDevice:device
-            bounds:CGRectMake(0,0,200,150) paper:paper PDFPage:page ink:sample error:&error];
+        for (NSString *graphicsState in @[@"G1",@"G2"]) {
+            NSString *drawing=[NSString stringWithFormat:@"0.4 0.65 0.8 rg 0 0 200 150 re f "
+                "q /%@ gs 0.9 0.13 0.4 rg 32 32 130 56 re f "
+                "0.3 0.35 0.9 RG 3 w 24 23 m 70 89 110 35 v 130 19 187 55 y S Q",graphicsState];
+            CGPDFDocumentRef composite=makePDF(drawing);
+            CGPDFPageRef page=CGPDFDocumentGetPage(composite,1);
+            NFIndependentPage *combined=[[NFIndependentPage alloc] initWithDevice:device
+                bounds:CGRectMake(0,0,200,150) paper:paper PDFPage:page ink:sample error:&error];
+            BOOL needsSystemPDF=[graphicsState isEqualToString:@"G2"];
+            assert(combined && combined.requiresPDFRasterization==needsSystemPDF);
+            printf("checking_pdf_with_graphics_state=%s system_pdf=%d\n",graphicsState.UTF8String,needsSystemPDF);
+            for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
+            CGPDFDocumentRelease(composite);
+        }
         CGColorRelease(paper);
-        assert(combined && combined.requiresPDFRasterization);
-        printf("checking_pdf_with_unsupported_blend_and_vector_ink\n");
-        for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
-        CGPDFDocumentRelease(composite);
         printf("checking_rotated_and_cropped_pdf_placement\n");
         checkPlacedPDF(device,queue,texture,sample);
         printf("immutable_geometry_bytes=%lu\n",(unsigned long)initial);
