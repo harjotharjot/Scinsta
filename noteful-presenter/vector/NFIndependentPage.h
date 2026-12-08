@@ -19,8 +19,10 @@ NS_ASSUME_NONNULL_BEGIN
                                 PDFPage:(nullable CGPDFPageRef)pdfPage
                              pdfToModel:(CGAffineTransform)pdfToModel
                                     ink:(NSArray<NFVectorPaint *> *)ink
-                                  error:(NSError **)error NS_DESIGNATED_INITIALIZER;
+                                  error:(NSError **)error;
 - (instancetype)init NS_UNAVAILABLE;
+// Preserve the background and its prepared resources across an ink edit.
+- (nullable NFIndependentPage *)pageByReplacingInk:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error;
 @property(nonatomic,readonly) CGRect bounds;
 @property(nonatomic,readonly) BOOL requiresPDFRasterization;
 @property(nonatomic,readonly) NSUInteger residentGeometryBytes;

@@ -86,19 +86,15 @@ static CGPDFDocumentRef fixturePDF(void) {
     CGRect modelBounds=CGRectMake(0,0,840,1050);
     _original=[[NFIndependentPage alloc] initWithDevice:_view.device bounds:modelBounds
                                                  paper:background PDFPage:pdf ink:paints error:&error];
-    _erased=[[NFIndependentPage alloc] initWithDevice:_view.device bounds:modelBounds
-                                               paper:background PDFPage:pdf
-                                                 ink:[paints subarrayWithRange:NSMakeRange(120,paints.count-120)]
-                                               error:&error];
+    _erased=[_original pageByReplacingInk:[paints subarrayWithRange:NSMakeRange(120,paints.count-120)]
+                                  error:&error];
     CGPathRef newInk=CGPathCreateWithEllipseInRect(CGRectMake(384,494,34,20),NULL);
     CGColorRef purple=fixtureColor(.49,.16,.67,1);
     NFVectorPaint *added=[[NFVectorPaint alloc] initWithOutline:newInk color:purple clip:CGRectNull
                                                      evenOdd:NO blend:NFVectorBlendNormal];
     CGColorRelease(purple);
     CGPathRelease(newInk);
-    _edited=[[NFIndependentPage alloc] initWithDevice:_view.device bounds:modelBounds
-                                               paper:background PDFPage:pdf
-                                                 ink:[paints arrayByAddingObject:added] error:&error];
+    _edited=[_original pageByReplacingInk:[paints arrayByAddingObject:added] error:&error];
     CGPDFDocumentRelease(document);
     CGColorRelease(background);
     if (!_original || !_edited || !_erased || ![_view installPage:_original revision:1]) {

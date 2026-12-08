@@ -166,6 +166,11 @@ static void checkPlacedPDF(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTL
                             CGRectMake(34.25,16.875,8,6),CGRectMake(91,48,48,36)}) {
             checkViewport(page,queue,texture,ink,camera,pdf,placement,bounds);
         }
+        NFIndependentPage *erased=[page pageByReplacingInk:@[] error:&error];
+        assert(erased && erased.requiresPDFRasterization==page.requiresPDFRasterization);
+        CGRect camera=CGRectMake(22.5,27,87,65.25);
+        checkViewport(erased,queue,texture,@[],camera,pdf,placement,bounds);
+        checkViewport(page,queue,texture,ink,camera,pdf,placement,bounds);
     }
     NFIndependentPage *invalid=[[NFIndependentPage alloc] initWithDevice:device bounds:bounds
         paper:paper PDFPage:pdf pdfToModel:CGAffineTransformMakeScale(0,1) ink:ink error:&error];

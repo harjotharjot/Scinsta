@@ -50,6 +50,12 @@ jobs:
           xcrun --sdk iphoneos clang++ -std=c++17 -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -c noteful-presenter/vector/model/NFNativeInkInput.mm -o /tmp/NFNativeInkInput.o
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/vector/NFVectorCameraView.m -o /tmp/NFVectorCameraView.o
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/vector/VectorCameraFixture.m -o /tmp/VectorCameraFixture.o
       - uses: actions/upload-artifact@v4
         if: always()
         with:

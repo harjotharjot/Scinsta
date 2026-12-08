@@ -10,11 +10,62 @@
 @implementation NFPDFFrame
 @end
 
+@interface NFPDFBackdrop : NSObject
+@property(nonatomic,readonly) id<MTLDevice> device;
+@property(nonatomic,readonly) NSArray<NFNativeDisplayList *> *recordings;
+- (instancetype)initWithDevice:(id<MTLDevice>)device recordings:(NSArray<NFNativeDisplayList *> *)recordings;
+- (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height;
+- (void)releaseFrame:(NFPDFFrame *)frame;
+@end
+
+@implementation NFPDFBackdrop {
+    NSMutableArray<NFPDFFrame *> *_frames;
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device recordings:(NSArray<NFNativeDisplayList *> *)recordings {
+    if (!(self=[super init])) return nil;
+    _device=device;
+    _recordings=recordings;
+    _frames=[NSMutableArray arrayWithCapacity:3];
+    return self;
+}
+
+- (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height {
+    @synchronized (_frames) {
+        for (NFPDFFrame *frame in _frames) {
+            if (!frame.inFlight && frame.target.width==width && frame.target.height==height) {
+                frame.inFlight=YES;
+                return frame;
+            }
+        }
+        NSIndexSet *outdated=[_frames indexesOfObjectsPassingTest:^BOOL(NFPDFFrame *frame,
+                                                                        NSUInteger index,BOOL *stop) {
+            (void)index;
+            (void)stop;
+            return !frame.inFlight;
+        }];
+        [_frames removeObjectsAtIndexes:outdated];
+        if (_frames.count>=3) return nil;
+        NFPDFFrame *frame=[NFPDFFrame new];
+        frame.target=[[NFParallelDisplayList alloc] initWithWidth:width height:height
+                                                   recordings:_recordings metalDevice:_device];
+        if (!frame.target) return nil;
+        frame.inFlight=YES;
+        [_frames addObject:frame];
+        return frame;
+    }
+}
+
+- (void)releaseFrame:(NFPDFFrame *)frame {
+    @synchronized (_frames) { frame.inFlight=NO; }
+}
+@end
+
 @implementation NFIndependentPage {
     id<MTLDevice> _device;
     NFVectorScene *_scene;
-    NSArray<NFNativeDisplayList *> *_PDFCopies;
-    NSMutableArray<NFPDFFrame *> *_PDFFrames;
+    NFPDFBackdrop *_PDFBackdrop;
+    NSArray<NFVectorPaint *> *_PDFPaints;
     CGColorRef _paper;
 }
 
@@ -84,11 +135,9 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
                              paper:(CGColorRef)paper PDFPage:(CGPDFPageRef)pdf
                         pdfToModel:(CGAffineTransform)placement
                                ink:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error {
-    if (!(self=[super init]) || !device || !validBounds(bounds) || !paper || CGColorGetAlpha(paper)!=1) return nil;
-    _device=device;
-    _bounds=bounds;
-    _paper=CGColorRetain(paper);
-    NSArray<NFVectorPaint *> *paints=ink;
+    if (!device || !validBounds(bounds) || !paper || CGColorGetAlpha(paper)!=1) return nil;
+    NSArray<NFVectorPaint *> *pdfPaint=nil;
+    NFPDFBackdrop *backdrop=nil;
     if (pdf) {
         if (!validTransform(placement)) {
             if (error) *error=[NSError errorWithDomain:@"NFIndependentPage" code:2
@@ -97,7 +146,6 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
         }
         CGRect local=CGRectNull;
         NSArray<NFVectorPaint *> *parsed=NFReadVectorPDFPage(pdf,&local,NULL);
-        NSArray<NFVectorPaint *> *pdfPaint=nil;
         if (parsed&&validBounds(local)) {
             CGAffineTransform source=NFPDFTransformToBounds(pdf,local);
             if (validTransform(source)) {
@@ -105,18 +153,30 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
                 pdfPaint=placePDF(parsed,bounds,intoModel);
             }
         }
-        if (pdfPaint) {
-            paints=[pdfPaint arrayByAddingObjectsFromArray:ink];
-        } else {
-            _PDFCopies=recordPDF(pdf,bounds,placement);
-            if (!_PDFCopies) {
+        if (!pdfPaint) {
+            NSArray<NFNativeDisplayList *> *copies=recordPDF(pdf,bounds,placement);
+            if (!copies) {
                 if (error) *error=[NSError errorWithDomain:@"NFIndependentPage" code:1
                    userInfo:@{NSLocalizedDescriptionKey:@"The PDF page could not be prepared."}];
                 return nil;
             }
-            _PDFFrames=[NSMutableArray arrayWithCapacity:3];
+            backdrop=[[NFPDFBackdrop alloc] initWithDevice:device recordings:copies];
         }
     }
+    return [self initWithDevice:device bounds:bounds paper:paper PDFPaints:pdfPaint
+                       backdrop:backdrop ink:ink error:error];
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device bounds:(CGRect)bounds paper:(CGColorRef)paper
+                      PDFPaints:(NSArray<NFVectorPaint *> *)pdfPaints backdrop:(NFPDFBackdrop *)backdrop
+                            ink:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error {
+    if (!(self=[super init])) return nil;
+    _device=device;
+    _bounds=bounds;
+    _paper=CGColorRetain(paper);
+    _PDFBackdrop=backdrop;
+    _PDFPaints=pdfPaints;
+    NSArray<NFVectorPaint *> *paints=pdfPaints?[pdfPaints arrayByAddingObjectsFromArray:ink]:ink;
     _scene=[[NFVectorScene alloc] initWithDevice:device paints:paints background:paper error:error];
     return _scene?self:nil;
 }
@@ -125,55 +185,34 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     if (_paper) CGColorRelease(_paper);
 }
 
-- (BOOL)requiresPDFRasterization { return _PDFCopies!=nil; }
+- (BOOL)requiresPDFRasterization { return _PDFBackdrop!=nil; }
 - (NSUInteger)residentGeometryBytes { return _scene.residentGeometryBytes; }
 
-- (NFPDFFrame *)acquirePDFFrameForWidth:(NSUInteger)width height:(NSUInteger)height {
-    @synchronized (_PDFFrames) {
-        for (NFPDFFrame *frame in _PDFFrames) {
-            if (!frame.inFlight && frame.target.width==width && frame.target.height==height) {
-                frame.inFlight=YES;
-                return frame;
-            }
-        }
-        NSIndexSet *outdated=[_PDFFrames indexesOfObjectsPassingTest:^BOOL(NFPDFFrame *frame,
-                                                                         NSUInteger index,BOOL *stop) {
-            (void)index;
-            (void)stop;
-            return !frame.inFlight;
-        }];
-        [_PDFFrames removeObjectsAtIndexes:outdated];
-        if (_PDFFrames.count>=3) return nil;
-        NFPDFFrame *frame=[NFPDFFrame new];
-        frame.target=[[NFParallelDisplayList alloc] initWithWidth:width height:height
-                                                   recordings:_PDFCopies metalDevice:_device];
-        if (!frame.target) return nil;
-        frame.inFlight=YES;
-        [_PDFFrames addObject:frame];
-        return frame;
-    }
-}
-
-- (void)releasePDFFrame:(NFPDFFrame *)frame {
-    @synchronized (_PDFFrames) { frame.inFlight=NO; }
+- (NFIndependentPage *)pageByReplacingInk:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error {
+    return [[NFIndependentPage alloc] initWithDevice:_device bounds:_bounds paper:_paper
+        PDFPaints:_PDFPaints backdrop:_PDFBackdrop ink:ink error:error];
 }
 
 - (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
            commandBuffer:(id<MTLCommandBuffer>)commands {
-    if (!_PDFCopies) return [_scene encodeViewport:viewport texture:texture commandBuffer:commands];
+    if (!_PDFBackdrop) return [_scene encodeViewport:viewport texture:texture commandBuffer:commands];
     if (!validBounds(viewport) || !texture || texture.framebufferOnly || texture.device!=_device ||
         !commands || commands.device!=_device) return NO;
-    NFPDFFrame *pdfFrame=[self acquirePDFFrameForWidth:texture.width height:texture.height];
+    NFPDFBackdrop *backdrop=_PDFBackdrop;
+    NFPDFFrame *pdfFrame=[backdrop acquireFrameForWidth:texture.width height:texture.height];
     if (!pdfFrame) return NO;
-    BOOL ready=[pdfFrame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper] &&
-        [pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands] &&
+    BOOL rendered;
+    @synchronized (backdrop.recordings) {
+        rendered=[pdfFrame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
+    }
+    BOOL ready=rendered && [pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands] &&
         [_scene encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:YES];
     if (!ready) {
-        [self releasePDFFrame:pdfFrame];
+        [backdrop releaseFrame:pdfFrame];
         return NO;
     }
     [commands addCompletedHandler:^(__unused id<MTLCommandBuffer> complete) {
-        [self releasePDFFrame:pdfFrame];
+        [backdrop releaseFrame:pdfFrame];
     }];
     return YES;
 }
