@@ -385,6 +385,15 @@ static BOOL zoomFlag(CALayer *l) {
   uint8_t *b=field(l,0x101b64d40,1);
   return b&&*b==1;
 }
+#if NF_ENABLE_DRAWABLE_REPLAY
+static BOOL inVisibleTree(CALayer *layer,CALayer *root) {
+  for (CALayer *ancestor=layer;ancestor;ancestor=ancestor.superlayer) {
+    if (ancestor.hidden||ancestor.opacity<.01) return NO;
+    if (ancestor==root) return YES;
+  }
+  return NO;
+}
+#endif
 static BOOL actualViewport(CALayer *l, CALayer *container, UIWindow *w,CGRect *r,CGFloat *sx,CGFloat *sy) {
   if(!w||w.hidden||!l.superlayer||l.hidden||container.superlayer!=l)return reject(12,l,0,0,0,0);
   CALayer *root=w.layer;
@@ -814,6 +823,9 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
 @implementation NFViewportController
 -(void)tick:(CADisplayLink *)link {
   if(!enabled||!drawableClass||!pageMetadata)return;
+#if NF_ENABLE_DRAWABLE_REPLAY
+  if (!capturing) return;
+#endif
   CFTimeInterval now=CACurrentMediaTime();diagFrame++;
   ev(6,nil,link.timestamp,link.targetTimestamp,link.duration,states.count);
   if(now-lastScan>.12){
@@ -832,7 +844,8 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   for (CALayer *candidate in states.keyEnumerator) {
     NFViewportState *state=[states objectForKey:candidate];
     UIWindow *window=state.window;
-    if (!window||![window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+    if (!window||![window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]||
+        !inVisibleTree(candidate,window.layer)) continue;
     CGRect overlap=CGRectIntersection(window.bounds,[window.layer convertRect:candidate.bounds fromLayer:candidate]);
     CGFloat area=validRect(overlap)?overlap.size.width*overlap.size.height:0;
     if (area>largest) {primary=candidate;largest=area;}
@@ -984,6 +997,11 @@ static NSString *statusText(void){
     nEvents=dropped=0;epoch=CACurrentMediaTime();diagFrame=0;
     startSuccess=successes;startFailure=failures;
     memcpy(initialCounts,counts,sizeof(counts));capturing=YES;
+#if NF_ENABLE_DRAWABLE_REPLAY
+    lastScan=0;
+    pencilDown=singleTouch=pinchTouch=NO;
+    editUntil=0;
+#endif
 #if NF_ENABLE_NATIVE_DISPLAY_CAPTURE
     captureRequested=YES;
 #endif

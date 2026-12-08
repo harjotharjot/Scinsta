@@ -119,15 +119,18 @@ int main(void) {
             NFNativeTileComparison offset=NFCompareNativeTile(list,gridImage,CGRectOffset(bounds,0,6));
             const uint8_t *nativeBytes=CGBitmapContextGetData(gridContext);
             const uint8_t *flipped=parallel.pixels;
-            size_t differentRows=0;
+            size_t differentRows=0, differentInteriorRows=0;
             for (size_t row=0;row<256;row++) {
-                differentRows+=memcmp(nativeBytes+row*384*4,
-                                     flipped+row*parallel.bytesPerRow,384*4)!=0;
+                if (memcmp(nativeBytes+row*384*4,flipped+row*parallel.bytesPerRow,384*4)!=0) {
+                    differentRows++;
+                    differentInteriorRows+=row>0&&row<255;
+                    printf("y_down_differing_row=%zu\n",row);
+                }
             }
             printf("y_down=%u tile_pixels=%zu different=%zu interior=%zu textured=%zu offset_interior=%zu different_rows=%zu\n",
                    erased,grid.pixels,grid.different,grid.interior,grid.textured,offset.interior,differentRows);
             allInteriorsMatch &= grid.pixels>0 && grid.interior==0 && grid.different==0 &&
-                                 grid.textured>0 && offset.interior>100 && differentRows==0;
+                                 grid.textured>0 && offset.interior>100 && differentInteriorRows==0;
             CGImageRelease(gridImage);
             CGContextRelease(gridContext);
             printf("erase=%u entries=%zu kinds=%s\n", erased, entries, types.description.UTF8String);

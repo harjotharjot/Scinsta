@@ -32,7 +32,7 @@ NFNativeTileComparison NFCompareNativeTile(NFNativeDisplayList *recording,
         CGContextSetInterpolationQuality(ref,kCGInterpolationNone);
         CGContextDrawImage(ref,CGRectMake(0,0,w,h),image);
         CGContextTranslateCTM(replay,0,h);
-        CGContextScaleCTM(replay,w/frame.size.width,-h/frame.size.height);
+        CGContextScaleCTM(replay,w/frame.size.width,-(CGFloat)h/frame.size.height);
         CGContextTranslateCTM(replay,-frame.origin.x,-frame.origin.y);
         [recording drawInContext:replay];
         CGContextFlush(ref);
