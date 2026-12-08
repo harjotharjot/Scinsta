@@ -3,24 +3,22 @@
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <math.h>
+#import <float.h>
 #import <string.h>
 #import <stdint.h>
 #import <dlfcn.h>
 #import <stdio.h>
-#import <os/lock.h>
+#import "NFNativeTileCache.h"
 
-// Noteful 1.5.3 V4 only. Native page draw ABI reconstructed from ARM64.
+// Noteful 1.5.3 V4 native presentation diagnostics.
 static uintptr_t slide;
 static Class drawableClass;
-static void *pageMetadata;
 static BOOL enabled=YES;
 static NSMapTable<CALayer *,id> *states;
-static CFTimeInterval lastScan;
+static CFTimeInterval lastScan,lastCacheSample;
+static BOOL memoryWarning;
 static CADisplayLink *displayLink;
 static NSUInteger successes, failures;
-static BOOL jobInFlight;
-static uint64_t jobNumber;
-static double renderLatency=.035;
 // Main-thread instrumentation; bounded memory, no I/O in the rendering loop.
 typedef struct { double t,a,b,c,d; uint64_t layer; uint32_t frame; uint16_t event; } NFEvent;
 enum { NF_CAP=100000 };
@@ -42,7 +40,7 @@ static NSString *const eventNames[] = {
  @"cover_reused",@"cooldown",@"frame_budget",@"image_size_limit",@"draw_begin",@"callback",
  @"draw_end",@"callback_missing",@"image_not_opaque",@"cover_installed",@"cover_presentation",
  @"cover_removed",@"frame_end",@"record_start",@"record_stop",@"layer_class_other",@"payload_ok",
- @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled"
+ @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled",@"native_camera",@"native_density_grid",@"native_tile_identity",@"native_snapshot",@"sample_unavailable",@"native_cache_budget",@"native_cache_lookups"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
@@ -55,62 +53,6 @@ static BOOL reject(unsigned code,CALayer *l,double a,double b,double c,double d)
 static void attachDiag(void);
 static void start(void);
 #define NFADDR(a) ((uintptr_t)(a)+slide)
-typedef struct {
-  uintptr_t storage[5];
-  CGRect rect;
-  unsigned char audio[17];
-  BOOL called;
-  double drawMs;
-  int resultCode;
-} DrawPayload;
-extern void NFDrawThunk(void);
-extern void NFReadSnapshot(void *fn, void *box, void **result);
-extern void NFInvokePage(void *fn, void *storage, void *ctx, void *ctxWitness,
-                         void *metadata, void *pageWitness, CGRect rect);
-__asm__(".text\n"
-".p2align 2\n"
-".private_extern _NFReadSnapshot\n"
-"_NFReadSnapshot:\n"
-"stp x20,x30,[sp,#-16]!\n"
-"mov x16,x0\n"
-"mov x20,x1\n"
-"mov x8,x2\n"
-"blr x16\n"
-"ldp x20,x30,[sp],#16\n"
-"ret\n"
-".p2align 2\n"
-".private_extern _NFDrawThunk\n"
-"_NFDrawThunk:\n"
-"stp x20,x30,[sp,#-16]!\n"
-"mov x2,x20\n"
-"bl _NFDrawCallbackC\n"
-"ldp x20,x30,[sp],#16\n"
-"ret\n"
-".p2align 2\n"
-".private_extern _NFInvokePage\n"
-"_NFInvokePage:\n"
-"stp x20,x30,[sp,#-16]!\n"
-"mov x16,x0\n"
-"mov x20,x1\n"
-"mov x0,x2\n"
-"mov x1,x3\n"
-"mov x2,#1\n"
-"mov x3,#0\n"
-"blr x16\n"
-"ldp x20,x30,[sp],#16\n"
-"ret\n");
-__attribute__((used,noinline,visibility("hidden")))
-void NFDrawCallbackC(void *ctx, void *ctxWitness, DrawPayload *p) {
-  if(!ctx || !p || p->called)return;
-  p->called=YES;
-  ev(40,nil,0,0,0,0);
-  memcpy((uint8_t *)ctx+0x18,p->audio,16);
-  memcpy((uint8_t *)ctx+0x28,p->audio+16,1);
-  NFInvokePage((void *)NFADDR(0x100a42388),p->storage,ctx,ctxWitness,
-               (void *)p->storage[3],(void *)p->storage[4],p->rect);
-}
-typedef void (*NativeContext)(void *,uint64_t,const CGAffineTransform *,void (*)(void),void *,double);
-static BOOL inImage(uintptr_t p){return p>=NFADDR(0x100000000)&&p<NFADDR(0x101c00000);}
 static void *field(CALayer *obj,uintptr_t address,size_t bytes) {
   uint64_t off=*(const uint64_t *)NFADDR(address);
   size_t size=class_getInstanceSize(object_getClass(obj));
@@ -127,161 +69,20 @@ static id objectField(CALayer *obj,uintptr_t address) {
 static BOOL validRect(CGRect r) {
   return isfinite(r.origin.x)&&isfinite(r.origin.y)&&isfinite(r.size.width)&&isfinite(r.size.height)&&r.size.width>0&&r.size.height>0;
 }
-static BOOL getRect(CALayer *obj,uintptr_t addr,CGRect *out) {
-  void *p=field(obj,addr,sizeof(*out));if(!p)return NO;
-  memcpy(out,p,sizeof(*out));return validRect(*out);
-}
-static BOOL payloadFor(CALayer *obj,DrawPayload *p) {
-  void *raw=field(obj,0x101b64ce8,40);
-  if(!raw)return reject(24,obj,0,0,0,0);
-  memcpy(p->storage,raw,40);
-  if(!pageMetadata || p->storage[3]!=(uintptr_t)pageMetadata)
-    return reject(25,obj,(double)p->storage[3],(double)(uintptr_t)pageMetadata,0,0);
-  if(!inImage(p->storage[4]) || p->storage[4]+16>=NFADDR(0x101c00000))
-    return reject(26,obj,(double)p->storage[4],0,0,0);
-  if(*(uintptr_t *)(p->storage[4]+8)!=NFADDR(0x100a42388))
-    return reject(27,obj,(double)(*(uintptr_t *)(p->storage[4]+8)-slide),0,0,0);
-  if(p->storage[0]<4096 || (p->storage[0]&7))return reject(28,obj,0,0,0,0);
-  // Swift class existential is stored inline; the witness thunk dereferences x20.
-  if(*(uintptr_t *)p->storage[0]!=(uintptr_t)pageMetadata &&
-     object_getClass((__bridge id)(void *)p->storage[0])!=(__bridge Class)pageMetadata)return reject(29,obj,0,0,0,0);
-  if(*(uint8_t *)(p->storage[0]+0x30)!=1)return reject(30,obj,*(uint8_t *)(p->storage[0]+0x30),0,0,0); // opaque native page only
-  id renderer=objectField(obj,0x101b64cf0);
-  if(!renderer||class_getInstanceSize(object_getClass(renderer))<0x49)return reject(31,obj,0,0,0,0);
-  const char *name=class_getName(object_getClass(renderer));
-  if(!name||!strstr(name,"DrawableTileRenderer"))return reject(32,obj,0,0,0,0);
-  const uint8_t *rr=(const uint8_t *)(__bridge void *)renderer;
-  uintptr_t current[5];memcpy(current,rr+0x10,40);
-  if(current[0]!=p->storage[0]||current[3]!=p->storage[3]||current[4]!=p->storage[4])return reject(33,obj,current[0]==p->storage[0],current[3]==p->storage[3],current[4]==p->storage[4],0);
-  memcpy(p->audio,rr+0x38,17);
-  if(p->audio[16]>1)return reject(34,obj,p->audio[16],0,0,0);
-  ev(51,obj,0,0,0,0);return YES;
-}
-static BOOL opaqueImage(CGImageRef image) {
-  if(!image)return NO;
-  CGColorSpaceRef cs=CGColorSpaceCreateDeviceRGB();
-  if(!cs)return NO;
-  uint8_t pixels[8*8*4]={0};
-  CGContextRef c=CGBitmapContextCreate(pixels,8,8,8,32,cs,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
-  CGColorSpaceRelease(cs);if(!c)return NO;
-  CGContextDrawImage(c,CGRectMake(0,0,8,8),image);
-  CGContextRelease(c);
-  for(int i=3;i<sizeof(pixels);i+=4)if(pixels[i]<250)return NO;
-  return YES;
-}
-static UIImage *renderPage(DrawPayload *payload,CGRect rect,CGFloat sx,CGFloat sy) {
-  double width=ceil(rect.size.width*sx),height=ceil(rect.size.height*sy);
-  if(width<1||height<1||width>8192||height>8192||width*height>10000000){payload->resultCode=38;return nil;}
-  CFTimeInterval drawStart=CACurrentMediaTime();ev(39,nil,width,height,sx,sy);
-  // Render at actual output pixel dimensions. No low-resolution preview, queue wait or cache change.
-  sx=width/rect.size.width;sy=height/rect.size.height;
-  CGAffineTransform transform=CGAffineTransformMake(sx,0,0,sy,-rect.origin.x*sx,-rect.origin.y*sy);
-  UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat new];
-  format.scale=1;format.opaque=NO;format.preferredRange=UIGraphicsImageRendererFormatRangeStandard;
-  UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(width,height) format:format];
-  payload->rect=rect;
-  NativeContext make=(NativeContext)NFADDR(0x100a45190);
-  UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
-    make((__bridge void *)ctx,0,&transform,NFDrawThunk,payload,MAX(sx,sy));
-  }];
-  payload->drawMs=(CACurrentMediaTime()-drawStart)*1000;
-  if(!payload->called){payload->resultCode=42;return nil;}
-  if(!opaqueImage(image.CGImage)){payload->resultCode=43;return nil;}
-  payload->resultCode=0;return image;
-}
-// This is the same lock-protected optional display-page-representation
-// accessor used in the native page draw at 0x100a41ff4..0x100a42010.
-// Returned Swift class reference is owned; keep it alive across each job
-// and while the cover is visible, avoiding address-reuse false matches.
-@interface NFContentToken:NSObject
-@property(nonatomic) void *rep;
-@end
-@implementation NFContentToken
--(void)dealloc { if(_rep)((void(*)(void *))NFADDR(0x10138e240))(_rep); }
-@end
-static NFContentToken *contentToken(DrawPayload *p){
-  if(!p||!p->storage[0]||*(uint32_t *)NFADDR(0x10124676c)!=0xd100c3ff)return nil;
-  void *page=*(void **)(p->storage[0]+0x10);
-  if(!page)return nil;
-  void *box=*(void **)((uintptr_t)page+0x48);
-  if(!box)return nil;
-  void *snapshot=NULL;
-  NFReadSnapshot((void *)NFADDR(0x10124676c),box,&snapshot);
-  if(!snapshot){
-    snapshot=*(void **)((uintptr_t)page+0x30);
-    if(snapshot)((void *(*)(void *))NFADDR(0x10138e258))(snapshot);
-  }
-  if(!snapshot)return nil;
-  NFContentToken *token=[NFContentToken new];token.rep=snapshot;return token;
-}
-typedef struct {
-  CGRect rect;
-  CGFloat sx,sy;
-  CFTimeInterval requested;
-  uint64_t number;
-  BOOL queued,cancelled;
-} ViewportMailbox;
-static os_unfair_lock mailboxLock=OS_UNFAIR_LOCK_INIT;
-static ViewportMailbox mailbox;
-static BOOL updateMailbox(uint64_t number,CGRect rect,CGFloat sx,CGFloat sy){
-  if(!os_unfair_lock_trylock(&mailboxLock))return NO;
-  BOOL ok=mailbox.queued&&!mailbox.cancelled&&mailbox.number==number;
-  if(ok){mailbox.rect=rect;mailbox.sx=sx;mailbox.sy=sy;mailbox.requested=CACurrentMediaTime();}
-  os_unfair_lock_unlock(&mailboxLock);return ok;
-}
-static void cancelMailbox(uint64_t number){
-  if(!os_unfair_lock_trylock(&mailboxLock))return;
-  if(mailbox.number==number&&mailbox.queued)mailbox.cancelled=YES;
-  os_unfair_lock_unlock(&mailboxLock);
-}
 @interface NFViewportState:NSObject
 @property(nonatomic,weak) UIWindow *window;
-@property(nonatomic,strong) CALayer *cover;
-@property(nonatomic) CGFloat sx,sy;
-@property(nonatomic) CGRect rect;
-@property(nonatomic) CFTimeInterval changed,cooldown;
-@property(nonatomic) uintptr_t page;
-@property(nonatomic) uint64_t revision, generation;
-@property(nonatomic) CGFloat coverSX,coverSY;
-@property(nonatomic) CFTimeInterval installed, lastSample;
-@property(nonatomic) double logVelocity;
-@property(nonatomic) BOOL pending;
-@property(nonatomic) uintptr_t requestedPage;
-@property(nonatomic) uint64_t requestedRevision, pendingNumber;
-@property(nonatomic,strong) NFContentToken *coverToken,*pendingToken;
-@property(nonatomic) uint64_t previewRevision;
 @end
 @implementation NFViewportState
 @end
-static void clear(NFViewportState *s) {
-  if(s.cover)ev(46,s.cover.superlayer,0,0,0,0);
-  if(s.pending)cancelMailbox(s.pendingNumber);
-  if(s.cover||s.pending){s.generation++;}
-  [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;s.coverSX=s.coverSY=0;s.changed=0;
-}
 static void collect(CALayer *l,UIWindow *window,unsigned *limit) {
   if(!l||!*limit||l.hidden||l.opacity<0.01)return;
   --*limit;
   if([l isKindOfClass:drawableClass]){
     NFViewportState *s=[states objectForKey:l];
-    if(!s){s=[NFViewportState new];s.rect=CGRectNull;[states setObject:s forKey:l];}
+    if(!s){s=[NFViewportState new];[states setObject:s forKey:l];}
     s.window=window;ev(8,l,l.bounds.size.width,l.bounds.size.height,0,0);return;
   }
   for(CALayer *child in l.sublayers){collect(child,window,limit);if(!*limit)break;}
-}
-// Verified renderQueue field load at 0x100a4b47c/480, retained at 0x100a4b4a4
-// and passed to the native tile job configuration at 0x100a4b4c0.
-static dispatch_queue_t nativeQueue(CALayer *l){
-  id q=objectField(l,0x101b64cc0);
-  if(!q)return nil;
-  Class c=object_getClass(q);
-  BOOL isQueue=NO;
-  for(Class p=c;p;p=class_getSuperclass(p)){
-    const char *n=class_getName(p);
-    if(n && (!strncmp(n,"OS_dispatch_queue",17)||!strncmp(n,"_OS_dispatch_queue",18))){isQueue=YES;break;}
-  }
-  if(!isQueue||q==(id)dispatch_get_main_queue())return nil;
-  return (dispatch_queue_t)q;
 }
 static uint64_t previewRevisionFor(CALayer *l){
   uint64_t r=0;void *p=field(l,0x101b64cd0,8);if(p)memcpy(&r,p,8);return r;
@@ -331,243 +132,78 @@ static BOOL actualViewport(CALayer *l, CALayer *container, UIWindow *w,CGRect *r
   *r=CGRectIntersection(content,CGRectMake(minx,miny,maxx-minx,maxy-miny));
   if(!validRect(*r))return reject(21,l,0,0,0,0);return YES;
 }
-static BOOL sameRect(CGRect a,CGRect b,CGFloat sx,CGFloat sy) {
-  return validRect(a)&&validRect(b)&&fabs(a.origin.x-b.origin.x)*sx<0.25&&fabs(a.origin.y-b.origin.y)*sy<0.25&&fabs(a.size.width-b.size.width)*sx<0.25&&fabs(a.size.height-b.size.height)*sy<0.25;
-}
-static BOOL nativeCoverage(CALayer *container,CALayer *cover,CGRect wanted,CGFloat sx,CGFloat sy) {
-  NSMutableArray<NSValue *> *uncovered=[NSMutableArray arrayWithObject:[NSValue valueWithCGRect:wanted]];
-  for(CALayer *tile in container.sublayers){
-    if(tile==cover||tile.hidden||tile.opacity<0.99||!tile.contents)continue;
-    id contents=tile.contents;
-    const char *n=object_getClassName(contents);
-    if(!n||(strcmp(n,"CGImage")&&strcmp(n,"__NSCFType")))continue;
-    CFTypeRef cf=(__bridge CFTypeRef)contents;
-    if(CFGetTypeID(cf)!=CGImageGetTypeID())continue;
-    CGImageRef image=(CGImageRef)cf;
-    CGRect frame=tile.frame;
-    if(!validRect(frame)||CGImageGetWidth(image)*tile.contentsRect.size.width<frame.size.width*sx*0.99||
-       CGImageGetHeight(image)*tile.contentsRect.size.height<frame.size.height*sy*0.99)continue;
-    NSMutableArray *next=[NSMutableArray array];
-    for(NSValue *v in uncovered){
-      CGRect r=v.CGRectValue,i=CGRectIntersection(r,frame);
-      if(!validRect(i)){[next addObject:v];continue;}
-      CGRect parts[]={CGRectMake(r.origin.x,r.origin.y,r.size.width,i.origin.y-r.origin.y),
-        CGRectMake(r.origin.x,CGRectGetMaxY(i),r.size.width,CGRectGetMaxY(r)-CGRectGetMaxY(i)),
-        CGRectMake(r.origin.x,i.origin.y,i.origin.x-r.origin.x,i.size.height),
-        CGRectMake(CGRectGetMaxX(i),i.origin.y,CGRectGetMaxX(r)-CGRectGetMaxX(i),i.size.height)};
-      for(int j=0;j<4;j++)if(validRect(parts[j])&&parts[j].size.width*sx>0.5&&parts[j].size.height*sy>0.5)[next addObject:[NSValue valueWithCGRect:parts[j]]];
-    }
-    uncovered=next;
-    if(!uncovered.count)return YES;
-    if(uncovered.count>128)return NO;
-  }
-  return !uncovered.count;
-}
-static double coverageFraction(CGRect available,CGRect target){
-  CGRect i=CGRectIntersection(available,target);
-  if(!validRect(i)||!validRect(target))return 0;
-  return fmin(1,(i.size.width*i.size.height)/(target.size.width*target.size.height));
-}
-static double coverDensity(NFViewportState *s,CGFloat sx,CGFloat sy){
-  return s.cover?fmin(s.coverSX/sx,s.coverSY/sy):0;
-}
-static void installCover(NFViewportState *s,CALayer *l,CALayer *container,UIImage *image,CGRect rect,uintptr_t page,NFContentToken *token){
-  CALayer *cover=s.cover?:[CALayer layer];
-  [CATransaction begin];[CATransaction setDisableActions:YES];
-  cover.name=@"NFCurrentViewport";cover.frame=rect;cover.contents=(__bridge id)image.CGImage;
-  s.coverSX=(double)CGImageGetWidth(image.CGImage)/rect.size.width;
-  s.coverSY=(double)CGImageGetHeight(image.CGImage)/rect.size.height;
-  cover.contentsScale=MAX(s.coverSX,s.coverSY);cover.contentsGravity=kCAGravityResize;
-  cover.opaque=YES;cover.zPosition=container.zPosition;cover.masksToBounds=YES;
-  if(cover.superlayer!=l)[l insertSublayer:cover above:container];
-  [CATransaction commit];
-  s.cover=cover;s.rect=rect;s.page=page;s.coverToken=token;s.installed=CACurrentMediaTime();successes++;
-}
-static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGRect rect,CGFloat sx,CGFloat sy,dispatch_queue_t queue,NFContentToken *token){
-  // The page is a native Swift class existential. Retain its object explicitly
-  // until completion; metadata and witness table are image-static.
-  typedef void *(*RetainFn)(void *);
-  typedef void (*ReleaseFn)(void *);
-  void *object=(void *)payload.storage[0];
-  ((RetainFn)NFADDR(0x10138e258))(object);
-  uint64_t generation=s.generation,number=++jobNumber;
-  uintptr_t page=payload.storage[0];
-  s.pending=YES;s.requestedPage=page;s.pendingToken=token;s.pendingNumber=number;jobInFlight=YES;
-  CFTimeInterval submitted=CACurrentMediaTime();
-  // Worker cannot have begun this job yet: publish once before dispatch.
-  os_unfair_lock_lock(&mailboxLock);
-  mailbox=(ViewportMailbox){rect,sx,sy,submitted,number,YES,NO};
-  os_unfair_lock_unlock(&mailboxLock);
-  ev(57,l,number,rect.size.width*sx,rect.size.height*sy,previewRevisionFor(l));
-  __weak CALayer *weakLayer=l;
-  dispatch_async(queue,^{
-    @autoreleasepool {
-      // No layer/UI hierarchy reads on the worker. Use the exact same native
-      // drawing callback and retained page payload as the proven V2 path.
-      DrawPayload p=payload;
-      CFTimeInterval started=CACurrentMediaTime();
-      os_unfair_lock_lock(&mailboxLock);
-      ViewportMailbox request=mailbox;
-      mailbox.queued=NO;
-      os_unfair_lock_unlock(&mailboxLock);
-      BOOL cancelled=request.cancelled||request.number!=number;
-      CGRect drawRect=request.rect;
-      UIImage *image=cancelled?nil:renderPage(&p,drawRect,request.sx,request.sy);
-      double work=CACurrentMediaTime()-started;
-      double wait=started-submitted;
-      BOOL called=p.called;
-      int result=p.resultCode;
-      double drawMs=p.drawMs;
-      dispatch_async(dispatch_get_main_queue(),^{
-        jobInFlight=NO;s.pending=NO;s.pendingToken=nil;
-        ((ReleaseFn)NFADDR(0x10138e240))(object);
-        CALayer *layer=weakLayer;
-        ev(59,layer,number,wait*1000,work*1000,(CACurrentMediaTime()-submitted)*1000);
-        ev(65,layer,number,(started-request.requested)*1000,request.sx,request.sy);
-        if(cancelled){ev(68,layer,number,0,0,0);return;}
-        if(called)ev(40,layer,0,0,0,0);
-        ev(41,layer,drawMs,image?CGImageGetWidth(image.CGImage):0,image?CGImageGetHeight(image.CGImage):0,called);
-        renderLatency=fmax(.012,fmin(.15,.8*renderLatency+.2*(work+fmax(0,started-request.requested))));
-        if(!image){
-          failures++;ev(63,layer,result,number,0,0);
-          if(result)ev(result,layer,0,0,0,0);
-          return;
-        }
-        if(!layer||generation!=s.generation||[states objectForKey:layer]!=s||
-           !s.changed||CACurrentMediaTime()-s.changed>.40||
-           CACurrentMediaTime()-request.requested>.25){
-          ev(60,layer,1,number,0,0);return;
-        }
-        DrawPayload current={0};
-        if(!payloadFor(layer,&current)||current.storage[0]!=page||
-           memcmp(current.audio,payload.audio,sizeof(payload.audio))){
-          ev(60,layer,2,number,0,0);return;
-        }
-        NFContentToken *currentToken=contentToken(&current);
-        if(!currentToken||currentToken.rep!=token.rep){ev(62,layer,0,0,number,0);return;}
-        id c=objectField(layer,0x101b64ca8);
-        CALayer *container=[c isKindOfClass:CALayer.class]?c:nil;
-        CGRect wanted;CGFloat cx,cy;
-        if(!container||s.window.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark||
-           !actualViewport(layer,container,s.window,&wanted,&cx,&cy)){
-          ev(60,layer,3,number,0,0);return;
-        }
-        // Reject obsolete work rather than blindly replacing the current frame.
-        // An earlier viewport is usable if it still substantially covers the
-        // live viewport and remains sharper than the previous accepted cover.
-        double fraction=coverageFraction(drawRect,wanted);
-        double density=fmin(CGImageGetWidth(image.CGImage)/(drawRect.size.width*cx),
-                            CGImageGetHeight(image.CGImage)/(drawRect.size.height*cy));
-        double oldFraction=s.cover?coverageFraction(s.rect,wanted):0;
-        double oldDensity=coverDensity(s,cx,cy);
-        if(fraction<.90||density<.70||
-           (oldFraction>=.98 && oldDensity>=.98 && (fraction<.98||density<.98))||
-           (oldFraction>=fraction-.005&&oldDensity>density*1.03)){
-          ev(60,layer,4,number,fraction,density);return;
-        }
-        if(!zoomFlag(layer)&&nativeCoverage(container,s.cover,wanted,cx,cy)&&CACurrentMediaTime()-s.changed>.05){
-          ev(60,layer,5,number,fraction,density);return;
-        }
-        CFTimeInterval installStart=CACurrentMediaTime();
-        installCover(s,layer,container,image,drawRect,page,token);
-        ev(44,layer,CGImageGetWidth(image.CGImage),CGImageGetHeight(image.CGImage),(CACurrentMediaTime()-installStart)*1000,density);
-      });
-    }
-  });
-}
 @interface NFViewportController:NSObject
 -(void)tick:(CADisplayLink *)link;
 @end
 @implementation NFViewportController
 -(void)tick:(CADisplayLink *)link {
-  if(!enabled||!drawableClass||!pageMetadata)return;
+  if(!enabled||!drawableClass||!capturing)return;
   CFTimeInterval now=CACurrentMediaTime();diagFrame++;
   ev(6,nil,link.timestamp,link.targetTimestamp,link.duration,states.count);
-  if(now-lastScan>.12){
-    lastScan=now;ev(7,nil,0,0,0,0);
+  if(lastCacheSample==0||now-lastCacheSample>=.25){
+    lastCacheSample=now;
+    NFNativeTileCacheStats cache=NFReadNativeTileCacheStats();
+    ev(74,nil,cache.originalLimit,cache.limit,cache.cost,cache.headroom);
+    ev(75,nil,cache.hits,cache.misses,cache.instrumented,0);
+  }
+  if(now-lastScan>.15){
+    lastScan=now;
     for(UIScene *sc in UIApplication.sharedApplication.connectedScenes){
       if(![sc isKindOfClass:UIWindowScene.class]||sc.activationState==UISceneActivationStateBackground||sc.activationState==UISceneActivationStateUnattached)continue;
-      for(UIWindow *w in ((UIWindowScene *)sc).windows)if(!w.hidden){
-        unsigned limit=6000;collect(w.layer,w,&limit);
+      for(UIWindow *w in ((UIWindowScene *)sc).windows)if(!w.hidden){unsigned limit=6000;collect(w.layer,w,&limit);}
+    }
+  }
+  for(CALayer *l in states.keyEnumerator.allObjects){
+    NFViewportState *s=[states objectForKey:l]; UIWindow *w=s.window;
+    id c=objectField(l,0x101b64ca8);
+    CALayer *container=[c isKindOfClass:CALayer.class]?c:nil;
+    if(!container)continue;
+    CGRect r; CGFloat sx,sy;
+    if(!actualViewport(l,container,w,&r,&sx,&sy))continue;
+    CALayer *p=l.presentationLayer,*root=w.layer.presentationLayer,*pc=container.presentationLayer;
+    if(!p||!root||!pc){ev(73,l,0,0,0,0);continue;}
+    CGPoint o=[p convertPoint:CGPointZero toLayer:root], x=[p convertPoint:CGPointMake(1,0) toLayer:root], y=[p convertPoint:CGPointMake(0,1) toLayer:root];
+    CGFloat screen=w.windowScene.screen.scale;
+    if(fabs(x.y-o.y)>1e-4||fabs(y.x-o.x)>1e-4||x.x<=o.x||y.y<=o.y){ev(73,l,1,0,0,0);continue;}
+    sx=(x.x-o.x)*screen;sy=(y.y-o.y)*screen;
+    if(!isfinite(sx)||!isfinite(sy)||sx<=0||sy<=0)continue;
+    r=CGRectIntersection(p.bounds,[p convertRect:root.bounds fromLayer:root]);
+    if(!validRect(r))continue;
+    const unsigned G=8;
+    double densities[64]={0},z[64];for(unsigned i=0;i<G*G;i++)z[i]=-DBL_MAX;
+    NSUInteger tiles=0,limit=256;uint64_t fingerprint=1469598103934665603ULL;
+    for(CALayer *tile in pc.sublayers){
+      if(!limit--)break;
+      if(tile.hidden||tile.opacity<.99||!tile.contents)continue;
+      id contents=tile.contents;const char *name=object_getClassName(contents);
+      if(!name||(strcmp(name,"CGImage")&&strcmp(name,"__NSCFType")))continue;
+      CFTypeRef cf=(__bridge CFTypeRef)contents;
+      if(CFGetTypeID(cf)!=CGImageGetTypeID())continue;
+      CGImageRef image=(CGImageRef)cf;
+      CGRect t=[p convertRect:tile.bounds fromLayer:tile];
+      if(!validRect(t)||!CGRectIntersectsRect(r,t))continue;
+      double d=fmin(CGImageGetWidth(image)*tile.contentsRect.size.width/(t.size.width*sx),CGImageGetHeight(image)*tile.contentsRect.size.height/(t.size.height*sy));
+      if(!isfinite(d)||d<=0)continue;
+      tiles++;
+      fingerprint^=(uint64_t)(uintptr_t)cf;fingerprint*=1099511628211ULL;
+      for(unsigned i=0;i<G*G;i++){
+        CGPoint pt=CGPointMake(r.origin.x+((i%G)+.5)*r.size.width/G,r.origin.y+((i/G)+.5)*r.size.height/G);
+        if(CGRectContainsPoint(t,pt)&&tile.zPosition>=z[i]){z[i]=tile.zPosition;densities[i]=d;}
       }
     }
-  }
-  unsigned rendered=0;
-  if(!states.count)ev(53,nil,0,0,0,0);
-  for(CALayer *l in states.keyEnumerator.allObjects){
-    NFViewportState *s=[states objectForKey:l];
-    UIWindow *w=s.window;
-    id candidate=objectField(l,0x101b64ca8);
-    CALayer *container=[candidate isKindOfClass:CALayer.class]?candidate:nil;
-    CGRect r;CGFloat sx,sy;
-    if(!container){ev(9,l,0,0,0,0);clear(s);continue;}
-    if(container.superlayer!=l){ev(10,l,0,0,0,0);clear(s);continue;}
-    if(w.traitCollection.userInterfaceStyle==UIUserInterfaceStyleDark){ev(11,l,0,0,0,0);clear(s);continue;}
-    if(!actualViewport(l,container,w,&r,&sx,&sy)){clear(s);continue;}
-    if(s.cover){
-      CALayer *p=s.cover.presentationLayer;
-      ev(45,l,p!=nil,p.contents!=nil,p.opacity,s.cover.superlayer==l);
-    }
-    ev(54,l,sx,sy,r.size.width,r.size.height);
-    BOOL known=s.sx>0&&s.sy>0;
-    double delta=known?log(sx/s.sx):0;
-    BOOL scaleChanged=known&&(fabs(delta)>.0003||fabs(sy/s.sy-1)>.0003);
-    if(known&&s.lastSample>0){
-      double dt=fmax(.004,now-s.lastSample);
-      s.logVelocity=.55*s.logVelocity+.45*fmax(-8,fmin(8,delta/dt));
-    }
-    s.lastSample=now;s.sx=sx;s.sy=sy;
-    BOOL zoom=zoomFlag(l)||scaleChanged;
-    if(zoom)s.changed=now;
-    if(!zoom&&(!s.changed||now-s.changed>.40)){ev(22,l,scaleChanged,zoomFlag(l),now-s.changed,0);clear(s);continue;}
-    if(!zoom&&nativeCoverage(container,s.cover,r,sx,sy)){
-      ev(23,l,0,0,0,0);clear(s);continue;
-    }
-    DrawPayload payload={0};
-    if(!payloadFor(l,&payload)){clear(s);continue;}
+    unsigned sharp=0,covered=0;double minimum=DBL_MAX;
+    for(unsigned i=0;i<G*G;i++){if(densities[i]>0){covered++;minimum=fmin(minimum,densities[i]);}if(densities[i]>=.99)sharp++;}
+    int64_t best=-1;uint8_t rendering=0;
+    void *b=field(l,0x101b64d30,8);if(b)memcpy(&best,b,8);
+    void *rr=field(l,0x101b64d50,1);if(rr)memcpy(&rendering,rr,1);
     uint64_t preview=previewRevisionFor(l);
-    if(preview!=s.previewRevision){ev(67,l,s.previewRevision,preview,0,0);s.previewRevision=preview;}
-    NFContentToken *token=contentToken(&payload);
-    if(!token){ev(66,l,0,0,0,0);clear(s);continue;}
-    if((s.cover&&(s.page!=payload.storage[0]||s.coverToken.rep!=token.rep))||
-       (s.pending&&s.pendingToken&&(s.requestedPage!=payload.storage[0]||s.pendingToken.rep!=token.rep))){
-      ev(62,l,0,0,0,0);
-      if(s.pending){cancelMailbox(s.pendingNumber);s.pendingToken=nil;}
-      [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;s.generation++;
-    }
-    // Retain usable, page-aligned coverage during in-flight work; no fixed
-    // 300ms cooldown. Remove only if it is obsolete, too stale or offscreen.
-    if(s.cover){
-      double fraction=coverageFraction(s.rect,r),density=coverDensity(s,sx,sy);
-      if(fraction<.10||density<.45||now-s.installed>.30){
-        [s.cover removeFromSuperlayer];s.cover=nil;s.coverToken=nil;s.page=0;ev(46,l,fraction,density,0,0);
-      }else if(fraction>=.995&&density>=.995){
-        ev(35,l,fraction,density,0,0);continue;
-      }else ev(61,l,fraction,density,0,0);
-    }
-    
-    // A bounded, latency-aware overscan covers geometry drift during ONE
-    // in-flight draw. This is not a tile-cache or multi-resolution expansion.
-    double factor=exp(fmax(0,s.logVelocity)*fmin(.05,renderLatency));
-    factor=fmax(1,fmin(1.18,factor));
-    double margin=fmax(.025,fmin(.12,fmax(0,-s.logVelocity)*fmin(.05,renderLatency)*.5+.025));
-    CGRect drawRect=CGRectIntersection(l.bounds,CGRectInset(r,-r.size.width*margin,-r.size.height*margin));
-    if(!validRect(drawRect))drawRect=r;
-    double dsx=sx*factor,dsy=sy*factor;
-    if(ceil(drawRect.size.width*dsx)*ceil(drawRect.size.height*dsy)>10000000){drawRect=r;dsx=sx;dsy=sy;}
-    if(jobInFlight){
-      if(s.pending&&s.pendingToken.rep==token.rep&&s.requestedPage==payload.storage[0]&&updateMailbox(s.pendingNumber,drawRect,dsx,dsy))
-        ev(64,l,s.pendingNumber,dsx,dsy,0);
-      else ev(58,l,0,0,0,0);
-      continue;
-    }
-    dispatch_queue_t queue=nativeQueue(l);
-    if(!queue){ev(56,l,0,0,0,0);continue;}
-    ev(39,l,drawRect.size.width*dsx,drawRect.size.height*dsy,dsx,dsy);
-    submitViewport(l,s,payload,drawRect,dsx,dsy,queue,token);
-    rendered++;
+    ev(69,l,sx,sy,zoomFlag(l),best);
+    ev(70,l,sharp/(double)(G*G),covered/(double)(G*G),covered?minimum:0,tiles);
+    ev(71,l,(double)(fingerprint>>32),(double)(fingerprint&0xffffffff),rendering,(double)preview);
+    if(pc.sublayers.count>256)ev(73,l,2,0,0,0);
+    if(CACurrentMediaTime()-now>.003)break;
   }
-  ev(47,nil,(CACurrentMediaTime()-now)*1000,rendered,successes,failures);
+  ev(47,nil,(CACurrentMediaTime()-now)*1000,0,0,0);
 }
 @end
 static NFViewportController *controller;
@@ -575,20 +211,17 @@ static void start(void) {
   if(controller)return;
   ev(1,nil,0,0,0,0);initStatus=1;
   slide=(uintptr_t)_dyld_get_image_vmaddr_slide(0);
-  if(*(uint32_t *)NFADDR(0x100a45190)!=0xd103c3ff||
-     *(uint32_t *)NFADDR(0x100a42388)!=0xa9be4ff4||
-     *(uint32_t *)NFADDR(0x100a41f68)!=0xd102c3ff){initStatus=2;ev(2,nil,*(uint32_t *)NFADDR(0x100a45190),*(uint32_t *)NFADDR(0x100a42388),*(uint32_t *)NFADDR(0x100a41f68),0);return;}
+  if(!NFNativeTileCacheSupported()){initStatus=2;ev(2,nil,0,0,0,0);return;}
   drawableClass=NSClassFromString(@"NotesKit.DrawableTiledLayer");
   if(!drawableClass)drawableClass=objc_lookUpClass("_TtC8NotesKit18DrawableTiledLayer");
   if(!drawableClass||![drawableClass isSubclassOfClass:CALayer.class]){initStatus=3;ev(3,nil,0,0,0,0);return;}
-  pageMetadata=((void *(*)(void))NFADDR(0x100a42368))();
-  if(!pageMetadata){initStatus=4;ev(4,nil,0,0,0,0);return;}
   states=[NSMapTable weakToStrongObjectsMapTable];controller=[NFViewportController new];
   displayLink=[CADisplayLink displayLinkWithTarget:controller selector:@selector(tick:)];
   displayLink.preferredFrameRateRange=CAFrameRateRangeMake(60,120,120);
+  displayLink.paused=YES;
   [displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
   initStatus=5;ev(5,nil,0,0,0,0);
-  NSLog(@"[NFViewport] direct page rendering enabled");
+  NSLog(@"[NFViewport] native tile cache enabled");
 }
 
 static UIWindow *diagWindow;
@@ -612,15 +245,19 @@ static NFViewportDiagControl *diagControl;
 static NSString *statusText(void){
   if(initStatus==2)return @"ABI signature mismatch";
   if(initStatus==3)return @"Layer class not found";
-  if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  return [NSString stringWithFormat:@"V4 | draws %lu | layers %lu",(unsigned long)successes,(unsigned long)states.count];
+  NFNativeTileCacheStats cache=NFReadNativeTileCacheStats();
+  if(!cache.originalLimit)return @"Waiting for native tiles";
+  return [NSString stringWithFormat:@"Native cache %lu / %lu",(unsigned long)cache.cost,(unsigned long)cache.limit];
 }
 @implementation NFViewportDiagControl
 -(void)toggle:(UIButton *)sender {
   if(exporting)return;
   if(!capturing){
     nEvents=dropped=0;epoch=CACurrentMediaTime();diagFrame=0;
+    lastScan=lastCacheSample=0;
+    NFSetNativeTileCacheTracing(YES);
+    displayLink.paused=NO;
     startSuccess=successes;startFailure=failures;
     memcpy(initialCounts,counts,sizeof(counts));capturing=YES;
     ev(48,nil,initStatus,states.count,successes,failures);
@@ -629,11 +266,13 @@ static NSString *statusText(void){
   }
   ev(49,nil,initStatus,states.count,successes,failures);
   capturing=NO;exporting=YES;
+  displayLink.paused=YES;
+  NFSetNativeTileCacheTracing(NO);
   [sender setTitle:@"Exporting..." forState:UIControlStateNormal];
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
   uint64_t summary[80];memcpy(summary,counts,sizeof(summary));
-  NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic 4 latest viewport,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
+  NSMutableString *header=[NSMutableString stringWithFormat:@"# NF native tile cache diagnostic 1,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];
   [header appendString:@"time_s,frame,event,layer,a,b,c,d\n"];
@@ -650,7 +289,7 @@ static NSString *statusText(void){
       ok=fclose(file)==0;
     }
     dispatch_async(dispatch_get_main_queue(),^{
-      exporting=NO;[diagButton setTitle:@"Viewport trace 4" forState:UIControlStateNormal];
+      exporting=NO;[diagButton setTitle:@"Native tile trace" forState:UIControlStateNormal];
       if(!ok){diagLabel.text=@"Export failed";return;}
       UIViewController *vc=hostWindow.rootViewController;
       while(vc.presentedViewController)vc=vc.presentedViewController;
@@ -688,7 +327,7 @@ static void attachDiag(void){
   diagButton.backgroundColor=[UIColor colorWithRed:.10 green:.16 blue:.25 alpha:.96];diagButton.layer.cornerRadius=9;
   diagButton.titleLabel.font=[UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
   [diagButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-  [diagButton setTitle:capturing?@"Stop + export":@"Viewport trace" forState:UIControlStateNormal];
+  [diagButton setTitle:capturing?@"Stop + export":@"Native tile trace" forState:UIControlStateNormal];
   [diagButton addTarget:diagControl action:@selector(toggle:) forControlEvents:UIControlEventTouchUpInside];
   diagLabel=[UILabel new];diagLabel.translatesAutoresizingMaskIntoConstraints=NO;
   diagLabel.text=statusText();diagLabel.textColor=UIColor.whiteColor;diagLabel.backgroundColor=[UIColor colorWithWhite:.12 alpha:.88];
@@ -711,8 +350,17 @@ __attribute__((constructor))static void initialize(void){
     NSNotificationCenter *nc=NSNotificationCenter.defaultCenter;
     for(NSString *notification in @[UIApplicationDidBecomeActiveNotification,UISceneDidActivateNotification,UIWindowDidBecomeKeyNotification])
       [nc addObserverForName:notification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *n){start();attachDiag();}];
+    [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *n){
+      memoryWarning=YES;
+      NFUpdateNativeTileCache(YES);
+    }];
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *n){
+      NFUpdateNativeTileCache(YES);
+    }];
     start();attachDiag();
-    NSTimer *timer=[NSTimer timerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *t){if(initStatus!=2)start();attachDiag();}];
+    NSTimer *timer=[NSTimer timerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *t){if(initStatus!=2)start();
+      NFUpdateNativeTileCache(memoryWarning||UIApplication.sharedApplication.applicationState==UIApplicationStateBackground);
+      attachDiag();}];
     [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
   });
 }
