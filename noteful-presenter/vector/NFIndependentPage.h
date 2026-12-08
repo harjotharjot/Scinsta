@@ -1,4 +1,5 @@
 #import "NFVectorScene.h"
+#import "../NFNativeDisplayList.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -31,10 +32,18 @@ typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
                                     ink:(NSArray<NFVectorPaint *> *)ink
                                   error:(NSError **)error;
 - (instancetype)init NS_UNAVAILABLE;
+// Preserve native paper placement and PDF compositing when the editor
+// supplies the background as a recording in page coordinates.
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                                 bounds:(CGRect)bounds
+                                  paper:(CGColorRef)paper
+                         paperRecording:(NFNativeDisplayList *)paperRecording
+                                    ink:(NSArray<NFVectorPaint *> *)ink
+                                  error:(NSError **)error;
 // Preserve the background and its prepared resources across an ink edit.
 - (nullable NFIndependentPage *)pageByReplacingInk:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error;
 @property(nonatomic,readonly) CGRect bounds;
-@property(nonatomic,readonly) BOOL requiresPDFRasterization;
+@property(nonatomic,readonly) BOOL requiresBackdropRasterization;
 @property(nonatomic,readonly) NSUInteger residentGeometryBytes;
 // Return NO if the frame cannot be completed. Commit commands only after a
 // successful call. Calls for the same page must be serialized by the driver.

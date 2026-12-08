@@ -2,7 +2,17 @@ name: Noteful native display list
 on:
   push:
     branches: [noteful-native-display-list]
-    paths: ['noteful-presenter/**', '.github/workflows/noteful-native-display-list.yml']
+    paths:
+      - 'noteful-presenter/NFNativeDisplayList.*'
+      - 'noteful-presenter/NFNativeTileCapture.*'
+      - 'noteful-presenter/NFNativeTileCheck.*'
+      - 'noteful-presenter/NFNativeTileProgram.*'
+      - 'noteful-presenter/NFParallelDisplayList.*'
+      - 'noteful-presenter/NFDrawablePresenter.*'
+      - 'noteful-presenter/NFPageCoverage.h'
+      - 'noteful-presenter/NFViewport.m'
+      - 'noteful-presenter/tests/**'
+      - '.github/workflows/noteful-native-display-list.yml'
   workflow_dispatch:
 permissions:
   contents: read

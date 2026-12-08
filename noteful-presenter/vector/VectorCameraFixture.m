@@ -179,7 +179,7 @@ static CGPDFDocumentRef fixturePDF(void) {
               @"zero_timestamps":@(_zeroTimestamps),@"completed_gpu_commands":@(_completedFrames),
               @"failed_gpu_commands":@(_failedCommands),@"geometry_bytes":@(_view.page.residentGeometryBytes),
               @"revision_changes":@(_revisionChanges),@"revision":@(_view.revision),
-              @"stale_revision_rejected":@(_staleRevisionRejected),@"raster_pdf":@(_view.page.requiresPDFRasterization),
+              @"stale_revision_rejected":@(_staleRevisionRejected),@"raster_pdf":@(_view.page.requiresBackdropRasterization),
               @"display_timestamps_available":@(_presentations.count>0),
               @"submitted_frames":@(_submissionAges.count),
               @"skipped":@{@"pdf_busy":@(_skips[NFVectorFrameSkipPDFBusy]),

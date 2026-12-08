@@ -17,7 +17,7 @@
 #import "NFDrawablePresenter.h"
 #import "NFNativeTileCheck.h"
 #if NF_ENABLE_INDEPENDENT_COMPARE
-#import "NFParallelDisplayList.h"
+#import "vector/NFIndependentPage.h"
 #import "vector/NFVectorDisplayList.h"
 #endif
 #endif
@@ -734,9 +734,9 @@ static CGSize replayPixelSize(UIWindow *window) {
 }
 #if NF_ENABLE_INDEPENDENT_COMPARE
 static NFNativeTileComparison compareIndependentTiles(NSArray<NFVectorPaint *> *paints,
-    NSArray<NFNativeDisplayList *> *background,NSArray<NFReplayGrid *> *grids,CGRect bounds) {
+    NFNativeDisplayList *background,NSArray<NFReplayGrid *> *grids,CGRect bounds) {
   NFNativeTileComparison total={0};
-  if (background.count!=4 || !paints) return total;
+  if (!background||!paints) return total;
   id<MTLDevice> device=MTLCreateSystemDefaultDevice();
   if (!device) return total;
   id<MTLCommandQueue> queue=[device newCommandQueue];
@@ -748,7 +748,8 @@ static NFNativeTileComparison compareIndependentTiles(NSArray<NFVectorPaint *> *
   CGColorRef white=CGColorCreate(rgb,(CGFloat[]){1,1,1,1});
   CGColorSpaceRelease(rgb);
   if (!white) return total;
-  NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:paints background:white error:NULL];
+  NFIndependentPage *scene=[[NFIndependentPage alloc] initWithDevice:device bounds:bounds
+      paper:white paperRecording:background ink:paints error:NULL];
   CGColorRelease(white);
   if (!scene) return total;
   for (NFReplayGrid *grid in grids) {
@@ -759,12 +760,8 @@ static NFNativeTileComparison compareIndependentTiles(NSArray<NFVectorPaint *> *
     spec.usage=MTLTextureUsageRenderTarget;
     spec.storageMode=MTLStorageModeShared;
     id<MTLTexture> texture=[device newTextureWithDescriptor:spec];
-    NFParallelDisplayList *paper=[[NFParallelDisplayList alloc] initWithWidth:width height:height
-        recordings:background metalDevice:device];
     id<MTLCommandBuffer> commands=[queue commandBuffer];
-    if (!texture||!commands||![paper renderViewport:grid.rect modelYDown:YES clip:bounds]||
-        ![paper encodeBlitToTexture:texture commandBuffer:commands]||
-        ![scene encodeViewport:grid.rect texture:texture commandBuffer:commands loadBackground:YES]) continue;
+    if (!texture||!commands||![scene encodeViewport:grid.rect texture:texture commandBuffer:commands]) continue;
     [commands commit];
     [commands waitUntilCompleted];
     if (commands.status!=MTLCommandBufferStatusCompleted) continue;
@@ -801,23 +798,14 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
       NSArray<NFVectorPaint *> *paints=objects?NFImportVectorDisplayList(objects,bounds,&reason):nil;
       NFNativeDisplayList *paper=paints?recordPagePasses(payload,bounds,scale,NFPagePassPaper):nil;
       ((void(*)(void *))NFADDR(0x10138e240))(page);
-      NSMutableArray<NFNativeDisplayList *> *copies=[NSMutableArray array];
-      if (paper) {
-        [copies addObject:paper];
-        while (copies.count<4) {
-          NFNativeDisplayList *copy=[paper independentCopy];
-          if (!copy) break;
-          [copies addObject:copy];
-        }
-      }
       double decodeMs=(CACurrentMediaTime()-started)*1000;
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
-        NFNativeTileComparison result=compareIndependentTiles(paints,copies,grids,bounds);
+        NFNativeTileComparison result=compareIndependentTiles(paints,paper,grids,bounds);
         dispatch_async(dispatch_get_main_queue(),^{
           replayBuildPending=NO;
           CALayer *live=weakLayer;
           if (!capturing||serial!=state.replaySerial||!replayRevisionMatches(live,state)) return;
-          ev(86,live,paints!=nil,paints.count,copies.count,decodeMs);
+          ev(86,live,paints!=nil,paints.count,paper.entryCount,decodeMs);
           ev(87,live,result.pixels,result.different,result.interior,result.textured);
           if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
         });

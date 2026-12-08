@@ -203,7 +203,7 @@
 
 - (void)requestLatestPDF {
     NFIndependentPage *page=self.page;
-    if (!page.requiresPDFRasterization||self.paused||!self.window) return;
+    if (!page.requiresBackdropRasterization||self.paused||!self.window) return;
     CGRect camera=_viewport;
     CGSize size=self.drawableSize;
     if (_requestedRevision==self.revision&&CGSizeEqualToSize(size,_requestedSize)&&
@@ -291,7 +291,7 @@
     NFIndependentPage *page=self.page;
     CGRect camera=self.viewport;
     if (!page || CGRectIsEmpty(camera)) return;
-    if (page.requiresPDFRasterization) {
+    if (page.requiresBackdropRasterization) {
         [self presentPreparedFrameInView:view];
         if (!_deliveringPreparedFrame) [self requestLatestPDF];
         return;

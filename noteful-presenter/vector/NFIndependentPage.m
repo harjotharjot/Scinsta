@@ -1,5 +1,6 @@
 #import "NFIndependentPage.h"
 #import "NFVectorPDF.h"
+#import "NFVectorDisplayList.h"
 #import "../NFParallelDisplayList.h"
 #import <math.h>
 
@@ -120,6 +121,17 @@ static NSArray<NFVectorPaint *> *placePDF(NSArray<NFVectorPaint *> *paints,CGRec
     return result;
 }
 
+static NSArray<NFNativeDisplayList *> *independentRecordings(NFNativeDisplayList *list) {
+    if (!list) return nil;
+    NSMutableArray *copies=[NSMutableArray arrayWithObject:list];
+    for (NSUInteger i=1;i<4;i++) {
+        NFNativeDisplayList *copy=[list independentCopy];
+        if (!copy) return nil;
+        [copies addObject:copy];
+    }
+    return [copies copy];
+}
+
 static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,CGAffineTransform placement) {
     CGRect crop=CGPDFPageGetBoxRect(pdf,kCGPDFCropBox);
     NFNativeDisplayList *list=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
@@ -131,14 +143,7 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
         CGContextRestoreGState(context);
         return YES;
     }];
-    if (!list) return nil;
-    NSMutableArray *copies=[NSMutableArray arrayWithObject:list];
-    for (NSUInteger i=1;i<4;i++) {
-        NFNativeDisplayList *copy=[list independentCopy];
-        if (!copy) return nil;
-        [copies addObject:copy];
-    }
-    return [copies copy];
+    return independentRecordings(list);
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device bounds:(CGRect)bounds
@@ -199,11 +204,30 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     return _scene?self:nil;
 }
 
+- (instancetype)initWithDevice:(id<MTLDevice>)device bounds:(CGRect)bounds paper:(CGColorRef)paper
+                paperRecording:(NFNativeDisplayList *)recording ink:(NSArray<NFVectorPaint *> *)ink
+                          error:(NSError **)error {
+    if (!device||!validBounds(bounds)||!paper||CGColorGetAlpha(paper)!=1||!recording) return nil;
+    NSArray<NFVectorPaint *> *background=NFImportVectorDisplayList(recording,bounds,NULL);
+    NFPDFBackdrop *backdrop=nil;
+    if (!background) {
+        NSArray<NFNativeDisplayList *> *copies=independentRecordings(recording);
+        if (!copies) {
+            if (error) *error=[NSError errorWithDomain:@"NFIndependentPage" code:3
+                userInfo:@{NSLocalizedDescriptionKey:@"The page background could not be prepared."}];
+            return nil;
+        }
+        backdrop=[[NFPDFBackdrop alloc] initWithDevice:device recordings:copies];
+    }
+    return [self initWithDevice:device bounds:bounds paper:paper PDFPaints:background
+                       backdrop:backdrop ink:ink error:error];
+}
+
 - (void)dealloc {
     if (_paper) CGColorRelease(_paper);
 }
 
-- (BOOL)requiresPDFRasterization { return _PDFBackdrop!=nil; }
+- (BOOL)requiresBackdropRasterization { return _PDFBackdrop!=nil; }
 - (NSUInteger)residentGeometryBytes { return _scene.residentGeometryBytes; }
 
 - (NFIndependentPage *)pageByReplacingInk:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error {

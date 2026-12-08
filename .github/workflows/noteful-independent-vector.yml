@@ -11,6 +11,9 @@ on:
       - 'noteful-presenter/NFViewport.m'
 permissions:
   contents: read
+concurrency:
+  group: noteful-vector-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   vector:
     runs-on: macos-15
@@ -67,10 +70,11 @@ jobs:
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
             -DNF_ENABLE_NATIVE_DISPLAY_CAPTURE=1 -DNF_ENABLE_DRAWABLE_REPLAY=1 -DNF_ENABLE_INDEPENDENT_COMPARE=1 \
             -dynamiclib -install_name @rpath/NFViewport.dylib \
-            -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Metal \
+            -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -framework CoreText -framework Metal \
             noteful-presenter/NFViewport.m noteful-presenter/NFNativeDisplayList.m \
             noteful-presenter/NFParallelDisplayList.m noteful-presenter/NFNativeTileCheck.m \
-            noteful-presenter/NFDrawablePresenter.m /tmp/NFVectorDisplayList.o /tmp/NFVectorScene.o /tmp/NFInkOutline.o \
+            noteful-presenter/NFDrawablePresenter.m /tmp/NFIndependentPage.o /tmp/NFVectorPDF.o \
+            /tmp/NFVectorDisplayList.o /tmp/NFVectorScene.o /tmp/NFInkOutline.o \
             /tmp/NFNativeStrokeModel.o /tmp/NFNativeInkInput.o -lc++ -o /tmp/NFViewport.dylib
       - uses: actions/upload-artifact@v4
         if: always()
@@ -78,6 +82,7 @@ jobs:
           name: Noteful-Vector-Comparison
           path: out/
   simulate:
+    needs: vector
     runs-on: macos-15
     timeout-minutes: 12
     steps:

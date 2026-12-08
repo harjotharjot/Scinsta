@@ -50,12 +50,14 @@ inline bool buildBins(const std::vector<C>&curves,double low,double high,uint32_
  std::vector<std::vector<uint32_t>> rows(n);size_t total=0;
  for(uint32_t i=0;i<curves.size();i++){
   double a=std::min(curves[i].p[0].y,curves[i].p[3].y),b=std::max(curves[i].p[0].y,curves[i].p[3].y);
-  if(!(b>a))continue;if(a<low||b>high)return false;
+  if(!(b>a))continue;
+  if(a<low||b>high)return false;
   // Conservatively include neighbors at bin boundaries to absorb float rounding.
   auto bin=[&](double y){return std::min((int)n-1,std::max(0,(int)std::floor((y-low)/(high-low)*n)));};
   int first=std::max(0,bin(a)-1),last=std::min((int)n-1,bin(b)+1);
   if((size_t)(last-first+1)>maxEntries-total)return false;
-  for(int j=first;j<=last;j++)rows[j].push_back(i);total+=last-first+1;
+  for(int j=first;j<=last;j++)rows[j].push_back(i);
+  total+=last-first+1;
  }
  for(auto&r:rows){out.bins.push_back({(uint32_t)out.indices.size(),(uint32_t)r.size()});out.indices.insert(out.indices.end(),r.begin(),r.end());}
  return true;

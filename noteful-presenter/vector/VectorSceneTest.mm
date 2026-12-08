@@ -146,6 +146,27 @@ static void checkNativeVectorRecording(id<MTLDevice> device,id<MTLCommandQueue> 
     assert(scene);
     for (CGRect camera:{bounds,CGRectMake(21,25,112,84),CGRectMake(64.5,28.5,28,21)})
         checkViewport(scene,queue,texture,@[],camera,NULL,CGAffineTransformIdentity,bounds,recording);
+
+    for (BOOL raster:{NO,YES}) {
+        NFNativeDisplayList *paper=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
+            CGContextSetRGBFillColor(context,.55,.78,.92,1);
+            CGContextAddEllipseInRect(context,CGRectMake(3,6,192,136));
+            CGContextFillPath(context);
+            CGContextSetBlendMode(context,raster?kCGBlendModeScreen:kCGBlendModeNormal);
+            CGContextSetRGBFillColor(context,.88,.32,.75,.65);
+            CGContextAddEllipseInRect(context,CGRectMake(73,21,92,66));
+            CGContextFillPath(context);
+            return YES;
+        }];
+        assert(paper);
+        CGColorRef base=color(1,1,1,1);
+        NFIndependentPage *page=[[NFIndependentPage alloc] initWithDevice:device bounds:bounds
+            paper:base paperRecording:paper ink:imported error:NULL];
+        CGColorRelease(base);
+        assert(page&&page.requiresBackdropRasterization==raster);
+        for (CGRect camera:{bounds,CGRectMake(64.5,28.5,28,21)})
+            checkViewport(page,queue,texture,imported,camera,NULL,CGAffineTransformIdentity,bounds,paper);
+    }
     NFNativeDisplayList *unsupported=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
         CGContextAddEllipseInRect(context,CGRectMake(10,10,120,55));
         CGContextFillPath(context);
@@ -237,13 +258,13 @@ static void checkPlacedPDF(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTL
     for (CGAffineTransform placement:{axisAligned,tilted}) {
         NFIndependentPage *page=[[NFIndependentPage alloc] initWithDevice:device bounds:bounds
             paper:paper PDFPage:pdf pdfToModel:placement ink:ink error:&error];
-        assert(page && page.requiresPDFRasterization==CGAffineTransformEqualToTransform(placement,tilted));
+        assert(page && page.requiresBackdropRasterization==CGAffineTransformEqualToTransform(placement,tilted));
         for (CGRect camera:{CGRectMake(0,0,200,150),CGRectMake(6.2,5.4,161.2,120.9),
                             CGRectMake(34.25,16.875,8,6),CGRectMake(91,48,48,36)}) {
             checkViewport(page,queue,texture,ink,camera,pdf,placement,bounds);
         }
         NFIndependentPage *erased=[page pageByReplacingInk:@[] error:&error];
-        assert(erased && erased.requiresPDFRasterization==page.requiresPDFRasterization);
+        assert(erased && erased.requiresBackdropRasterization==page.requiresBackdropRasterization);
         CGRect camera=CGRectMake(22.5,27,87,65.25);
         checkViewport(erased,queue,texture,@[],camera,pdf,placement,bounds);
         checkViewport(page,queue,texture,ink,camera,pdf,placement,bounds);
@@ -397,7 +418,7 @@ int main(void) {
             NFIndependentPage *combined=[[NFIndependentPage alloc] initWithDevice:device
                 bounds:CGRectMake(0,0,200,150) paper:paper PDFPage:page ink:sample error:&error];
             BOOL needsSystemPDF=[graphicsState isEqualToString:@"G2"];
-            assert(combined && combined.requiresPDFRasterization==needsSystemPDF);
+            assert(combined && combined.requiresBackdropRasterization==needsSystemPDF);
             printf("checking_pdf_with_graphics_state=%s system_pdf=%d\n",graphicsState.UTF8String,needsSystemPDF);
             for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
             CGPDFDocumentRelease(composite);
