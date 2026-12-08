@@ -118,34 +118,69 @@ static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> text
     assert(flat==0&&changed<width*height/50);
 }
 
-static CGPDFDocumentRef makePDF(NSString *content,NSString *attributes=@"") {
+static NSString *streamObject(NSString *attributes,NSString *content) {
+    return [NSString stringWithFormat:@"<< %@ /Length %lu >>\nstream\n%@\nendstream",attributes,
+            (unsigned long)[content lengthOfBytesUsingEncoding:NSUTF8StringEncoding],content];
+}
+
+static CGPDFDocumentRef makePDF(NSString *content,NSString *attributes=@"",
+                                NSString *resources=@"",NSArray<NSString *> *extraObjects=@[]) {
     NSMutableString *pdf=[NSMutableString stringWithString:@"%PDF-1.4\n"];
-    NSArray<NSString *> *objects=@[
+    NSArray<NSString *> *objects=[@[
         @"<< /Type /Catalog /Pages 2 0 R >>",
         @"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         [NSString stringWithFormat:@"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] %@ "
          "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 "
          "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> "
          "/ExtGState << /G1 << /ca 0.56 /CA 0.7 /BM /Multiply >> "
-         "/G2 << /ca 0.56 /BM /Screen >> >> >> /Contents 4 0 R >>",attributes],
-        [NSString stringWithFormat:@"<< /Length %lu >>\nstream\n%@\nendstream",
-         (unsigned long)[content lengthOfBytesUsingEncoding:NSUTF8StringEncoding],content]
-    ];
+         "/G2 << /ca 0.56 /BM /Screen >> >> %@ >> /Contents 4 0 R >>",attributes,resources],
+        streamObject(@"",content)
+    ] arrayByAddingObjectsFromArray:extraObjects];
     NSMutableArray<NSNumber *> *offsets=[NSMutableArray array];
     for (NSUInteger i=0;i<objects.count;i++) {
         [offsets addObject:@(pdf.length)];
         [pdf appendFormat:@"%lu 0 obj\n%@\nendobj\n",(unsigned long)i+1,objects[i]];
     }
     NSUInteger xref=pdf.length;
-    [pdf appendString:@"xref\n0 5\n0000000000 65535 f \n"];
+    [pdf appendFormat:@"xref\n0 %lu\n0000000000 65535 f \n",(unsigned long)objects.count+1];
     for (NSNumber *offset in offsets) [pdf appendFormat:@"%010llu 00000 n \n",offset.unsignedLongLongValue];
-    [pdf appendFormat:@"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%lu\n%%%%EOF\n",(unsigned long)xref];
+    [pdf appendFormat:@"trailer\n<< /Size %lu /Root 1 0 R >>\nstartxref\n%lu\n%%%%EOF\n",
+     (unsigned long)objects.count+1,(unsigned long)xref];
     NSData *data=[pdf dataUsingEncoding:NSUTF8StringEncoding];
     CGDataProviderRef provider=CGDataProviderCreateWithCFData((__bridge CFDataRef)data);
     CGPDFDocumentRef document=CGPDFDocumentCreateWithProvider(provider);
     CGDataProviderRelease(provider);
     assert(document);
     return document;
+}
+
+static void checkNestedForms(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
+    NSString *outer=streamObject(@"/Type /XObject /Subtype /Form /BBox [0 0 60 30] "
+        "/Matrix [1 0 0 1 45 30] /Resources << /XObject << /Nested 6 0 R >> >>",
+        @"-5 -10 85 55 re f /Nested Do 0 0 15 11 re f");
+    NSString *inner=streamObject(@"/Type /XObject /Subtype /Form /BBox [0 0 30 35] "
+        "/Matrix [0 -1 1 0 18 25] /Resources <<>>",@"0.8 0.2 0.4 rg -5 -5 40 32 re f");
+    CGPDFDocumentRef document=makePDF(@"0.19 0.62 0.26 rg q 1 0 0 1 8 11 cm /Outer Do Q 10 18 20 24 re f",
+                                     @"",@"/XObject << /Outer 5 0 R >>",@[outer,inner]);
+    CGPDFPageRef pdf=CGPDFDocumentGetPage(document,1);
+    NSString *failure=nil;
+    NSArray<NFVectorPaint *> *paints=NFReadVectorPDFPage(pdf,NULL,&failure);
+    if (!paints) fprintf(stderr,"PDF form import failed: %s\n",failure.UTF8String);
+    assert(paints.count==4);
+    CGColorRef paper=color(1,1,1,1);
+    NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:paints background:paper error:NULL];
+    CGColorRelease(paper);
+    assert(scene);
+    for (CGRect camera:{CGRectMake(0,0,200,150),CGRectMake(54.25,80.5,52,39),CGRectMake(66,100,16,12)})
+        checkViewport(scene,queue,texture,@[],camera,pdf);
+    CGPDFDocumentRelease(document);
+
+    NSString *cycle=streamObject(@"/Type /XObject /Subtype /Form /BBox [0 0 60 30] "
+        "/Resources << /XObject << /Outer 5 0 R >> >>",@"/Outer Do");
+    document=makePDF(@"/Outer Do",@"",@"/XObject << /Outer 5 0 R >>",@[cycle]);
+    assert(!NFReadVectorPDFPage(CGPDFDocumentGetPage(document,1),NULL,&failure)&&failure.length);
+    CGPDFDocumentRelease(document);
+    printf("checked_nested_pdf_form_clipping_and_resource_scope\n");
 }
 
 static void checkPlacedPDF(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture,
@@ -293,6 +328,7 @@ int main(void) {
         id<MTLTexture> texture=[device newTextureWithDescriptor:desc];
         assert(texture && queue);
         checkThinInk(device,queue,texture);
+        checkNestedForms(device,queue,texture);
         const CGRect cameras[]={
             {{0,0},{200,150}},{{47,37},{64,48}},{{109,86},{17.5,13.125}},
             {{32,20},{161,120.75}},{{56,23},{12,9}},{{31,28},{91,68.25}}

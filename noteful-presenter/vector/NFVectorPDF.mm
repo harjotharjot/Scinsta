@@ -38,6 +38,9 @@ struct GraphicsState {
 struct ImportState {
     GraphicsState state;
     std::vector<GraphicsState> saved;
+    std::vector<CGPDFStreamRef> formStack;
+    CGPDFOperatorTableRef operators=NULL;
+    NSUInteger *formCount=NULL;
     NSMutableArray<NFVectorPaint *> *__strong paints=[NSMutableArray array];
     NSString *__strong error=nil;
     NSMutableDictionary<NSString *,NFVectorPDFFont *> *__strong fonts=[NSMutableDictionary dictionary];
@@ -56,6 +59,15 @@ struct ImportState {
         singleRectangle=CGRectNull;
     }
 };
+
+static bool scanContent(CGPDFContentStreamRef stream,ImportState &state) {
+    if (!stream) return false;
+    CGPDFScannerRef scanner=CGPDFScannerCreate(stream,state.operators,&state);
+    if (!scanner) return false;
+    bool scanned=CGPDFScannerScan(scanner);
+    CGPDFScannerRelease(scanner);
+    return scanned&&!state.error&&!state.pendingClip&&!state.inText&&state.saved.empty();
+}
 
 static bool numbers(CGPDFScannerRef scanner,ImportState &s,CGFloat *values,size_t count) {
     if (s.error) return false;
@@ -261,6 +273,90 @@ static void extendedGraphicsState(CGPDFScannerRef scanner,void *info) {
         }
     }
     s.setError(@"Invalid PDF graphics state resource");
+}
+
+static bool arrayNumbers(CGPDFDictionaryRef dictionary,const char *key,CGFloat *out,size_t count) {
+    CGPDFArrayRef array;
+    if (!CGPDFDictionaryGetArray(dictionary,key,&array)||CGPDFArrayGetCount(array)!=count) return false;
+    for (size_t i=0;i<count;i++) {
+        CGPDFReal value;
+        if (!CGPDFArrayGetNumber(array,i,&value)||!std::isfinite(value)||std::abs(value)>1e8) return false;
+        out[i]=value;
+    }
+    return true;
+}
+
+static void drawForm(CGPDFScannerRef scanner,void *info) {
+    auto &parent=*static_cast<ImportState *>(info);
+    if (parent.error) return;
+    const char *name=NULL;
+    CGPDFContentStreamRef outer=CGPDFScannerGetContentStream(scanner);
+    CGPDFStreamRef form=NULL;
+    if (CGPDFScannerPopName(scanner,&name)) {
+        CGPDFObjectRef resource=CGPDFContentStreamGetResource(outer,"XObject",name);
+        if (resource) CGPDFObjectGetValue(resource,kCGPDFObjectTypeStream,&form);
+    }
+    CGPDFDictionaryRef dictionary=form?CGPDFStreamGetDictionary(form):NULL;
+    const char *subtype=NULL;
+    CGPDFObjectRef property;
+    if (!dictionary||!CGPDFDictionaryGetName(dictionary,"Subtype",&subtype)||strcmp(subtype,"Form")||
+        CGPDFDictionaryGetObject(dictionary,"Group",&property)||
+        CGPDFDictionaryGetObject(dictionary,"Ref",&property)||
+        CGPDFDictionaryGetObject(dictionary,"OC",&property)||parent.inText||parent.pendingClip) {
+        parent.setError(@"PDF external object needs the system PDF renderer");
+        return;
+    }
+    if (parent.formStack.size()>=8||++*parent.formCount>2048||
+        std::find(parent.formStack.begin(),parent.formStack.end(),form)!=parent.formStack.end()) {
+        parent.setError(@"PDF form nesting exceeds the vector importer budget");
+        return;
+    }
+    CGFloat box[4];
+    if (!arrayNumbers(dictionary,"BBox",box,4)||box[2]<=box[0]||box[3]<=box[1]) {
+        parent.setError(@"Invalid PDF form bounds");
+        return;
+    }
+    CGAffineTransform transform=parent.state.transform;
+    if (CGPDFDictionaryGetObject(dictionary,"Matrix",&property)) {
+        CGFloat m[6];
+        if (!arrayNumbers(dictionary,"Matrix",m,6)) {
+            parent.setError(@"Invalid PDF form matrix");
+            return;
+        }
+        transform=CGAffineTransformConcat(CGAffineTransformMake(m[0],m[1],m[2],m[3],m[4],m[5]),transform);
+    }
+    double determinant=transform.a*transform.d-transform.b*transform.c;
+    BOOL rectangular=(fabs(transform.b)<1e-12&&fabs(transform.c)<1e-12)||
+                     (fabs(transform.a)<1e-12&&fabs(transform.d)<1e-12);
+    if (!rectangular||!std::isfinite(determinant)||std::abs(determinant)<1e-12||
+        !std::isfinite(transform.tx)||!std::isfinite(transform.ty)) {
+        parent.setError(@"PDF form clip requires nonrectangular clipping");
+        return;
+    }
+    CGRect bounds=CGRectApplyAffineTransform(CGRectMake(box[0],box[1],box[2]-box[0],box[3]-box[1]),transform);
+    CGRect clip=CGRectIntersection(parent.state.clip,bounds);
+    if (CGRectIsEmpty(clip)) return;
+    CGPDFDictionaryRef resources=NULL;
+    if (CGPDFDictionaryGetObject(dictionary,"Resources",&property)&&
+        !CGPDFObjectGetValue(property,kCGPDFObjectTypeDictionary,&resources)) {
+        parent.setError(@"Invalid PDF form resources");
+        return;
+    }
+    // Form graphics state is inherited, but paints and resources inside
+    // the form must leave the enclosing cursor and graphics state intact.
+    ImportState nested;
+    nested.state=parent.state;
+    nested.state.transform=transform;
+    nested.state.clip=clip;
+    nested.formStack=parent.formStack;
+    nested.formStack.push_back(form);
+    nested.operators=parent.operators;
+    nested.formCount=parent.formCount;
+    nested.paints=parent.paints;
+    CGPDFContentStreamRef stream=CGPDFContentStreamCreateWithStream(form,resources,resources?NULL:outer);
+    bool parsed=scanContent(stream,nested);
+    if (stream) CGPDFContentStreamRelease(stream);
+    if (!parsed) parent.setError(nested.error?:@"Invalid or incomplete PDF form");
 }
 
 static NFVectorPDFFont *loadFont(CGPDFScannerRef scanner,const char *name) {
@@ -498,15 +594,18 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
     CGRect target={CGPointZero,size};
 
     ImportState state;
+    NSUInteger formCount=0;
+    state.formCount=&formCount;
     state.state.clip=target;
     state.state.transform=NFPDFTransformToBounds(page,target);
 
     CGPDFOperatorTableRef table=CGPDFOperatorTableCreate();
     if (!table) return nil;
+    state.operators=table;
     const struct { const char *name; CGPDFOperatorCallback callback; } supported[]={
         {"m",move},{"l",line},{"c",curve},{"v",shorthandCurve<true>},{"y",shorthandCurve<false>},
         {"h",closePath},{"re",rect},{"q",save},{"Q",restore},{"cm",matrix},{"W",clip},{"W*",clip},
-        {"gs",extendedGraphicsState},
+        {"gs",extendedGraphicsState},{"Do",drawForm},
         {"f",finish<true,false,false,false>},{"F",finish<true,false,false,false>},
         {"f*",finish<true,false,true,false>},{"S",finish<false,true,false,false>},
         {"s",finish<false,true,false,true>},{"B",finish<true,true,false,false>},
@@ -521,15 +620,13 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
         {"Tj",showText},{"TJ",showSpacedText},{"'",showNextLine},
     };
     for (auto op:supported) CGPDFOperatorTableSetCallback(table,op.name,op.callback);
-    for (const char *op:{"Do","sh","SC","SCN","sc","scn","cs","CS","k","K","d","BI","ID","EI","BDC","\""})
+    for (const char *op:{"sh","SC","SCN","sc","scn","cs","CS","k","K","d","BI","ID","EI","BDC","\""})
         CGPDFOperatorTableSetCallback(table,op,unsupported);
     CGPDFContentStreamRef stream=CGPDFContentStreamCreateWithPage(page);
-    CGPDFScannerRef scanner=stream?CGPDFScannerCreate(stream,table,&state):NULL;
-    BOOL parsed=scanner&&CGPDFScannerScan(scanner);
-    if (scanner) CGPDFScannerRelease(scanner);
+    bool parsed=scanContent(stream,state);
     if (stream) CGPDFContentStreamRelease(stream);
     CGPDFOperatorTableRelease(table);
-    if (!parsed||state.error||state.pendingClip||state.inText||!state.saved.empty()) {
+    if (!parsed) {
         if (failure) *failure=state.error?:@"Invalid or incomplete PDF drawing stream";
         return nil;
     }
