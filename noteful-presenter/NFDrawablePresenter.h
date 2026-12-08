@@ -14,6 +14,8 @@ typedef NS_ENUM(NSUInteger, NFDrawableResult) {
     NFDrawableDiscarded,
     NFDrawablePartial,
     NFDrawableGPUCompleted,
+    NFDrawableBehindNative,
+    NFDrawableAcquired,
 };
 
 typedef void (^NFDrawableReport)(NFDrawableResult result, uint64_t frame,

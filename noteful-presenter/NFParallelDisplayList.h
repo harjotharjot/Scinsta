@@ -16,7 +16,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic,readonly) size_t width;
 @property(nonatomic,readonly) size_t height;
 @property(nonatomic,readonly) size_t bytesPerRow;
-@property(nonatomic,readonly) const void *pixels;
+// The contiguous CPU-only result is absent on a Metal target.
+@property(nonatomic,readonly,nullable) const void *pixels;
 - (BOOL)renderViewport:(CGRect)viewport;
 - (BOOL)renderViewport:(CGRect)viewport modelYDown:(BOOL)yDown clip:(CGRect)clip;
 // After submitting a blit, keep this target alive and wait for the command

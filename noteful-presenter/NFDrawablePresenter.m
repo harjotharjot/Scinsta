@@ -14,7 +14,7 @@
     CGRect _pageBounds, _latestViewport, _presentedViewport, _presentedCamera;
     NSUInteger _width, _height;
     uint64_t _generation, _sequence, _layerFrame;
-    BOOL _busy;
+    BOOL _busy, _replayAbove;
     CFTimeInterval _retryAfter;
 }
 
@@ -46,6 +46,7 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     _pageBounds=bounds;
     _latestViewport=_presentedViewport=_presentedCamera=CGRectNull;
     _layerFrame=0;
+    _replayAbove=NO;
     _report=[report copy];
     _replayQueue=dispatch_queue_create("noteful.page.replay",
                                       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
@@ -58,7 +59,6 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     _layer.allowsNextDrawableTimeout=YES;
     _layer.presentsWithTransaction=YES;
     _layer.opaque=NO;
-    _layer.hidden=YES;
     CGColorSpaceRef color=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     _layer.colorspace=color;
     if (color) CGColorSpaceRelease(color);
@@ -81,11 +81,11 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     _generation++;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    _layer.hidden=YES;
     [_layer removeFromSuperlayer];
     [CATransaction commit];
     _latestViewport=_presentedViewport=_presentedCamera=CGRectNull;
     _layerFrame=0;
+    _replayAbove=NO;
     _report(NFDrawableHidden,_sequence,CACurrentMediaTime(),0,0);
 }
 
@@ -120,23 +120,25 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
         _layer.frame=renderRect;
         _layer.drawableSize=CGSizeMake(width,height);
         _layer.zPosition=tiles.zPosition;
-        [page insertSublayer:_layer above:tiles];
+        [page insertSublayer:_layer below:tiles];
         [CATransaction commit];
     }
 
     _latestViewport=viewport;
-    if (!_layer.hidden) {
+    if (_replayAbove) {
         CGFloat density;
         CGFloat coverage=NFSharpCoverage(_presentedViewport,_presentedCamera,viewport,
                                        _pageBounds,&density);
         if (coverage<=0) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            _layer.hidden=YES;
+            // A hidden CAMetalLayer can discard a drawable when the
+            // transaction that presents it also tries to unhide it.
+            // Keep it attached behind the native tiles during the handoff.
+            [page insertSublayer:_layer below:tiles];
             [CATransaction commit];
-            _presentedViewport=_presentedCamera=CGRectNull;
-            _layerFrame=0;
-            _report(NFDrawableHidden,_sequence,requested,0,density);
+            _replayAbove=NO;
+            _report(NFDrawableBehindNative,_layerFrame,requested,0,density);
         } else if (coverage<.999) {
             _report(NFDrawablePartial,_layerFrame,requested,coverage,density);
         }
@@ -146,7 +148,7 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
         _report(NFDrawableBusy,_sequence,requested,0,0);
         return;
     }
-    if (requested<_retryAfter || sameCamera(_presentedCamera,viewport,width,height)) return;
+    if (requested<_retryAfter || (_replayAbove&&sameCamera(_presentedCamera,viewport,width,height))) return;
     _busy=YES;
     uint64_t generation=_generation, frame=++_sequence;
     _report(NFDrawableSubmitted,frame,requested,0,(deadline-requested)*1000);
@@ -159,7 +161,9 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
         CFTimeInterval begin=CACurrentMediaTime();
         BOOL rendered=[self->_target renderViewport:renderRect modelYDown:YES clip:self->_pageBounds];
         double renderMs=(CACurrentMediaTime()-begin)*1000;
+        CFTimeInterval acquireStart=CACurrentMediaTime();
         id<CAMetalDrawable> drawable=rendered ? [self->_layer nextDrawable] : nil;
+        double acquireMs=(CACurrentMediaTime()-acquireStart)*1000;
         id<MTLCommandBuffer> buffer=drawable ? [self->_commands commandBuffer] : nil;
         if (!drawable || !buffer || ![self->_target encodeBlitToTexture:drawable.texture commandBuffer:buffer]) {
             dispatch_async(dispatch_get_main_queue(),^{
@@ -189,8 +193,10 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
                 CGRect camera=self->_latestViewport;
                 CGFloat density, previousDensity;
                 CGFloat coverage=NFSharpCoverage(renderRect,viewport,camera,self->_pageBounds,&density);
-                CGFloat previous=NFSharpCoverage(self->_presentedViewport,self->_presentedCamera,
-                                               camera,self->_pageBounds,&previousDensity);
+                CGFloat previous=self->_replayAbove?
+                   NFSharpCoverage(self->_presentedViewport,self->_presentedCamera,
+                                   camera,self->_pageBounds,&previousDensity):0;
+                self->_report(NFDrawableAcquired,frame,requested,0,acquireMs);
                 if (coverage<=0 || (coverage<.999&&coverage<previous)) {
                     self->_report(NFDrawableSuperseded,frame,requested,0,renderMs);
                     return;
@@ -205,8 +211,9 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
                 self->_layer.frame=renderRect;
+                if (!self->_replayAbove) [livePage insertSublayer:self->_layer above:liveTiles];
                 [drawable present];
-                self->_layer.hidden=NO;
+                self->_replayAbove=YES;
                 self->_presentedViewport=renderRect;
                 self->_presentedCamera=viewport;
                 self->_layerFrame=frame;

@@ -132,6 +132,17 @@ int main(void) {
             }
         }
         NSUInteger beforeHide=displayed;
+        CALayer *replay=page.sublayers.lastObject;
+        BOOL above=committed&&replay!=tiles&&
+                   [page.sublayers indexOfObjectIdenticalTo:tiles]<
+                   [page.sublayers indexOfObjectIdenticalTo:replay];
+        [presenter showInPage:page aboveTiles:tiles viewport:CGRectInset(bounds,160,120)
+                    pixelWidth:640 pixelHeight:480 deadline:CACurrentMediaTime()+1.0/60
+                   validContent:^BOOL {return YES;}];
+        BOOL behind=replay.superlayer==page&&!replay.hidden&&
+                    [page.sublayers indexOfObjectIdenticalTo:replay]<
+                    [page.sublayers indexOfObjectIdenticalTo:tiles];
+        printf("replay_above_native=%d anchored_below_native_on_zoom_in=%d\n",above,behind);
         [presenter hide];
         BOOL hidden=page.sublayers.count==1&&page.sublayers.firstObject==tiles;
         printf("submitted=%lu committed=%lu presented=%lu superseded=%lu unavailable=%lu hidden=%d\n",
@@ -139,7 +150,7 @@ int main(void) {
                (unsigned long)unavailable,hidden);
         CFTimeInterval control=displayed?0:controlPresentation(page);
         [window orderOut:nil];
-        if (!hidden || !committed) return 1;
+        if (!hidden || !above || !behind) return 1;
         if (!displayed) return control>0?1:77;
         return displayed>=4&&last>previous ? 0 : 1;
     }

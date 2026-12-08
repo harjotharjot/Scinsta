@@ -40,7 +40,7 @@ static BOOL captureRequested;
 #endif
 static CFTimeInterval epoch;
 static NSInteger initStatus;
-static uint64_t counts[84];
+static uint64_t counts[86];
 static NSString *const eventNames[] = {
  @"unused",@"init_attempt",@"signature_mismatch",@"class_missing",@"metadata_missing",@"initialized",
  @"tick",@"scan",@"found_layer",@"container_missing",@"container_parent",@"dark_mode",
@@ -55,7 +55,7 @@ static NSString *const eventNames[] = {
  @"render_failed",@"no_layers",@"coverage_state",@"private_content_rect_invalid",@"queue_unavailable",@"async_submitted",@"async_busy",@"async_completed",@"async_stale",@"cover_retained",@"revision_changed",@"async_failed",@"mailbox_refresh",@"mailbox_used",@"content_token_missing",@"preview_revision_observed",@"mailbox_cancelled",@"native_list_recorded",
  @"drawable_submitted",@"drawable_busy",@"drawable_unavailable",
  @"drawable_superseded",@"drawable_presented",@"drawable_hidden",
- @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera",@"drawable_committed",@"drawable_discarded",@"drawable_partial",@"drawable_gpu_completed"
+ @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera",@"drawable_committed",@"drawable_discarded",@"drawable_partial",@"drawable_gpu_completed",@"drawable_behind_native",@"drawable_acquired"
 };
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
   if(!NSThread.isMainThread||code>=sizeof(counts)/sizeof(counts[0]))return;
@@ -964,7 +964,7 @@ static __weak UIWindow *hostWindow;
 static UIButton *diagButton;
 static UILabel *diagLabel;
 static NSUInteger startSuccess, startFailure;
-static uint64_t initialCounts[84];
+static uint64_t initialCounts[86];
 @interface NFViewportDiagWindow:UIWindow
 @end
 @implementation NFViewportDiagWindow
@@ -1019,7 +1019,7 @@ static NSString *statusText(void){
   [sender setTitle:@"Exporting..." forState:UIControlStateNormal];
   NSUInteger n=nEvents, lost=dropped;
   NSData *copy=[NSData dataWithBytes:events length:n*sizeof(NFEvent)];
-  uint64_t summary[84];memcpy(summary,counts,sizeof(summary));
+  uint64_t summary[86];memcpy(summary,counts,sizeof(summary));
   NSMutableString *header=[NSMutableString stringWithFormat:@"# NFViewport diagnostic,init_status=%ld,events=%lu,dropped=%lu,successes_during=%lu,failures_during=%lu\n",(long)initStatus,(unsigned long)n,(unsigned long)lost,(unsigned long)(successes-startSuccess),(unsigned long)(failures-startFailure)];
   for(unsigned i=1;i<sizeof(eventNames)/sizeof(eventNames[0]);i++)
     [header appendFormat:@"# %@,total=%llu,during=%llu\n",eventNames[i],(unsigned long long)summary[i],(unsigned long long)(summary[i]-initialCounts[i])];

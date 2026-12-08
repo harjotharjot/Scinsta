@@ -6,6 +6,7 @@
 @property(nonatomic,strong) NFNativeDisplayList *list;
 @property(nonatomic,assign) CGContextRef context;
 @property(nonatomic,strong) NSMutableData *storage;
+@property(nonatomic,strong) id<MTLBuffer> metalStorage;
 @property(nonatomic) size_t bottom, top, rows, contentOffset;
 @end
 
@@ -17,7 +18,7 @@
 
 @implementation NFParallelDisplayList {
     NSMutableData *_storage;
-    id<MTLBuffer> _metalStorage;
+    id<MTLDevice> _device;
     NSArray<NFDisplayBand *> *_bands;
     dispatch_queue_t _workers;
 }
@@ -42,13 +43,8 @@
     _width=width;
     _height=height;
     _bytesPerRow=(width*4+255)&~(size_t)255;
-    if (device) {
-        _metalStorage=[device newBufferWithLength:_bytesPerRow*height
-                                           options:MTLResourceStorageModeShared];
-        if (!_metalStorage.contents) return nil;
-    } else {
-        _storage=[NSMutableData dataWithLength:_bytesPerRow*height];
-    }
+    _device=device;
+    if (!device) _storage=[NSMutableData dataWithLength:_bytesPerRow*height];
     NSMutableArray<NFDisplayBand *> *bands=[NSMutableArray arrayWithCapacity:count];
     NSHashTable<NFNativeDisplayList *> *unique=
         [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
@@ -61,15 +57,23 @@
         size_t top=height*i/count, end=height*(i+1)/count;
         size_t paddedTop=top>margin?top-margin:0;
         size_t paddedEnd=MIN(height,end+margin);
-        NSMutableData *storage=[NSMutableData dataWithLength:_bytesPerRow*(paddedEnd-paddedTop)];
-        CGContextRef context=CGBitmapContextCreate(storage.mutableBytes,width,paddedEnd-paddedTop,
-                                                   8,_bytesPerRow,colorSpace,
-                                                   kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
-        if (!context) break;
         NFDisplayBand *band=[NFDisplayBand new];
+        const size_t byteCount=_bytesPerRow*(paddedEnd-paddedTop);
+        void *pixels;
+        if (device) {
+            band.metalStorage=[device newBufferWithLength:byteCount options:MTLResourceStorageModeShared];
+            pixels=band.metalStorage.contents;
+        } else {
+            band.storage=[NSMutableData dataWithLength:byteCount];
+            pixels=band.storage.mutableBytes;
+        }
+        if (!pixels) break;
+        CGContextRef context=CGBitmapContextCreate(pixels,width,paddedEnd-paddedTop,
+                                                  8,_bytesPerRow,colorSpace,
+                                                  kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+        if (!context) break;
         band.list=list;
         band.context=context;
-        band.storage=storage;
         band.bottom=height-paddedEnd;
         band.top=top;
         band.rows=end-top;
@@ -91,7 +95,7 @@
 }
 
 - (const void *)pixels {
-    return _metalStorage ? _metalStorage.contents : _storage.bytes;
+    return _storage.bytes;
 }
 
 - (BOOL)renderViewport:(CGRect)viewport {
@@ -105,7 +109,7 @@
 
     CGFloat scaleX=_width/viewport.size.width, scaleY=_height/viewport.size.height;
     if (!isfinite(scaleX) || !isfinite(scaleY)) return NO;
-    uint8_t *destination=_metalStorage ? _metalStorage.contents : _storage.mutableBytes;
+    uint8_t *destination=_storage.mutableBytes;
     dispatch_apply(_bands.count,_workers,^(size_t i){
         NFDisplayBand *band=self->_bands[i];
         CGContextRef context=band.context;
@@ -118,28 +122,34 @@
         if (!CGRectIsNull(clip)) CGContextClipToRect(context,clip);
         [band.list drawInContext:context];
         CGContextRestoreGState(context);
-        const uint8_t *bandPixels=band.storage.bytes;
-        memcpy(destination+band.top*self->_bytesPerRow,
-               bandPixels+band.contentOffset,band.rows*self->_bytesPerRow);
+        if (destination) {
+            const uint8_t *bandPixels=band.storage.bytes;
+            memcpy(destination+band.top*self->_bytesPerRow,
+                   bandPixels+band.contentOffset,band.rows*self->_bytesPerRow);
+        }
     });
     return YES;
 }
 
 - (BOOL)encodeBlitToTexture:(id<MTLTexture>)texture
               commandBuffer:(id<MTLCommandBuffer>)commands {
-    if (!_metalStorage || !commands || !texture || texture.framebufferOnly ||
-        texture.device!=_metalStorage.device || commands.device!=_metalStorage.device ||
+    if (!_device || !commands || !texture || texture.framebufferOnly ||
+        texture.device!=_device || commands.device!=_device ||
         texture.sampleCount!=1 || texture.textureType!=MTLTextureType2D ||
         texture.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
         texture.width!=_width || texture.height!=_height) return NO;
 
     id<MTLBlitCommandEncoder> blit=[commands blitCommandEncoder];
     if (!blit) return NO;
-    [blit copyFromBuffer:_metalStorage sourceOffset:0
-       sourceBytesPerRow:_bytesPerRow sourceBytesPerImage:_bytesPerRow*_height
-              sourceSize:MTLSizeMake(_width,_height,1)
-               toTexture:texture destinationSlice:0 destinationLevel:0
-       destinationOrigin:MTLOriginMake(0,0,0)];
+    for (NFDisplayBand *band in _bands) {
+        // The CGContext writes straight to a shared buffer. Blit only
+        // the central rows; the overlap is present solely for antialiasing.
+        [blit copyFromBuffer:band.metalStorage sourceOffset:band.contentOffset
+           sourceBytesPerRow:_bytesPerRow sourceBytesPerImage:_bytesPerRow*band.rows
+                  sourceSize:MTLSizeMake(_width,band.rows,1)
+                   toTexture:texture destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0,band.top,0)];
+    }
     [blit endEncoding];
     return YES;
 }
