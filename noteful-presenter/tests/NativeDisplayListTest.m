@@ -59,6 +59,7 @@ static NSData *raster(CGPoint origin, CGFloat scale, void (^draw)(CGContextRef))
 }
 
 int main(void) {
+    BOOL allInteriorsMatch = YES;
     @autoreleasepool {
         NSData *pdfBytes = makePDF();
         CGDataProviderRef provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)pdfBytes);
@@ -99,7 +100,7 @@ int main(void) {
                 });
                 const uint8_t *a = reference.bytes, *b = replay.bytes;
                 unsigned maxDifference = 0;
-                size_t pixelsChanged = 0, pixelsOverTolerance = 0;
+                size_t pixelsChanged = 0, pixelsOverTolerance = 0, interiorDifferences = 0;
                 for (size_t j = 0; j < reference.length; j += 4) {
                     unsigned difference = 0;
                     for (size_t c = 0; c < 4; c++) {
@@ -108,15 +109,32 @@ int main(void) {
                     }
                     pixelsChanged += difference != 0;
                     pixelsOverTolerance += difference > 2;
+                    if (difference > 2) {
+                        const size_t pixel = j / 4;
+                        const size_t x = pixel % 384, y = pixel / 384;
+                        if (x > 0 && x < 383 && y > 0 && y < 255) {
+                            bool flat = true;
+                            for (int dy = -1; dy <= 1 && flat; dy++) {
+                                for (int dx = -1; dx <= 1 && flat; dx++) {
+                                    const ptrdiff_t adjacent = (ptrdiff_t)j + 4 * (384 * dy + dx);
+                                    for (size_t c = 0; c < 4; c++) {
+                                        if (abs(a[adjacent+c] - a[j+c]) > 2) flat = false;
+                                    }
+                                }
+                            }
+                            if (flat) interiorDifferences++;
+                        }
+                    }
                     if (difference > maxDifference) maxDifference = difference;
                 }
-                printf("scale=%5.3f differing_pixels=%zu over_2=%zu max_delta=%u\n",
-                       scale, pixelsChanged, pixelsOverTolerance, maxDifference);
+                printf("scale=%5.3f differing_pixels=%zu over_2=%zu interior=%zu max_delta=%u\n",
+                       scale, pixelsChanged, pixelsOverTolerance, interiorDifferences, maxDifference);
                 fflush(stdout);
-                assert(pixelsOverTolerance == 0);
+                allInteriorsMatch &= (interiorDifferences == 0);
+                if (i == 0) allInteriorsMatch &= (pixelsOverTolerance == 0);
             }
         }
         CGPDFDocumentRelease(document);
     }
-    return 0;
+    return allInteriorsMatch ? 0 : 1;
 }

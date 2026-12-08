@@ -24,6 +24,7 @@ jobs:
             -framework Foundation -framework CoreGraphics \
             noteful-presenter/NFNativeDisplayList.m noteful-presenter/tests/NativeDisplayListTest.m \
             -o /tmp/nf-display-list-test
+          set -o pipefail
           /tmp/nf-display-list-test | tee out/cg-display-list-test.txt
       - name: Compile the recording for iOS ARM64
         run: |
@@ -31,6 +32,7 @@ jobs:
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -c noteful-presenter/NFNativeDisplayList.m -o /tmp/NFNativeDisplayList.o
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: Noteful-Display-List-ABI
           path: out/
