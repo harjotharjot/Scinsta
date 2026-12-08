@@ -1,4 +1,5 @@
 #import "NFVectorPDF.h"
+#import "NFInkOutline.h"
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
 #include <cassert>
@@ -35,7 +36,15 @@ static NSArray<NFVectorPaint *> *samplePaints(void) {
     CGPathRef top=CGPathCreateWithRect(CGRectMake(91,44,32,21),NULL);
     NFVectorPaint *translucent=paint(top,.76,.19,.25,.85,CGRectNull,NO,NFVectorBlendNormal);
     CGPathRelease(top);
-    return @[pen,highlighter,translucent];
+    const NFInkSample samples[]={{{27,100},2},{{46,85},4},{{70,103},9},{{85,117},7},{{106,96},3}};
+    CGPathRef eraser=CGPathCreateWithEllipseInRect(CGRectMake(67,98,6,11),NULL);
+    CGPathRef inkPath=NFCreateInkOutline(samples,sizeof(samples)/sizeof(*samples),eraser);
+    assert(inkPath && !CGPathContainsPoint(inkPath,NULL,CGPointMake(70,103),false));
+    assert(CGPathContainsPoint(inkPath,NULL,CGPointMake(85,117),false));
+    NFVectorPaint *pressure=paint(inkPath,.16,.54,.23,.89,CGRectNull,NO,NFVectorBlendNormal);
+    CGPathRelease(inkPath);
+    CGPathRelease(eraser);
+    return @[pen,highlighter,translucent,pressure];
 }
 
 static void checkViewport(NFVectorScene *scene,id<MTLCommandQueue> queue,id<MTLTexture> texture,
