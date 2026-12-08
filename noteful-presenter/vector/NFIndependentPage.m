@@ -14,7 +14,8 @@
 @property(nonatomic,readonly) id<MTLDevice> device;
 @property(nonatomic,readonly) NSArray<NFNativeDisplayList *> *recordings;
 - (instancetype)initWithDevice:(id<MTLDevice>)device recordings:(NSArray<NFNativeDisplayList *> *)recordings;
-- (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height;
+- (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height
+                             result:(NFIndependentFrameResult *)result;
 - (void)releaseFrame:(NFPDFFrame *)frame;
 @end
 
@@ -30,7 +31,8 @@
     return self;
 }
 
-- (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height {
+- (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height
+                             result:(NFIndependentFrameResult *)result {
     @synchronized (_frames) {
         for (NFPDFFrame *frame in _frames) {
             if (!frame.inFlight && frame.target.width==width && frame.target.height==height) {
@@ -45,11 +47,17 @@
             return !frame.inFlight;
         }];
         [_frames removeObjectsAtIndexes:outdated];
-        if (_frames.count>=3) return nil;
+        if (_frames.count>=3) {
+            *result=NFIndependentFramePDFSlotsBusy;
+            return nil;
+        }
         NFPDFFrame *frame=[NFPDFFrame new];
         frame.target=[[NFParallelDisplayList alloc] initWithWidth:width height:height
                                                    recordings:_recordings metalDevice:_device];
-        if (!frame.target) return nil;
+        if (!frame.target) {
+            *result=NFIndependentFramePDFTargetAllocationFailed;
+            return nil;
+        }
         frame.inFlight=YES;
         [_frames addObject:frame];
         return frame;
@@ -195,25 +203,36 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
 
 - (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
            commandBuffer:(id<MTLCommandBuffer>)commands {
-    if (!_PDFBackdrop) return [_scene encodeViewport:viewport texture:texture commandBuffer:commands];
-    if (!validBounds(viewport) || !texture || texture.framebufferOnly || texture.device!=_device ||
-        !commands || commands.device!=_device) return NO;
+    return [self prepareViewport:viewport texture:texture commandBuffer:commands]==NFIndependentFrameEncoded;
+}
+
+- (NFIndependentFrameResult)prepareViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
+                               commandBuffer:(id<MTLCommandBuffer>)commands {
+    if (!validBounds(viewport) || !texture || texture.device!=_device || !commands || commands.device!=_device)
+        return NFIndependentFrameInvalidTarget;
+    if (!_PDFBackdrop) return [_scene encodeViewport:viewport texture:texture commandBuffer:commands]?
+        NFIndependentFrameEncoded:NFIndependentFrameInkEncodingFailed;
+    if (texture.framebufferOnly) return NFIndependentFrameInvalidTarget;
     NFPDFBackdrop *backdrop=_PDFBackdrop;
-    NFPDFFrame *pdfFrame=[backdrop acquireFrameForWidth:texture.width height:texture.height];
-    if (!pdfFrame) return NO;
+    NFIndependentFrameResult result=NFIndependentFrameEncoded;
+    NFPDFFrame *pdfFrame=[backdrop acquireFrameForWidth:texture.width height:texture.height result:&result];
+    if (!pdfFrame) return result;
     BOOL rendered;
     @synchronized (backdrop.recordings) {
         rendered=[pdfFrame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
     }
-    BOOL ready=rendered && [pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands] &&
-        [_scene encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:YES];
-    if (!ready) {
+    if (!rendered) result=NFIndependentFramePDFDrawingFailed;
+    else if (![pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands])
+        result=NFIndependentFramePDFTransferFailed;
+    else if (![_scene encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:YES])
+        result=NFIndependentFrameInkEncodingFailed;
+    if (result!=NFIndependentFrameEncoded) {
         [backdrop releaseFrame:pdfFrame];
-        return NO;
+        return result;
     }
     [commands addCompletedHandler:^(__unused id<MTLCommandBuffer> complete) {
         [backdrop releaseFrame:pdfFrame];
     }];
-    return YES;
+    return NFIndependentFrameEncoded;
 }
 @end

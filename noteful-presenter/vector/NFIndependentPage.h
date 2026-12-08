@@ -2,6 +2,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
+    NFIndependentFrameEncoded,
+    NFIndependentFrameInvalidTarget,
+    NFIndependentFramePDFSlotsBusy,
+    NFIndependentFramePDFTargetAllocationFailed,
+    NFIndependentFramePDFDrawingFailed,
+    NFIndependentFramePDFTransferFailed,
+    NFIndependentFrameInkEncodingFailed,
+};
+
 // One immutable document revision, including its paper, PDF and ordered ink.
 // A frame is encoded for one camera; the PDF and ink are submitted together.
 @interface NFIndependentPage : NSObject
@@ -31,6 +41,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)encodeViewport:(CGRect)viewport
                texture:(id<MTLTexture>)texture
          commandBuffer:(id<MTLCommandBuffer>)commands;
+- (NFIndependentFrameResult)prepareViewport:(CGRect)viewport
+                                    texture:(id<MTLTexture>)texture
+                              commandBuffer:(id<MTLCommandBuffer>)commands;
 @end
 
 NS_ASSUME_NONNULL_END

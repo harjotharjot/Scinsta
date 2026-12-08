@@ -19,5 +19,6 @@ typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
     CFTimeInterval cameraTime,CFTimeInterval presentedTime);
 @property(nonatomic,copy,nullable) void (^didCompleteFrame)(BOOL successful);
 @property(nonatomic,copy,nullable) void (^didSkipFrame)(NFVectorFrameSkip reason);
+@property(nonatomic,copy,nullable) void (^didFailEncoding)(NFIndependentFrameResult reason);
 @end
 NS_ASSUME_NONNULL_END

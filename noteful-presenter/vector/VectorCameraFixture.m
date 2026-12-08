@@ -14,6 +14,7 @@
     NSMutableDictionary<NSNumber *,NSNumber *> *_shownByRevision;
     NSUInteger _zeroTimestamps,_completedFrames,_failedCommands,_revisionChanges;
     NSUInteger _skips[NFVectorFrameSkipSupersededRevision+1];
+    NSUInteger _encodingFailures[NFIndependentFrameInkEncodingFailed+1];
     NFIndependentPage *_original,*_edited,*_erased;
     BOOL _staleRevisionRejected;
 }
@@ -126,6 +127,10 @@ static CGPDFDocumentRef fixturePDF(void) {
         NFVectorFixtureApp *s=weakSelf;
         if (s && reason<=NFVectorFrameSkipSupersededRevision) s->_skips[reason]++;
     };
+    _view.didFailEncoding=^(NFIndependentFrameResult reason) {
+        NFVectorFixtureApp *s=weakSelf;
+        if (s && reason<=NFIndependentFrameInkEncodingFailed) s->_encodingFailures[reason]++;
+    };
     _link=[CADisplayLink displayLinkWithTarget:self selector:@selector(moveCamera:)];
     _link.preferredFramesPerSecond=60;
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -142,6 +147,7 @@ static CGPDFDocumentRef fixturePDF(void) {
         _view.didPresentFrame=nil;
         _view.didCompleteFrame=nil;
         _view.didSkipFrame=nil;
+        _view.didFailEncoding=nil;
         [_presentations sortUsingSelector:@selector(compare:)];
         NSTimeInterval span=_presentations.lastObject.doubleValue-_presentations.firstObject.doubleValue;
         NSMutableDictionary *report=[@{@"scene":@YES,@"shown":@(_presentations.count),
@@ -153,7 +159,13 @@ static CGPDFDocumentRef fixturePDF(void) {
               @"skipped":@{@"pdf_busy":@(_skips[NFVectorFrameSkipPDFBusy]),
                             @"drawable_unavailable":@(_skips[NFVectorFrameSkipDrawableUnavailable]),
                             @"encoding_failed":@(_skips[NFVectorFrameSkipEncodingFailed]),
-                            @"superseded_revision":@(_skips[NFVectorFrameSkipSupersededRevision])}} mutableCopy];
+                            @"superseded_revision":@(_skips[NFVectorFrameSkipSupersededRevision])},
+              @"encoding_failures":@{@"invalid_target":@(_encodingFailures[NFIndependentFrameInvalidTarget]),
+                  @"pdf_slots_busy":@(_encodingFailures[NFIndependentFramePDFSlotsBusy]),
+                  @"pdf_target_allocation":@(_encodingFailures[NFIndependentFramePDFTargetAllocationFailed]),
+                  @"pdf_drawing":@(_encodingFailures[NFIndependentFramePDFDrawingFailed]),
+                  @"pdf_transfer":@(_encodingFailures[NFIndependentFramePDFTransferFailed]),
+                  @"ink_encoding":@(_encodingFailures[NFIndependentFrameInkEncodingFailed])}} mutableCopy];
         if (span>0) {
             double maximumGap=0;
             NSUInteger misses=0;

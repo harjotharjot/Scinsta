@@ -104,6 +104,12 @@
     if (skipped) skipped(reason);
 }
 
+- (void)encodingFailed:(NFIndependentFrameResult)result {
+    [self skip:NFVectorFrameSkipEncodingFailed];
+    void (^failed)(NFIndependentFrameResult)=self.didFailEncoding;
+    if (failed) failed(result);
+}
+
 - (void)drawInMTKView:(MTKView *)view {
     NFIndependentPage *page=self.page;
     CGRect camera=self.viewport;
@@ -118,12 +124,14 @@
         return;
     }
     id<MTLCommandBuffer> commands=[_queue commandBuffer];
+    id<MTLTexture> texture=frame.texture;
     uint64_t revision=self.revision;
     CFTimeInterval cameraTime=_cameraTime;
     if (!page.requiresPDFRasterization) {
-        if ([page encodeViewport:camera texture:frame.texture commandBuffer:commands])
+        NFIndependentFrameResult result=[page prepareViewport:camera texture:texture commandBuffer:commands];
+        if (result==NFIndependentFrameEncoded)
             [self submit:commands drawable:frame revision:revision cameraTime:cameraTime];
-        else [self skip:NFVectorFrameSkipEncodingFailed];
+        else [self encodingFailed:result];
         return;
     }
 
@@ -131,11 +139,11 @@
     // prepared frame use the same pose and are submitted as one drawable.
     _preparing=YES;
     dispatch_async(_preparePDF,^{
-        BOOL ready=[page encodeViewport:camera texture:frame.texture commandBuffer:commands];
+        NFIndependentFrameResult result=[page prepareViewport:camera texture:texture commandBuffer:commands];
         dispatch_async(dispatch_get_main_queue(),^{
             self->_preparing=NO;
-            if (!ready) {
-                [self skip:NFVectorFrameSkipEncodingFailed];
+            if (result!=NFIndependentFrameEncoded) {
+                [self encodingFailed:result];
             } else if (self.revision==revision) {
                 [self submit:commands drawable:frame revision:revision cameraTime:cameraTime];
             } else {
