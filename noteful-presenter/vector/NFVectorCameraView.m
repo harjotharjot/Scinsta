@@ -199,7 +199,7 @@
             NFIndependentFrameResult completed=complete.status==MTLCommandBufferStatusCompleted?
                 NFIndependentFrameEncoded:NFIndependentFrameInkEncodingFailed;
             dispatch_async(dispatch_get_main_queue(),^{[self finishPreparing:frame result:completed];});
-        });
+        }];
         [commands commit];
     });
 }
