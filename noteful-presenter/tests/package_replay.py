@@ -7,6 +7,7 @@ import os
 import struct
 import tempfile
 import zipfile
+from copy import copy
 from pathlib import Path
 
 RETENTION_SHA256 = "f8863b514559606e0c05be930c8d98c2a9473e536ecfa272a4ef076b3eabc662"
@@ -66,7 +67,7 @@ def package(source_path, dylib_path, output_path):
             with zipfile.ZipFile(pending, "w") as output:
                 output.comment = source.comment
                 for info in source.infolist():
-                    output.writestr(info, dylib if info.filename == TARGET else source.read(info.filename))
+                    output.writestr(copy(info), dylib if info.filename == TARGET else source.read(info.filename))
             with zipfile.ZipFile(pending) as output:
                 if output.namelist() != names or output.testzip():
                     raise ValueError("Archive integrity check failed")
