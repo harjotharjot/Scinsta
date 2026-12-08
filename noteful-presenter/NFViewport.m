@@ -134,10 +134,6 @@ static id objectField(CALayer *obj,uintptr_t address) {
 static BOOL validRect(CGRect r) {
   return isfinite(r.origin.x)&&isfinite(r.origin.y)&&isfinite(r.size.width)&&isfinite(r.size.height)&&r.size.width>0&&r.size.height>0;
 }
-static BOOL getRect(CALayer *obj,uintptr_t addr,CGRect *out) {
-  void *p=field(obj,addr,sizeof(*out));if(!p)return NO;
-  memcpy(out,p,sizeof(*out));return validRect(*out);
-}
 static BOOL payloadFor(CALayer *obj,DrawPayload *p) {
   void *raw=field(obj,0x101b64ce8,40);
   if(!raw)return reject(24,obj,0,0,0,0);
@@ -369,9 +365,6 @@ static BOOL actualViewport(CALayer *l, CALayer *container, UIWindow *w,CGRect *r
   double maxy=ceil(CGRectGetMaxY(rect)**sy)/ *sy;
   *r=CGRectIntersection(content,CGRectMake(minx,miny,maxx-minx,maxy-miny));
   if(!validRect(*r))return reject(21,l,0,0,0,0);return YES;
-}
-static BOOL sameRect(CGRect a,CGRect b,CGFloat sx,CGFloat sy) {
-  return validRect(a)&&validRect(b)&&fabs(a.origin.x-b.origin.x)*sx<0.25&&fabs(a.origin.y-b.origin.y)*sy<0.25&&fabs(a.size.width-b.size.width)*sx<0.25&&fabs(a.size.height-b.size.height)*sy<0.25;
 }
 static BOOL nativeCoverage(CALayer *container,CALayer *cover,CGRect wanted,CGFloat sx,CGFloat sy) {
   NSMutableArray<NSValue *> *uncovered=[NSMutableArray arrayWithObject:[NSValue valueWithCGRect:wanted]];

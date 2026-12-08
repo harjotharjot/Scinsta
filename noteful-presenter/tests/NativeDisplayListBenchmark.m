@@ -36,9 +36,10 @@ int main(void) {
         const NSUInteger sceneSizes[] = {500, 2500, 10000};
         const CGFloat scales[] = {2.5, 7.25, 3.1, 20, 4.1, 40, 9.4, 16.8};
         for (size_t scene = 0; scene < sizeof(sceneSizes) / sizeof(sceneSizes[0]); ++scene) {
+            const NSUInteger strokeCount = sceneSizes[scene];
             CFTimeInterval start = CACurrentMediaTime();
             NFNativeDisplayList *list = [NFNativeDisplayList recordBounds:page draw:^BOOL(CGContextRef recording) {
-                drawInk(recording, sceneSizes[scene]);
+                drawInk(recording, strokeCount);
                 return YES;
             }];
             double recordMs = (CACurrentMediaTime() - start) * 1000;
