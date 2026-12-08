@@ -94,10 +94,7 @@ int main(void) {
             assert(entries == list.entryCount);
             NSMutableArray<NFNativeDisplayList *> *replicas=[NSMutableArray arrayWithObject:list];
             for (NSUInteger band=1;band<4;band++) {
-                NFNativeDisplayList *copy=[NFNativeDisplayList recordBounds:page draw:^BOOL(CGContextRef context) {
-                    drawPage(context,pdf,erased!=0);
-                    return YES;
-                }];
+                NFNativeDisplayList *copy=[list independentCopy];
                 assert(copy);
                 [replicas addObject:copy];
             }

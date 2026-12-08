@@ -8,6 +8,10 @@ NS_ASSUME_NONNULL_BEGIN
 @interface NFNativeDisplayList : NSObject
 + (nullable instancetype)recordBounds:(CGRect)bounds
                                  draw:(BOOL (^)(CGContextRef context))draw;
++ (nullable instancetype)recordBounds:(CGRect)bounds
+                        clipRecording:(BOOL)clipRecording
+                                 draw:(BOOL (^)(CGContextRef context))draw;
+- (nullable NFNativeDisplayList *)independentCopy;
 @property(nonatomic,readonly) size_t entryCount;
 - (void)drawInContext:(CGContextRef)context;
 - (void)enumerateEntries:(void (^)(const void *entry, bool *stop))visitor;

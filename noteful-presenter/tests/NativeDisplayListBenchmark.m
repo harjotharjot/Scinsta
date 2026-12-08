@@ -43,6 +43,14 @@ int main(void) {
                 return YES;
             }];
             double recordMs = (CACurrentMediaTime() - start) * 1000;
+            CGRect region=CGRectMake(192,256,192,256);
+            NFNativeDisplayList *clipped=[NFNativeDisplayList recordBounds:region clipRecording:YES
+                                                                     draw:^BOOL(CGContextRef recording) {
+                drawInk(recording,strokeCount);
+                return YES;
+            }];
+            printf("full_entries=%zu quarter_width_quarter_height_entries=%zu\n",
+                   list.entryCount,clipped.entryCount);
             if (!list.entryCount) {
                 CGContextRelease(context);
                 return 1;
@@ -50,10 +58,7 @@ int main(void) {
 
             NSMutableArray<NFNativeDisplayList *> *replicas=[NSMutableArray arrayWithObject:list];
             for (NSUInteger band=1;band<4;band++) {
-                NFNativeDisplayList *copy=[NFNativeDisplayList recordBounds:page draw:^BOOL(CGContextRef recording) {
-                    drawInk(recording,strokeCount);
-                    return YES;
-                }];
+                NFNativeDisplayList *copy=[list independentCopy];
                 if (!copy) return 1;
                 [replicas addObject:copy];
             }

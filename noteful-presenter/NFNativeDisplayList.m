@@ -7,6 +7,8 @@ typedef struct CGDisplayList *NFDisplayListRef;
 typedef struct {
     NFDisplayListRef (*create)(CFDictionaryRef, CGRect);
     CGContextRef (*makeContext)(NFDisplayListRef);
+    NFDisplayListRef (*copy)(NFDisplayListRef);
+    CFStringRef clipKey;
     void (*draw)(NFDisplayListRef, CGContextRef);
     void (*release)(NFDisplayListRef);
     size_t (*count)(NFDisplayListRef);
@@ -23,6 +25,9 @@ static NFDisplayListAPI displayListAPI(void) {
         if (!framework) return;
         api.create = dlsym(framework, "CGDisplayListCreateWithRect");
         api.makeContext = dlsym(framework, "CGDisplayListContextCreate");
+        api.copy = dlsym(framework, "CGDisplayListCreateCopy");
+        const CFStringRef *key = dlsym(framework, "kCGDisplayListClipRecordingToFrameKey");
+        if (key) api.clipKey = *key;
         api.draw = dlsym(framework, "CGDisplayListDrawInContext");
         api.release = dlsym(framework, "CGDisplayListRelease");
         api.count = dlsym(framework, "CGDisplayListGetNumberOfEntries");
@@ -37,6 +42,11 @@ static NFDisplayListAPI displayListAPI(void) {
 }
 
 + (instancetype)recordBounds:(CGRect)bounds draw:(BOOL (^)(CGContextRef))draw {
+    return [self recordBounds:bounds clipRecording:NO draw:draw];
+}
+
++ (instancetype)recordBounds:(CGRect)bounds clipRecording:(BOOL)clipRecording
+                        draw:(BOOL (^)(CGContextRef))draw {
     if (!draw || !isfinite(bounds.origin.x) || !isfinite(bounds.origin.y) ||
         !isfinite(bounds.size.width) || !isfinite(bounds.size.height) ||
         bounds.size.width <= 0 || bounds.size.height <= 0) return nil;
@@ -45,7 +55,9 @@ static NFDisplayListAPI displayListAPI(void) {
     if (!api.create || !api.makeContext || !api.draw || !api.release ||
         !api.count || !api.enumerate) return nil;
 
-    NFDisplayListRef list = api.create(NULL, bounds);
+    if (clipRecording && !api.clipKey) return nil;
+    NSDictionary *options = clipRecording ? @{(__bridge NSString *)api.clipKey: @YES} : nil;
+    NFDisplayListRef list = api.create((__bridge CFDictionaryRef)options, bounds);
     if (!list) return nil;
     BOOL recorded = NO;
     CGContextRef context = api.makeContext(list);
@@ -74,6 +86,21 @@ static NFDisplayListAPI displayListAPI(void) {
     }
     result->_list = list;
     result->_entryCount = count;
+    return result;
+}
+
+- (NFNativeDisplayList *)independentCopy {
+    NFDisplayListAPI api=displayListAPI();
+    if (!_list || !api.copy) return nil;
+    NFDisplayListRef copy=api.copy(_list);
+    if (!copy) return nil;
+    NFNativeDisplayList *result=[NFNativeDisplayList new];
+    if (!result) {
+        api.release(copy);
+        return nil;
+    }
+    result->_list=copy;
+    result->_entryCount=api.count(copy);
     return result;
 }
 
