@@ -307,34 +307,6 @@ static void checkThinInk(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTe
     printf("checked_subpixel_ink_coverage_during_camera_translation\n");
 }
 
-static void checkPreparedPDFLease(NFIndependentPage *page,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
-    CGRect camera=CGRectMake(0,0,200,150);
-    NFIndependentFrameResult status;
-    NFPreparedPDFFrame *leases[4];
-    for (NFPreparedPDFFrame *__strong &lease:leases) {
-        @autoreleasepool {
-            lease=[page rasterizePDFViewport:camera width:texture.width height:texture.height result:&status];
-            assert(lease&&status==NFIndependentFrameEncoded);
-        }
-    }
-    assert(![page rasterizePDFViewport:camera width:texture.width height:texture.height result:&status]&&
-           status==NFIndependentFramePDFSlotsBusy);
-    leases[0]=nil;
-    NFPreparedPDFFrame *replacement=[page rasterizePDFViewport:camera width:texture.width
-                                                     height:texture.height result:&status];
-    assert(replacement&&status==NFIndependentFrameEncoded);
-    NFIndependentPage *newRevision=[page pageByReplacingInk:@[] error:NULL];
-    assert(newRevision);
-    id<MTLCommandBuffer> commands=[queue commandBuffer];
-    assert([newRevision encodePreparedPDF:replacement texture:texture commandBuffer:commands]==NFIndependentFrameInvalidTarget);
-    assert([page encodePreparedPDF:replacement texture:texture commandBuffer:commands]==NFIndependentFrameEncoded);
-    assert([page encodePreparedPDF:replacement texture:texture commandBuffer:commands]==NFIndependentFrameInvalidTarget);
-    [commands commit];
-    [commands waitUntilCompleted];
-    assert(commands.status==MTLCommandBufferStatusCompleted);
-    printf("checked_pdf_lease_release_and_revision_binding\n");
-}
-
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
@@ -386,7 +358,6 @@ int main(void) {
             BOOL needsSystemPDF=[graphicsState isEqualToString:@"G2"];
             assert(combined && combined.requiresPDFRasterization==needsSystemPDF);
             printf("checking_pdf_with_graphics_state=%s system_pdf=%d\n",graphicsState.UTF8String,needsSystemPDF);
-            if (needsSystemPDF) checkPreparedPDFLease(combined,queue,texture);
             for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
             CGPDFDocumentRelease(composite);
         }
