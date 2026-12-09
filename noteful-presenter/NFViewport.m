@@ -1084,6 +1084,18 @@ static UIButton *diagButton;
 static UILabel *diagLabel;
 static NSUInteger startSuccess, startFailure;
 static uint64_t initialCounts[NF_EVENT_COUNT];
+#if NF_ENABLE_INDEPENDENT_COMPARE
+static void armNativeProducerCheck(CFTimeInterval session,BOOL requireObjectOnTop) {
+  BOOL armed=initStatus==5&&NFRequestNativeTileComparison(requireObjectOnTop,
+      ^(CGImageRef image,NFNativeTileProgram *program,BOOL exact,BOOL hasOnTop) {
+        if (!capturing||epoch!=session) return;
+        double pixels=image?(double)CGImageGetWidth(image)*CGImageGetHeight(image):0;
+        ev(89,nil,pixels,exact,hasOnTop,program.commands.entryCount);
+        if (!hasOnTop&&!requireObjectOnTop) armNativeProducerCheck(session,YES);
+      });
+  ev(88,nil,armed,requireObjectOnTop,0,0);
+}
+#endif
 @interface NFViewportDiagWindow:UIWindow
 @end
 @implementation NFViewportDiagWindow
@@ -1130,14 +1142,7 @@ static NSString *statusText(void){
 #endif
     ev(48,nil,initStatus,states.count,successes,failures);
 #if NF_ENABLE_INDEPENDENT_COMPARE
-    CFTimeInterval session=epoch;
-    BOOL armed=initStatus==5&&NFRequestNativeTileComparison(^(CGImageRef image,NFNativeTileProgram *program,
-                                                             BOOL exact,BOOL hasOnTop) {
-      if (!capturing||epoch!=session) return;
-      double pixels=image?(double)CGImageGetWidth(image)*CGImageGetHeight(image):0;
-      ev(89,nil,pixels,exact,hasOnTop,program.commands.entryCount);
-    });
-    ev(88,nil,armed,0,0,0);
+    armNativeProducerCheck(epoch,NO);
 #endif
     [sender setTitle:@"Stop + export" forState:UIControlStateNormal];
     return;

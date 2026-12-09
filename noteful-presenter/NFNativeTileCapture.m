@@ -12,6 +12,7 @@ static NFTileImageImplementation nativeImage;
 static NFContextGetter nativeContext;
 static os_unfair_lock captureLock=OS_UNFAIR_LOCK_INIT;
 static NFNativeTileCaptureResult pendingComparison;
+static BOOL pendingRequiresObjectOnTop;
 static uintptr_t appSlide;
 
 typedef struct {
@@ -44,11 +45,11 @@ static BOOL nativeTileAction(NFTileImageActions action,BOOL *includesObjectOnTop
     const void *args=(const void *)fieldAt(renderer,0x58);
     if (!args) return NO;
     const uint8_t *descriptor=(const uint8_t *)fieldAt(args,0x18);
-    // Partial update recipes may consume native pixels already in the
-    // destination. The second invocation would have different inputs.
-    if (!descriptor || descriptor[1] || !descriptor[3]) return NO;
+    // The producer takes its partial-update branch only when both the
+    // previous image and the descriptor's partial-update flag are present.
+    if (!descriptor || (descriptor[1] && fieldAt(args,0x10))) return NO;
     *includesObjectOnTop=fieldAt(descriptor,0x20)!=0;
-    return YES;
+    return descriptor[3] || *includesObjectOnTop;
 }
 
 static UIImage *tileImage(UIGraphicsImageRenderer *self,SEL selector,NFTileImageActions action) {
@@ -58,7 +59,8 @@ static UIImage *tileImage(UIGraphicsImageRenderer *self,SEL selector,NFTileImage
     }
     NFNativeTileCaptureResult comparison=pendingComparison;
     BOOL includesObjectOnTop=NO;
-    if (comparison && nativeTileAction(action,&includesObjectOnTop)) pendingComparison=nil;
+    if (comparison && nativeTileAction(action,&includesObjectOnTop) &&
+        (!pendingRequiresObjectOnTop || includesObjectOnTop)) pendingComparison=nil;
     else comparison=nil;
     os_unfair_lock_unlock(&captureLock);
     if (!comparison) return nativeImage(self,selector,action);
@@ -93,7 +95,7 @@ static BOOL installCapture(void) {
     const struct { uintptr_t address; uint32_t word; } signatures[]={
         {0x100a449c8,0x94256aae},{0x1001de984,0xd100c3ff},
         {0x10001d4e8,0xa9410a81},{0x100a453b0,0xfd400a80},
-        {0x100a4169c,0xa9410e82},{0x100a4146c,0xf94012f8},
+        {0x100a4169c,0xa9410e82},{0x100a412a8,0x394006e8},{0x100a4146c,0xf94012f8},
     };
     for (size_t i=0;i<sizeof(signatures)/sizeof(*signatures);i++) {
         const uint32_t *word=(const uint32_t *)(signatures[i].address+appSlide);
@@ -110,7 +112,7 @@ static BOOL installCapture(void) {
     return YES;
 }
 
-BOOL NFRequestNativeTileComparison(NFNativeTileCaptureResult result) {
+BOOL NFRequestNativeTileComparison(BOOL requireObjectOnTop,NFNativeTileCaptureResult result) {
     if (!result || !NSThread.isMainThread) return NO;
     static dispatch_once_t once;
     static BOOL installed;
@@ -118,7 +120,10 @@ BOOL NFRequestNativeTileComparison(NFNativeTileCaptureResult result) {
     if (!installed) return NO;
     os_unfair_lock_lock(&captureLock);
     BOOL free=pendingComparison==nil;
-    if (free) pendingComparison=[result copy];
+    if (free) {
+        pendingComparison=[result copy];
+        pendingRequiresObjectOnTop=requireObjectOnTop;
+    }
     os_unfair_lock_unlock(&captureLock);
     return free;
 }

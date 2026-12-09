@@ -47,6 +47,12 @@ executable as well.
   preceding pass. The descriptor fields in Swift metadata include
   `drawWithRenderer` and `objectDrawOnTop`. The mangled field type of
   `objectDrawOnTop` resolves to an optional `Drawable` protocol value.
+- Swift metadata identifies a separate `NewObjectOnTileRenderOperation` with
+  `object` and `descriptor` fields. Two callers in the editor allocate it
+  through the metadata accessor at `0x100a40954`, then call the same
+  initializer at `0x1008dcb58`. They place the object and its witness in
+  the operation separately from the descriptor. The editor can therefore
+  submit an operation-specific object independently of the page snapshot.
 - The replay adapter calls the `PageDrawable` witness at `0x100a42388`
   for both flags. It receives a page and its snapshots. It has no operation
   descriptor and cannot receive the extra drawable at the call above.
@@ -69,11 +75,11 @@ the ordered blend operations or the content for non-stroke objects.
 The UIKit call at `0x100a449c8` is `imageWithActions:`. Its block forwards to
 the tile factory's drawing-context constructor before running the native
 callback. The foreground action at `0x100a4169c` supplies the inputs to the
-stock tile routine. The new opt-in capture matches the return address and
-the block's forwarding functions before reading the descriptor. It skips
-partial updates, which can refer to existing destination pixels. The app
-would still return its own native image. A separate recording is compared
-to the complete image in the same RGB space.
+stock tile routine. The opt-in capture matches the return address and the
+block's forwarding functions before reading the descriptor. It skips the
+partial-update branch when both the existing image and the descriptor flag
+are present. The app returns its own native image. A separate recording is
+compared to the complete image in the same RGB space.
 
 Executing `0x100a4124c` from both the V4 and Retention executables in an ARM64
 emulator verified all four combinations of `drawWithRenderer` and the optional
@@ -86,4 +92,9 @@ The production adapter is compiled as an opt-in experiment. Its hosted tile
 fixture draws native-format opaque and transparent bitmaps including a PDF,
 erased ink, multiply blending, and a translucent object drawn on top. Exact
 matching must detect a missing on-top object before using a recording beyond
-its production pixel grid. The adapter does not enable a new visible renderer.
+its production pixel grid. The V4 comparison build records whether the
+producer probe armed. For the next eligible tile it reports the reference
+pixel count, exact match flag, presence of the separate on-top object and
+number of recorded operations. When the first tile has no on-top object,
+it waits for a second full operation that includes one. The native tile
+continues to supply the visible pixels.
