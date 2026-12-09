@@ -25,13 +25,12 @@ enum PresentationStage {
     static func livePageFrame(pageSize: CGSize, viewport: CGRect, in bounds: CGSize) -> CGRect {
         guard pageSize.width > 0, pageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
         let v = validLiveViewport(viewport)
-        // Fit the iPad's camera into the full HDMI field of view, rather than
-        // fitting a separate subview. Any additional area shows the page
-        // itself where it exists, and pure white outside the sheet.
-        let scale = min(bounds.width / (pageSize.width * v.width), bounds.height / (pageSize.height * v.height))
+        // Match horizontal viewport edges and top edge; crop excess bottom.
+        // Keep off-page margins white and never distort the page.
+        let scale = bounds.width / (pageSize.width * v.width)
         let size = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
-        return CGRect(x: bounds.width/2 - v.midX * size.width,
-                      y: bounds.height/2 - v.midY * size.height, width: size.width, height: size.height)
+        return CGRect(x: -v.minX * size.width, y: -v.minY * size.height,
+                      width: size.width, height: size.height)
     }
 
     private static func validLiveViewport(_ viewport: CGRect) -> CGRect {
@@ -429,9 +428,7 @@ final class PresentationStageController: UIViewController {
         let w = min(b.width, b.height*16/9), h = w*9/16
         let stage = CGRect(x: b.midX-w/2, y: b.midY-h/2, width: w, height: h)
         if live {
-            // Render across the entire 16:9 stage. Maintain the iPad's
-            // camera center and uniform scale; expand the field of view on
-            // the extra axis instead of drawing a narrower inset camera.
+            // Full 16:9 stage, top and side aligned with the iPad camera.
             if liveView.frame != stage { liveView.frame = stage }
             if liveView.viewport != viewport && draftStroke == nil { vectorWet.path = nil }
             liveView.viewport = viewport
