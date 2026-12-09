@@ -55,17 +55,42 @@ final class ExternalDisplay {
     @ObservationIgnored private var window: UIWindow?
     @ObservationIgnored private var stage: PresentationStageController?
     @ObservationIgnored private weak var presenter: AnyObject?
+    @ObservationIgnored private var screenObservers: [NSObjectProtocol] = []
+
+    private init() {
+        let center = NotificationCenter.default
+        for name in [UIScreen.didConnectNotification, UIScreen.didDisconnectNotification] {
+            screenObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshConnections() }
+            })
+        }
+    }
+
+    private func refreshConnections() {
+        let available = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.filter {
+            $0.session.role == .windowExternalDisplayNonInteractive ||
+            $0.session.role.rawValue == "UIWindowSceneSessionRoleExternalDisplay"
+        }
+        for scene in available where !scenes.contains(scene) { scenes.append(scene) }
+        scenes.removeAll { !available.contains($0) && $0.activationState == .unattached }
+        let external = UIScreen.screens.filter { $0 !== UIScreen.main }
+        isConnected = !scenes.isEmpty || !external.isEmpty
+        if let window, window.windowScene == nil, !scenes.isEmpty { close() }
+        if window != nil, !isConnected { close() }
+        if presenter != nil { open() }
+    }
 
     func connect(_ scene: UIWindowScene) {
         guard !scenes.contains(scene) else { return }
         scenes.append(scene)
         isConnected = true
+        if window?.windowScene == nil, window != nil { close() }
         if presenter != nil { open() }
     }
 
     func disconnect(_ scene: UIScene) {
         scenes.removeAll { $0 === scene }
-        isConnected = !scenes.isEmpty
+        isConnected = !scenes.isEmpty || UIScreen.screens.contains { $0 !== UIScreen.main }
         if window?.windowScene === scene || window?.windowScene == nil {
             close()
             if presenter != nil { open() }
@@ -74,14 +99,16 @@ final class ExternalDisplay {
 
     /// The pixels the page is rendered for, or nil when there is no second screen to show it on.
     func pixelSize(for presenter: AnyObject) -> CGSize? {
-        guard presenter === self.presenter, let stage, let scene = window?.windowScene else { return nil }
-        let scale = scene.screen.scale
-        return CGSize(width: stage.view.bounds.width * scale, height: stage.view.bounds.height * scale)
+        guard presenter === self.presenter, let window, let stage else { return nil }
+        let screen = window.windowScene?.screen ?? window.screen
+        let size = stage.view.bounds.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        return CGSize(width: size.width * screen.scale, height: size.height * screen.scale)
     }
 
     func begin(for presenter: AnyObject) {
         self.presenter = presenter
-        open()
+        refreshConnections()
     }
 
     func end(for presenter: AnyObject) {
@@ -121,11 +148,13 @@ final class ExternalDisplay {
         let window: UIWindow
         if let scene = scenes.first {
             let screen = scene.screen
-            if let mode = screen.availableModes.first(where: { $0.size == CGSize(width: 1920, height: 1080) }), screen.currentMode != mode {
-                screen.currentMode = mode
-            }
-            screen.overscanCompensation = .none
+            configure(screen)
             window = UIWindow(windowScene: scene)
+            window.frame = scene.coordinateSpace.bounds
+        } else if let screen = UIScreen.screens.first(where: { $0 !== UIScreen.main }) {
+            configure(screen)
+            window = UIWindow(frame: screen.bounds)
+            window.screen = screen
         } else {
             #if DEBUG
             guard let inset = SecondScreenInset.window() else { return }
@@ -135,11 +164,22 @@ final class ExternalDisplay {
             #endif
         }
         window.rootViewController = stage
-        window.isHidden = false
+        stage.loadViewIfNeeded()
+        stage.view.frame = window.bounds
         self.window = window
         self.stage = stage
+        window.isHidden = false
+        window.layoutIfNeeded()
+        stage.view.layoutIfNeeded()
         isShowing = true
         NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil)
+    }
+
+    private func configure(_ screen: UIScreen) {
+        if let mode = screen.availableModes.first(where: { $0.size == CGSize(width: 1920, height: 1080) }), screen.currentMode != mode {
+            screen.currentMode = mode
+        }
+        screen.overscanCompensation = .none
     }
 
     private func close() {

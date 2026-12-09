@@ -485,3 +485,168 @@ edit("OwlLunaTests/InkLassoTests.swift", [
 ('XCTAssertEqual(InkLasso.strokes(in: drawing, inside: half), [], "a stroke only partly inside is left out")',
  'XCTAssertEqual(InkLasso.strokes(in: drawing, inside: half), [0, 1], "partially enclosed strokes are selected")')
 ])
+
+# Anchor each ordinary sheet's PencilKit canvas at its native page origin.
+# Do not move its internal viewport when the parent scrolls or zooms.
+edit("OwlLuna/Canvas/PageStack.swift", [
+('''        let s = bakedScale
+        let full = slot.bounds''',
+ '''        let s = bakedScale
+        if !slot.page.isBoard, s.isFinite, s > 0 {
+            canvas.placeFixedPage(size: slot.page.size, displayScale: s)
+            return
+        }
+        let full = slot.bounds'''),
+('''        let before = effectiveScale
+        let offset = scrollView.contentOffset
+        let inset = scrollView.contentInset
+        catchUpWithWidth()
+        bake(zoom: before / fitScale)
+        let ratio = bakedScale / before
+        scrollView.contentOffset = clamped(CGPoint(x: (offset.x + inset.left) * ratio - scrollView.contentInset.left,
+                                                   y: (offset.y + inset.top) * ratio - scrollView.contentInset.top))
+        updateWindow(force: true)
+        trackInkDrag()''',
+ '''        DispatchQueue.main.async { [weak self, weak scrollView] in
+            guard let self, let scrollView, scrollView === self.scrollView,
+                  !isPinching, !scrollView.isZooming, !isBaking,
+                  abs(scrollView.zoomScale - 1) >= 0.0001 else { return }
+            let before = effectiveScale
+            let offset = scrollView.contentOffset
+            let inset = scrollView.contentInset
+            catchUpWithWidth()
+            bake(zoom: before / fitScale)
+            let ratio = bakedScale / before
+            scrollView.contentOffset = clamped(CGPoint(x: (offset.x + inset.left) * ratio - scrollView.contentInset.left,
+                                                       y: (offset.y + inset.top) * ratio - scrollView.contentInset.top))
+            updateWindow(force: true)
+            trackInkDrag()
+        }''')
+])
+
+edit("OwlLuna/Canvas/PageStackViews.swift", [
+('    private let holdGuard = LoneFingerHoldGuard()',
+ '''    private let holdGuard = LoneFingerHoldGuard()
+    private var fixedPage = false
+    private var correctingPageOffset = false'''),
+('''        if guardedHolds == 0 { guardedHolds = holdGuard.guardHolds(in: self) }''',
+ '''        guardedHolds = holdGuard.guardHolds(in: self)
+        disableNativeInkMenus(in: self)
+        if fixedPage, contentOffset != .zero, !correctingPageOffset {
+            correctingPageOffset = true
+            setContentOffset(.zero, animated: false)
+            correctingPageOffset = false
+        }'''),
+('''    /// The stack scrolls, never the canvas. PencilKit turns the canvas's own pan back on after it drags a selection.''',
+ '''    private func disableNativeInkMenus(in view: UIView) {
+        for interaction in view.interactions {
+            if let menu = interaction as? UIEditMenuInteraction {
+                menu.dismissMenu()
+                view.removeInteraction(menu)
+            }
+        }
+        for gesture in view.gestureRecognizers ?? [] {
+            guard gesture !== drawingGestureRecognizer, let name = gesture.name?.lowercased(),
+                  name.contains("pencilkit") else { continue }
+            if name.contains("select") || name.contains("insertspace") || name.contains("knobbrush") {
+                gesture.isEnabled = false
+            }
+        }
+        for child in view.subviews { disableNativeInkMenus(in: child) }
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        let name = NSStringFromSelector(action).lowercased()
+        if name.contains("selectall") || name.contains("insertspace") || name == "select:" { return false }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    func placeFixedPage(size: CGSize, displayScale: CGFloat) {
+        let native = CGRect(origin: .zero, size: size)
+        for canvas in both {
+            if !canvas.fixedPage || canvas.bounds.size != size {
+                canvas.fixedPage = true
+                canvas.transform = .identity
+                canvas.minimumZoomScale = min(canvas.minimumZoomScale, 1)
+                canvas.maximumZoomScale = max(canvas.maximumZoomScale, 1)
+                canvas.zoomScale = 1
+                canvas.minimumZoomScale = 1
+                canvas.maximumZoomScale = 1
+                canvas.bounds = native
+                canvas.contentSize = size
+                canvas.setContentOffset(.zero, animated: false)
+            }
+            canvas.isScrollEnabled = false
+            canvas.panGestureRecognizer.isEnabled = false
+            canvas.pinchGestureRecognizer?.isEnabled = false
+            let scale = CGAffineTransform(scaleX: displayScale, y: displayScale)
+            let center = CGPoint(x: size.width * displayScale / 2, y: size.height * displayScale / 2)
+            UIView.performWithoutAnimation {
+                if canvas.transform != scale { canvas.transform = scale }
+                if canvas.center != center { canvas.center = center }
+                if canvas.contentOffset != .zero { canvas.setContentOffset(.zero, animated: false) }
+            }
+        }
+        if let wash {
+            let scale = CGAffineTransform(scaleX: displayScale, y: displayScale)
+            if wash.bounds.size != size {
+                wash.transform = .identity
+                wash.place(frame: native, offset: .zero, scale: 1)
+            }
+            wash.transform = scale
+            wash.center = CGPoint(x: size.width * displayScale / 2, y: size.height * displayScale / 2)
+        }
+    }
+
+    /// The stack scrolls, never the canvas. PencilKit turns the canvas's own pan back on after it drags a selection.'''),
+('''        for canvas in both {
+            let (frame, offset) = canvas.window''',
+ '''        for canvas in both {
+            if canvas.fixedPage {
+                canvas.fixedPage = false
+                canvas.transform = .identity
+            }
+            let (frame, offset) = canvas.window'''),
+('''        wash?.place(frame: frame, offset: offset, scale: scale)''',
+ '''        wash?.transform = .identity
+        wash?.place(frame: frame, offset: offset, scale: scale)'''),
+('''        made.place(frame: ground.frame, offset: ground.contentOffset, scale: ground.zoomScale)''',
+ '''        if ground.fixedPage {
+            made.place(frame: CGRect(origin: .zero, size: ground.bounds.size), offset: .zero, scale: 1)
+            made.transform = ground.transform
+            made.center = ground.center
+        } else {
+            made.place(frame: ground.frame, offset: ground.contentOffset, scale: ground.zoomScale)
+        }''')
+])
+
+edit("OwlLuna/Canvas/StrokeHold.swift", [
+('''            recognizer.require(toFail: self)
+            recognizer.isEnabled = false''',
+ '''            recognizer.isEnabled = false''')
+])
+
+import plistlib
+info = root / "Config/Info.plist"
+with info.open("rb") as f:
+    config = plistlib.load(f)
+manifest = config.setdefault("UIApplicationSceneManifest", {})
+manifest["UIApplicationSupportsMultipleScenes"] = True
+roles = manifest.setdefault("UISceneConfigurations", {})
+for role in ("UIWindowSceneSessionRoleExternalDisplayNonInteractive", "UIWindowSceneSessionRoleExternalDisplay"):
+    roles[role] = [{
+        "UISceneConfigurationName": "OwlLuna External Display",
+        "UISceneClassName": "UIWindowScene",
+        "UISceneDelegateClassName": "$(PRODUCT_MODULE_NAME).ExternalDisplaySceneDelegate"
+    }]
+with info.open("wb") as f:
+    plistlib.dump(config, f, sort_keys=False)
+
+edit("OwlLuna/App/OwlLunaApp.swift", [
+('''        if connectingSceneSession.role == .windowExternalDisplayNonInteractive { configuration.delegateClass = ExternalDisplaySceneDelegate.self }''',
+ '''        if connectingSceneSession.role == .windowExternalDisplayNonInteractive ||
+            connectingSceneSession.role.rawValue == "UIWindowSceneSessionRoleExternalDisplay" {
+            configuration.sceneClass = UIWindowScene.self
+            configuration.delegateClass = ExternalDisplaySceneDelegate.self
+        }''')
+])
