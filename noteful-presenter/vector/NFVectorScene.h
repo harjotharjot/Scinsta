@@ -6,6 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 typedef NS_ENUM(NSUInteger,NFVectorBlend) {
     NFVectorBlendNormal,
     NFVectorBlendMultiply,
+    NFVectorBlendScreen,
 };
 
 @interface NFVectorPaint : NSObject

@@ -8,7 +8,7 @@
 @implementation NFVectorPaint
 - (instancetype)initWithOutline:(CGPathRef)outline color:(CGColorRef)color
                             clip:(CGRect)clip evenOdd:(BOOL)evenOdd blend:(NFVectorBlend)blend {
-    if (!outline || CGPathIsEmpty(outline) || !color || blend>NFVectorBlendMultiply ||
+    if (!outline || CGPathIsEmpty(outline) || !color || blend>NFVectorBlendScreen ||
         (!CGRectIsNull(clip) && (CGRectIsEmpty(clip) || CGRectIsInfinite(clip)))) return nil;
     if ((self=[super init])) {
         _outline=CGPathCreateCopy(outline);
@@ -222,15 +222,18 @@ fragment float4 vectorFragment(RasterPoint point [[stage_in]],
 )metal";
 
 static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrary> library,
-                                               MTLBlendFactor source,NSError **error) {
+                                               NFVectorBlend blend,NSError **error) {
     MTLRenderPipelineDescriptor *d=[MTLRenderPipelineDescriptor new];
     d.vertexFunction=[library newFunctionWithName:@"vectorVertex"];
     d.fragmentFunction=[library newFunctionWithName:@"vectorFragment"];
     MTLRenderPipelineColorAttachmentDescriptor *attachment=d.colorAttachments[0];
     attachment.pixelFormat=MTLPixelFormatBGRA8Unorm;
     attachment.blendingEnabled=YES;
-    attachment.sourceRGBBlendFactor=source;
-    attachment.destinationRGBBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
+    attachment.sourceRGBBlendFactor=blend==NFVectorBlendMultiply?MTLBlendFactorDestinationColor:MTLBlendFactorOne;
+    // The fragment emits premultiplied color. Screen on the opaque page is
+    // source + destination * (1 - source), with coverage included in source.
+    attachment.destinationRGBBlendFactor=blend==NFVectorBlendScreen?
+        MTLBlendFactorOneMinusSourceColor:MTLBlendFactorOneMinusSourceAlpha;
     attachment.sourceAlphaBlendFactor=MTLBlendFactorOne;
     attachment.destinationAlphaBlendFactor=MTLBlendFactorOneMinusSourceAlpha;
     return [device newRenderPipelineStateWithDescriptor:d error:error];
@@ -238,8 +241,7 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
 }
 
 @interface NFVectorPipelines : NSObject
-@property(nonatomic,strong) id<MTLRenderPipelineState> normal;
-@property(nonatomic,strong) id<MTLRenderPipelineState> multiply;
+@property(nonatomic,copy) NSArray<id<MTLRenderPipelineState>> *states;
 @end
 @implementation NFVectorPipelines
 @end
@@ -257,10 +259,13 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
         id<MTLLibrary> library=[device newLibraryWithSource:shader options:nil error:error];
         if (!library) return nil;
         NFVectorPipelines *compiled=[NFVectorPipelines new];
-        compiled.normal=makePipeline(device,library,MTLBlendFactorOne,error);
-        if (!compiled.normal) return nil;
-        compiled.multiply=makePipeline(device,library,MTLBlendFactorDestinationColor,error);
-        if (!compiled.multiply) return nil;
+        NSMutableArray<id<MTLRenderPipelineState>> *states=[NSMutableArray array];
+        for (NSUInteger blend=NFVectorBlendNormal;blend<=NFVectorBlendScreen;blend++) {
+            id<MTLRenderPipelineState> state=makePipeline(device,library,(NFVectorBlend)blend,error);
+            if (!state) return nil;
+            [states addObject:state];
+        }
+        compiled.states=states;
         [cache setObject:compiled forKey:device];
         return compiled;
     }
@@ -396,7 +401,7 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
         [encoder setFragmentBuffer:_indices offset:0 atIndex:5];
         for (size_t i=0;i<groups.size();i++) {
             NSUInteger first=groups[i].first,last=i+1<groups.size()?groups[i+1].first:visible.size();
-            [encoder setRenderPipelineState:groups[i].second==NFVectorBlendMultiply?_pipelines.multiply:_pipelines.normal];
+            [encoder setRenderPipelineState:_pipelines.states[groups[i].second]];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:last-first baseInstance:first];
         }
     }

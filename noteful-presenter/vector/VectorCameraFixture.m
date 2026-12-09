@@ -35,11 +35,11 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     CGRect box=CGRectMake(0,0,840,1050);
     CGContextRef context=CGPDFContextCreate(consumer,&box,NULL);
     CGPDFContextBeginPage(context,NULL);
-    // Screen blending exercises the exact raster backdrop. The multiply
-    // variant exercises the native vector route with the same geometry.
+    // Overlay exercises the exact raster backdrop. Screen uses the GPU
+    // with the same source PDF geometry and camera workload.
     CGContextSetRGBFillColor(context,.7,.87,.90,1);
     CGContextFillRect(context,CGRectMake(16,80,780,310));
-    CGContextSetBlendMode(context,needsRasterization?kCGBlendModeScreen:kCGBlendModeMultiply);
+    CGContextSetBlendMode(context,needsRasterization?kCGBlendModeOverlay:kCGBlendModeScreen);
     CGContextSetRGBFillColor(context,.9,.55,.67,.61);
     CGContextFillEllipseInRect(context,CGRectMake(175,104,510,180));
     CGPDFContextEndPage(context);

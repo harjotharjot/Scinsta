@@ -200,7 +200,7 @@ static CGPDFDocumentRef makePDF(NSString *content,NSString *attributes=@"",
          "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 "
          "/BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> "
          "/ExtGState << /G1 << /ca 0.56 /CA 0.7 /BM /Multiply >> "
-         "/G2 << /ca 0.56 /BM /Screen >> >> %@ >> /Contents 4 0 R >>",attributes,resources],
+         "/G2 << /ca 0.56 /BM /Screen >> /G3 << /ca 0.56 /BM /Overlay >> >> %@ >> /Contents 4 0 R >>",attributes,resources],
         streamObject(@"",content)
     ] arrayByAddingObjectsFromArray:extraObjects];
     NSMutableArray<NSNumber *> *offsets=[NSMutableArray array];
@@ -415,7 +415,7 @@ int main(void) {
         CGPDFDocumentRelease(pdfSource);
 
         CGColorRef paper=color(1,1,1,1);
-        for (NSString *graphicsState in @[@"G1",@"G2"]) {
+        for (NSString *graphicsState in @[@"G1",@"G2",@"G3"]) {
             NSString *drawing=[NSString stringWithFormat:@"0.4 0.65 0.8 rg 0 0 200 150 re f "
                 "q /%@ gs 0.9 0.13 0.4 rg 32 32 130 56 re f "
                 "0.3 0.35 0.9 RG 3 w 24 23 m 70 89 110 35 v 130 19 187 55 y S Q",graphicsState];
@@ -423,7 +423,7 @@ int main(void) {
             CGPDFPageRef page=CGPDFDocumentGetPage(composite,1);
             NFIndependentPage *combined=[[NFIndependentPage alloc] initWithDevice:device
                 bounds:CGRectMake(0,0,200,150) paper:paper PDFPage:page ink:sample error:&error];
-            BOOL needsSystemPDF=[graphicsState isEqualToString:@"G2"];
+            BOOL needsSystemPDF=[graphicsState isEqualToString:@"G3"];
             assert(combined && combined.requiresBackdropRasterization==needsSystemPDF);
             printf("checking_pdf_with_graphics_state=%s system_pdf=%d\n",graphicsState.UTF8String,needsSystemPDF);
             for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);

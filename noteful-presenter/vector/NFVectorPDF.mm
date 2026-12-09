@@ -345,9 +345,11 @@ static void readGraphicsState(const char *key,CGPDFObjectRef value,void *info) {
         const char *name;
         if (CGPDFObjectGetValue(value,kCGPDFObjectTypeName,&name)) {
             if (!strcmp(key,"Type")&&!strcmp(name,"ExtGState")) return;
-            if (!strcmp(key,"BM")&&(!strcmp(name,"Normal")||!strcmp(name,"Multiply"))) {
-                s.state.blend=!strcmp(name,"Normal")?NFVectorBlendNormal:NFVectorBlendMultiply;
-                return;
+            if (!strcmp(key,"BM")) {
+                const char *modes[]={"Normal","Multiply","Screen"};
+                for (NSUInteger i=0;i<sizeof(modes)/sizeof(*modes);i++) {
+                    if (!strcmp(name,modes[i])) { s.state.blend=(NFVectorBlend)i;return; }
+                }
             }
         }
     }
