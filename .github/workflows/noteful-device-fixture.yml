@@ -91,6 +91,9 @@ jobs:
           Install either IPA through your normal development signing / SideStore process.
           Open in portrait or landscape. After the warmup, pinch to start a 30-second
           real-touch test. Rapidly pinch in and out until the test finishes.
+          Alternatively, copy a previous V7 results JSON containing camera_input_events
+          into Documents as CameraReplay.json before launching. It will replay automatically.
+          Use the identical file for both apps and do not touch the screen during replay.
           Keep the app visible and the device awake. Export VectorCameraResults.json
           from the app's Documents folder in Files (On My iPad). Repeat in the other
           orientation by terminating and relaunching. The complex fixture exercises

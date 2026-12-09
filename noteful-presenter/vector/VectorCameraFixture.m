@@ -37,6 +37,7 @@
 @property(nonatomic,strong) UIWindow *window;
 - (void)moveCameraAtTime:(CFTimeInterval)time;
 - (void)beginMeasurementAtTime:(CFTimeInterval)time;
+- (void)replayNextCamera;
 @end
 
 @implementation NFVectorFixtureApp {
@@ -69,6 +70,10 @@
     BOOL _manualReady;
     UILabel *_statusLabel;
     NSMutableArray<NSDictionary *> *_inputEvents;
+    NSArray<NSDictionary *> *_replayEvents;
+    NSUInteger _replayIndex,_replayCoalesced;
+    CFTimeInterval _replayStart;
+    BOOL _replayStarted;
 }
 
 static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
@@ -253,6 +258,35 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     };
     if (NF_FIXTURE_MANUAL_INPUT) {
         _inputEvents=[NSMutableArray array];
+        NSURL *documents=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory
+                                                               inDomains:NSUserDomainMask].firstObject;
+        NSData *replayData=[NSData dataWithContentsOfURL:[documents URLByAppendingPathComponent:@"CameraReplay.json"]];
+        if (replayData) {
+            id replay=[NSJSONSerialization JSONObjectWithData:replayData options:0 error:NULL];
+            id events=[replay isKindOfClass:NSDictionary.class]?replay[@"camera_input_events"]:nil;
+            BOOL valid=[events isKindOfClass:NSArray.class] && [events count]>1 && [events count]<=10000;
+            double previous=-1;
+            if (valid) for (id sample in events) {
+                if (![sample isKindOfClass:NSDictionary.class]) { valid=NO; break; }
+                for (NSString *key in @[@"camera_ms",@"x",@"y",@"width",@"height"]) {
+                    if (![sample[key] isKindOfClass:NSNumber.class] || !isfinite([sample[key] doubleValue])) {
+                        valid=NO; break;
+                    }
+                }
+                if (!valid) break;
+                double ms=[sample[@"camera_ms"] doubleValue];
+                if (ms<previous || ms<0 || ms>NF_FIXTURE_DURATION_SECONDS*1000 ||
+                    [sample[@"width"] doubleValue]<=0 || [sample[@"height"] doubleValue]<=0) {
+                    valid=NO; break;
+                }
+                previous=ms;
+            }
+            if (!valid) {
+                [self writeReport:@{@"scene":@NO,@"reason":@"Invalid CameraReplay.json"}];
+                return YES;
+            }
+            _replayEvents=[events copy];
+        }
         _statusLabel=[[UILabel alloc] initWithFrame:CGRectMake(16,40,MAX(0,frame.size.width-32),44)];
         _statusLabel.autoresizingMask=UIViewAutoresizingFlexibleWidth;
         _statusLabel.backgroundColor=[UIColor colorWithWhite:0 alpha:.75];
@@ -285,6 +319,33 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     for (NSUInteger i=0;i<=NFIndependentFrameInkEncodingFailed;i++) _encodingFailures[i]=0;
 }
 
+- (void)replayNextCamera {
+    if (_settling || _replayIndex>=_replayEvents.count) return;
+    double elapsed=(CACurrentMediaTime()-_replayStart)*1000;
+    double target=[_replayEvents[_replayIndex][@"camera_ms"] doubleValue];
+    if (elapsed+.1<target) {
+        __weak NFVectorFixtureApp *weakSelf=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((target-elapsed)*NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(),^{ [weakSelf replayNextCamera]; });
+        return;
+    }
+    // Never queue an obsolete camera when the main thread is briefly busy.
+    while (_replayIndex+1<_replayEvents.count &&
+           [_replayEvents[_replayIndex+1][@"camera_ms"] doubleValue]<=elapsed) {
+        ++_replayIndex; ++_replayCoalesced;
+    }
+    NSDictionary *sample=_replayEvents[_replayIndex++];
+    _view.viewport=CGRectMake([sample[@"x"] doubleValue],[sample[@"y"] doubleValue],
+                              [sample[@"width"] doubleValue],[sample[@"height"] doubleValue]);
+    if (_replayIndex<_replayEvents.count) {
+        double delay=fmax(0,[_replayEvents[_replayIndex][@"camera_ms"] doubleValue]-
+                               (CACurrentMediaTime()-_replayStart)*1000);
+        __weak NFVectorFixtureApp *weakSelf=self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(),^{ [weakSelf replayNextCamera]; });
+    }
+}
+
 - (void)moveCameraAtTime:(CFTimeInterval)time {
     // Exclude launch/compositor transition and pipeline startup from the
     // measured motion interval. Exercise native resolution during warmup.
@@ -300,7 +361,19 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         if (!_manualReady) {
             _view.viewport=CGRectMake(0,0,840,1050);
             _manualReady=YES;
-            _statusLabel.text=@"Pinch to start. Rapidly zoom in and out for 30 seconds.";
+            _statusLabel.text=_replayEvents?@"Replaying recorded touch input":@"Pinch to start. Rapidly zoom in and out for 30 seconds.";
+            if (_replayEvents && !_replayStarted) {
+                _replayStarted=YES;
+                for (UIGestureRecognizer *gesture in _view.gestureRecognizers) gesture.enabled=NO;
+                __weak NFVectorFixtureApp *weakSelf=self;
+                dispatch_async(dispatch_get_main_queue(),^{
+                    NFVectorFixtureApp *s=weakSelf;
+                    if (!s) return;
+                    s->_replayStart=CACurrentMediaTime();
+                    [s beginMeasurementAtTime:s->_replayStart];
+                    [s replayNextCamera];
+                });
+            }
         }
         return;
     }
@@ -310,7 +383,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         [_thermalSamples addObject:@{@"elapsed_seconds":@(elapsed),
             @"thermal_state":@(NSProcessInfo.processInfo.thermalState)}];
         _nextThermalSampleSecond=(NSUInteger)elapsed+1;
-        if (NF_FIXTURE_MANUAL_INPUT) _statusLabel.text=[NSString stringWithFormat:@"Keep pinching | %.0f seconds remaining",fmax(0,ceil(NF_FIXTURE_DURATION_SECONDS-elapsed))];
+        if (NF_FIXTURE_MANUAL_INPUT) _statusLabel.text=[NSString stringWithFormat:@"%@ | %.0f seconds remaining",_replayEvents?@"Replay":@"Keep pinching",fmax(0,ceil(NF_FIXTURE_DURATION_SECONDS-elapsed))];
     }
     if (elapsed>NF_FIXTURE_DURATION_SECONDS) {
         if (!_settling) {
@@ -373,10 +446,16 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                 @"p95_ms":samples[(samples.count-1)*95/100],@"max_ms":samples.lastObject};
         }
         report[@"stage_timings"]=stageReport;
-        report[@"test_version"]=NF_FIXTURE_MANUAL_INPUT?@"v7-real-touch-v5-renderer":@"v6-endurance-v5-renderer";
+        report[@"test_version"]=NF_FIXTURE_MANUAL_INPUT?@"v8-touch-replay-v5-renderer":@"v6-endurance-v5-renderer";
         report[@"manual_input"]=@(NF_FIXTURE_MANUAL_INPUT);
         if (NF_FIXTURE_MANUAL_INPUT) {
             report[@"camera_input_events"]=_inputEvents;
+            report[@"replay_mode"]=@(_replayEvents!=nil);
+            if (_replayEvents) {
+                report[@"replay_source_samples"]=@(_replayEvents.count);
+                report[@"replay_consumed_samples"]=@(_replayIndex);
+                report[@"replay_coalesced_samples"]=@(_replayCoalesced);
+            }
             report[@"display_gap_interpretation"]=@"Includes intentional idle periods; compare with actual camera input timestamps.";
         }
         report[@"target_duration_seconds"]=@(NF_FIXTURE_DURATION_SECONDS);
