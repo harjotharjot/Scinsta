@@ -6,6 +6,7 @@ on:
       - 'noteful-presenter/integration/**'
       - 'noteful-presenter/NFDrawablePresenter.*'
       - 'noteful-presenter/NFViewport.m'
+      - 'noteful-presenter/NFNativeTileCheck.*'
       - '.github/workflows/noteful-source-integration.yml'
 permissions:
   contents: read
@@ -48,6 +49,11 @@ jobs:
             -DNF_ENABLE_INDEPENDENT_COMPARE=1 -DNF_ENABLE_INDEPENDENT_LAYER=1 \
             -DNF_ENABLE_INDEPENDENT_HANDOFF=1 \
             -c noteful-presenter/NFViewport.m -o "$RUNNER_TEMP/NFViewportHandoff.o"
+      - name: Include compiled diagnostic adapter and source reference
+        run: |
+          mkdir -p out/diagnostics
+          cp "$RUNNER_TEMP/NFViewportHandoff.o" out/diagnostics/
+          cp noteful-presenter/NFViewport.m out/diagnostics/
       - uses: actions/upload-artifact@v4
         with:
           name: NFSourceIntegration-iOS-arm64
