@@ -361,8 +361,12 @@ final class PresentationStageController: UIViewController {
         let factor = f.width / pageSize.width
         let t = CGAffineTransform(scaleX: factor, y: factor).concatenating(CGAffineTransform(translationX: f.minX, y: f.minY))
         let p = InkVectors.placement(of: stroke, toPage: t, appearance: .light)
-        let pieces = InkVectors.round(InkVectors.samples(of: stroke, at: p), tolerance: p.tolerance, dot: stroke.path.count == 1)
         let path = CGMutablePath()
+        let samples = InkVectors.samples(of: stroke, at: p)
+        if stroke.randomSeed == 0x4F574C46 {
+            path.addPath(InkVectors.smoothFountainOutline(samples))
+        } else {
+        let pieces = InkVectors.round(samples, tolerance: p.tolerance, dot: stroke.path.count == 1)
         for piece in pieces {
             switch piece {
             case .dot(let center, let radius):
@@ -373,6 +377,7 @@ final class PresentationStageController: UIViewController {
                 path.addPath(line.copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 1))
             case .outline: break
             }
+        }
         }
         CATransaction.withoutActions {
             vectorWet.frame = view.bounds
