@@ -1,6 +1,7 @@
 #import "NFSourcePageFidelity.h"
 #import "../vector/NFVectorDisplayList.h"
 #import <math.h>
+#import <UIKit/UIKit.h>
 
 @implementation NFSourcePageSample {
     CGImageRef _image;
@@ -96,4 +97,44 @@ NFIndependentPage *NFSourceBuildPage(id<MTLDevice> device, CGRect bounds,
         bounds:bounds paper:paperColor paperRecording:paper ink:paints error:&error];
     if (!page && reason) *reason = error.localizedDescription ?: @"Independent page creation failed";
     return page;
+}
+
+static BOOL NFSourceValidRect(CGRect r) {
+    return !CGRectIsEmpty(r) && !CGRectIsInfinite(r) &&
+        isfinite(CGRectGetMinX(r)) && isfinite(CGRectGetMaxX(r)) &&
+        isfinite(CGRectGetMinY(r)) && isfinite(CGRectGetMaxY(r));
+}
+
+BOOL NFSourceRegionsCoverRect(NSArray<NSValue *> *regions, CGRect target) {
+    if (!NFSourceValidRect(target) || regions.count == 0 || regions.count > 64) return NO;
+    // Partition the target into x slabs at every clipped rectangle edge.
+    // Within each slab, require continuous y coverage from top to bottom.
+    NSMutableArray<NSValue *> *clipped = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *edges = [NSMutableArray arrayWithArray:
+        @[@(CGRectGetMinX(target)), @(CGRectGetMaxX(target))]];
+    for (NSValue *value in regions) {
+        CGRect r = CGRectIntersection(value.CGRectValue,target);
+        if (!NFSourceValidRect(r)) continue;
+        [clipped addObject:[NSValue valueWithCGRect:r]];
+        [edges addObject:@(CGRectGetMinX(r))];
+        [edges addObject:@(CGRectGetMaxX(r))];
+    }
+    [edges sortUsingSelector:@selector(compare:)];
+    for (NSUInteger i=1;i<edges.count;++i) {
+        CGFloat left=edges[i-1].doubleValue, right=edges[i].doubleValue;
+        if (right<=left) continue;
+        CGFloat y=CGRectGetMinY(target), bottom=CGRectGetMaxY(target);
+        while (y<bottom) {
+            CGFloat furthest=y;
+            for (NSValue *value in clipped) {
+                CGRect r=value.CGRectValue;
+                if (CGRectGetMinX(r)<=left && CGRectGetMaxX(r)>=right &&
+                    CGRectGetMinY(r)<=y && CGRectGetMaxY(r)>furthest)
+                    furthest=CGRectGetMaxY(r);
+            }
+            if (furthest<=y) return NO;
+            y=furthest;
+        }
+    }
+    return clipped.count>0;
 }
