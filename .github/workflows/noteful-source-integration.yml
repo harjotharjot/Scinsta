@@ -1,4 +1,4 @@
-name: Source integration compile check
+name: Source integration build and link check
 on:
   push:
     branches: [noteful-source-integration]
@@ -12,9 +12,34 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Compile iOS source adapter (no benchmarks)
+      - name: Build source integration library (no benchmarks)
         run: |
+          set -euo pipefail
+          root=noteful-presenter
+          mkdir -p "$RUNNER_TEMP/nf-integration-objects" out/include/vector out/include/integration
+          obj="$RUNNER_TEMP/nf-integration-objects"
+          flags=(-arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror)
+          for file in "$root/integration/NFSourceRenderCoordinator.m" "$root/vector/NFVectorCameraView.m" "$root/vector/NFIndependentPage.m" "$root/vector/NFQuartzMetalSurface.m" "$root/vector/NFVectorDisplayList.m" "$root/NFNativeDisplayList.m" "$root/NFParallelDisplayList.m"; do
+            xcrun --sdk iphoneos clang "${flags[@]}" -c "$file" -o "$obj/$(basename "$file" .m).o"
+          done
+          for file in "$root/vector/NFVectorScene.mm" "$root/vector/NFVectorPDF.mm" "$root/vector/NFInkOutline.mm"; do
+            xcrun --sdk iphoneos clang++ -std=c++17 "${flags[@]}" -c "$file" -o "$obj/$(basename "$file" .mm).o"
+          done
+          xcrun --sdk iphoneos libtool -static -o out/libNFSourceIntegration.a "$obj/"*.o
+          cp "$root/"*.h out/include/
+          cp "$root/vector/"*.h "$root/vector/"*.hpp out/include/vector/
+          cp "$root/integration/NFSourceRenderCoordinator.h" out/include/integration/
+          cp "$root/integration/README.md" out/README.md
+      - name: Verify complete iOS linkage without executing a fixture
+        run: |
+          printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/nf-link.c"
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
-            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
-            -c noteful-presenter/integration/NFSourceRenderCoordinator.m \
-            -o "$RUNNER_TEMP/NFSourceRenderCoordinator.o"
+            -framework Foundation -framework UIKit -framework CoreGraphics \
+            -framework CoreText -framework Metal -framework MetalKit -framework QuartzCore \
+            -Wl,-force_load,out/libNFSourceIntegration.a -lc++ \
+            "$RUNNER_TEMP/nf-link.c" -o "$RUNNER_TEMP/nf-link"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NFSourceIntegration-iOS-arm64
+          path: out/
+          if-no-files-found: error
