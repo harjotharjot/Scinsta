@@ -24,6 +24,11 @@ typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
     CFTimeInterval cameraTime,CFTimeInterval presentedTime);
 @property(nonatomic,copy,nullable) void (^didCompleteFrame)(BOOL successful);
 @property(nonatomic,copy,nullable) void (^didSubmitFrame)(CFTimeInterval cameraTime,CFTimeInterval submittedTime);
+// Timings use CACurrentMediaTime seconds, reported as milliseconds.
+@property(nonatomic,copy,nullable) void (^didMeasurePreparation)(CFTimeInterval cameraTime,
+    double queueMS,double drawMS,double handoffMS);
+@property(nonatomic,copy,nullable) void (^didMeasureGPU)(CFTimeInterval cameraTime,
+    double completionMS,double gpuMS);
 @property(nonatomic,copy,nullable) void (^didSkipFrame)(NFVectorFrameSkip reason);
 @property(nonatomic,copy,nullable) void (^didFailEncoding)(NFIndependentFrameResult reason);
 @end

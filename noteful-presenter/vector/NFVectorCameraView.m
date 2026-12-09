@@ -10,6 +10,7 @@
 @property(nonatomic) CGRect camera;
 @property(nonatomic) CGSize size;
 @property(nonatomic) CFTimeInterval cameraTime;
+@property(nonatomic) CFTimeInterval queuedAt,startedAt,preparedAt;
 @end
 @implementation NFPreparedCameraFrame
 @end
@@ -30,7 +31,7 @@
     NFPreparedCameraFrame *_readyFrame;
     uint64_t _nextSequence;
     uint64_t _requestedRevision;
-    CGRect _requestedCamera;
+    CFTimeInterval _requestedCameraTime;
     CGSize _requestedSize;
     CFTimeInterval _requestedAt;
     CGRect _pinchStart;
@@ -132,9 +133,14 @@
     ++_inFlightFrames;
     _peakInFlightFrames=MAX(_peakInFlightFrames,_inFlightFrames);
     void (^completed)(BOOL)=self.didCompleteFrame;
+    void (^measured)(CFTimeInterval,double,double)=self.didMeasureGPU;
+    CFTimeInterval committedAt=CACurrentMediaTime();
     __weak NFVectorCameraView *weakView=self;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
         BOOL ok=buffer.status==MTLCommandBufferStatusCompleted;
+        double completionMS=(CACurrentMediaTime()-committedAt)*1000;
+        double gpuMS=buffer.GPUEndTime>buffer.GPUStartTime&&buffer.GPUStartTime>0?
+            (buffer.GPUEndTime-buffer.GPUStartTime)*1000:0;
         dispatch_async(dispatch_get_main_queue(),^{
             NFVectorCameraView *strongView=weakView;
             if (strongView) {
@@ -148,6 +154,7 @@
                 }
             }
             if (completed) completed(ok);
+            if (ok&&measured) measured(cameraTime,completionMS,gpuMS);
             // A released GPU reservation may allow a new camera to prepare.
             [strongView scheduleLatestPDF];
         });
@@ -191,6 +198,9 @@
         [self encodingFailed:result];
         return;
     }
+    if (self.didMeasurePreparation) self.didMeasurePreparation(frame.cameraTime,
+        (frame.startedAt-frame.queuedAt)*1000,(frame.preparedAt-frame.startedAt)*1000,
+        (CACurrentMediaTime()-frame.preparedAt)*1000);
     // Exactly one unpublished preparation may exist. The GPU can own at
     // most two submitted frames, leaving one slot for this mailbox.
     NSAssert(!_readyFrame,@"PDF preparation mailbox already occupied");
@@ -241,7 +251,7 @@
         [self skip:NFVectorFrameSkipExpiredCamera];
     }
     if (_requestedRevision==self.revision&&CGSizeEqualToSize(size,_requestedSize)&&
-        CGRectEqualToRect(camera,_requestedCamera)) return;
+        _requestedCameraTime==_cameraTime) return;
     CFTimeInterval now=CACurrentMediaTime();
     // Coalesce touch samples arriving faster than the view can display.
     if (_requestedRevision==self.revision&&now-_requestedAt<.7/self.preferredFramesPerSecond) return;
@@ -258,14 +268,17 @@
     frame.cameraTime=_cameraTime;
     _requestedRevision=frame.revision;
     _requestedSize=size;
-    _requestedCamera=camera;
+    _requestedCameraTime=frame.cameraTime;
     _requestedAt=now;
     _preparing=YES;
+    frame.queuedAt=CACurrentMediaTime();
     dispatch_async(_preparePDF,^{
         @autoreleasepool {
+            frame.startedAt=CACurrentMediaTime();
             NFIndependentFrameResult result=NFIndependentFrameInvalidTarget;
             frame.backdrop=[page rasterizeBackdropForViewport:camera width:(NSUInteger)size.width
                                                        height:(NSUInteger)size.height result:&result];
+            frame.preparedAt=CACurrentMediaTime();
             dispatch_async(dispatch_get_main_queue(),^{[self finishPreparing:frame result:result];});
         }
     });

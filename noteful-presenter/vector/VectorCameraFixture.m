@@ -14,6 +14,7 @@
     NSMutableArray<NSNumber *> *_presentations;
     NSMutableArray<NSNumber *> *_cameraAges;
     NSMutableArray<NSNumber *> *_submissionAges;
+    NSMutableDictionary<NSString *,NSMutableArray<NSNumber *> *> *_stageTimings;
     NSMutableDictionary<NSNumber *,NSNumber *> *_presentedCameras;
     NSMutableDictionary<NSNumber *,NSNumber *> *_shownByRevision;
     NSUInteger _zeroTimestamps,_completedFrames,_failedCommands,_revisionChanges;
@@ -145,6 +146,9 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     _presentations=[NSMutableArray array];
     _cameraAges=[NSMutableArray array];
     _submissionAges=[NSMutableArray array];
+    _stageTimings=[NSMutableDictionary dictionary];
+    for (NSString *key in @[@"pdf_queue",@"pdf_draw",@"pdf_handoff",@"gpu_completion",@"gpu_execution"])
+        _stageTimings[key]=[NSMutableArray array];
     _submittedCameras=[NSMutableSet set];
     _presentedCameras=[NSMutableDictionary dictionary];
     _shownByRevision=[NSMutableDictionary dictionary];
@@ -175,6 +179,19 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
             [s->_submissionAges addObject:@((submittedTime-cameraTime)*1000)];
             [s->_submittedCameras addObject:@(cameraTime)];
         }
+    };
+    _view.didMeasurePreparation=^(CFTimeInterval cameraTime,double queueMS,double drawMS,double handoffMS) {
+        NFVectorFixtureApp *s=weakSelf;
+        if (!s || !s->_start || s->_settling || cameraTime<s->_start) return;
+        [s->_stageTimings[@"pdf_queue"] addObject:@(queueMS)];
+        [s->_stageTimings[@"pdf_draw"] addObject:@(drawMS)];
+        [s->_stageTimings[@"pdf_handoff"] addObject:@(handoffMS)];
+    };
+    _view.didMeasureGPU=^(CFTimeInterval cameraTime,double completionMS,double gpuMS) {
+        NFVectorFixtureApp *s=weakSelf;
+        if (!s || !s->_start || s->_settling || cameraTime<s->_start) return;
+        [s->_stageTimings[@"gpu_completion"] addObject:@(completionMS)];
+        if (gpuMS>0) [s->_stageTimings[@"gpu_execution"] addObject:@(gpuMS)];
     };
     _view.didSkipFrame=^(NFVectorFrameSkip reason) {
         NFVectorFixtureApp *s=weakSelf;
@@ -211,6 +228,8 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         _view.didCompleteFrame=nil;
         _view.didSubmitFrame=nil;
         _view.didSkipFrame=nil;
+        _view.didMeasurePreparation=nil;
+        _view.didMeasureGPU=nil;
         _view.didFailEncoding=nil;
         [_presentations sortUsingSelector:@selector(compare:)];
         NSTimeInterval span=_presentations.lastObject.doubleValue-_presentations.firstObject.doubleValue;
@@ -241,6 +260,14 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                   @"pdf_transfer":@(_encodingFailures[NFIndependentFramePDFTransferFailed]),
                   @"quartz_target_unsupported":@(_encodingFailures[NFIndependentFrameQuartzTargetUnsupported]),
                   @"ink_encoding":@(_encodingFailures[NFIndependentFrameInkEncodingFailed])}} mutableCopy];
+        NSMutableDictionary *stageReport=[NSMutableDictionary dictionary];
+        for (NSString *stage in _stageTimings) {
+            NSArray<NSNumber *> *samples=[_stageTimings[stage] sortedArrayUsingSelector:@selector(compare:)];
+            if (!samples.count) continue;
+            stageReport[stage]=@{@"samples":@(samples.count),@"p50_ms":samples[(samples.count-1)/2],
+                @"p95_ms":samples[(samples.count-1)*95/100],@"max_ms":samples.lastObject};
+        }
+        report[@"stage_timings"]=stageReport;
         if (_submissionAges.count) {
             [_submissionAges sortUsingSelector:@selector(compare:)];
             report[@"camera_age_at_submission_p95_ms"]=_submissionAges[(_submissionAges.count-1)*95/100];

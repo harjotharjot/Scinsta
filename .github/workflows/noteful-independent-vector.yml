@@ -217,7 +217,12 @@ jobs:
               assert 0 < r['peak_in_flight_frames'] <= 2, r
               assert r['final_camera_completed'], r
               assert 1 <= r['settle_submitted_frames'] <= 2, r
+              stages = r['stage_timings']
+              assert stages['gpu_completion']['samples'] > 0, r
+              if r['raster_pdf']:
+                  assert all(stages[k]['samples'] > 0 for k in ('pdf_queue', 'pdf_draw', 'pdf_handoff')), r
           PY
+          python3 noteful-presenter/tests/camera_release_gate.py results
       - uses: actions/upload-artifact@v4
         if: always()
         with:
