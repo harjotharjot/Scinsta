@@ -37,3 +37,15 @@ This is not a complete application release. The V4 producer may supply operation
 ## Limitations
 
 The integration requires an opaque native rendering surface and compatible camera coordinates. Native occlusion can affect drawable presentation scheduling; this must be checked on the physical device. The 100 ms presentation watchdog is a fail-safe, not a performance target. A failure may conservatively reject a revision if an older asynchronous command fails. The coordinator is untested in the live editor.
+
+## Targeted live diagnostic session
+
+Use a normal representative document on the M3 iPad. Capture one continuous trace including opening the page at fit-to-page scale, a brief stationary interval, repeated rapid pinch-in/out, panning, then a stroke edit and undo. Do not substitute the independent fixture. The V4 opt-in adapter logs the following additional CSV events:
+
+- whole_page_reference: a=reference count, b=complete coverage, c/d=page width/height.
+- whole_page_verdict: a=pass, b=compared count, c=rejected count, d=textured count.
+- revision_components: a=bit mask (1 representation, 2 object snapshot, 4 page identity, 8 style, 16 container, 32 bounds), b=preview changed, c=zoom active, d=previously approved.
+- handoff_state: a=full-page verified, b=presenter exists, c=zoom active, d=pinch active. This is eligibility, not proof of actual presentation.
+- input_state: a=pencil, b=single touch, c=pinch, d=remaining edit cooldown seconds.
+
+Correlate these with existing drawable_presented, drawable_behind_native, drawable_hidden and drawable_fallback records. A preview-only reset is not proof that the omitted native operation-specific object is absent. The diagnostic code deliberately does not suppress that safety check. A successful compile or eligible handoff is not a pass for visual sharpness or frame cadence. The compiled diagnostic adapter is an object file for an authorized host build, not an installable IPA.
