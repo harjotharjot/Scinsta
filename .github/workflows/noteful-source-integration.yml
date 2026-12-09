@@ -19,7 +19,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nf-integration-objects" out/include/vector out/include/integration
           obj="$RUNNER_TEMP/nf-integration-objects"
           flags=(-arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror)
-          for file in "$root/integration/NFSourceRenderCoordinator.m" "$root/vector/NFVectorCameraView.m" "$root/vector/NFIndependentPage.m" "$root/vector/NFQuartzMetalSurface.m" "$root/vector/NFVectorDisplayList.m" "$root/NFNativeDisplayList.m" "$root/NFParallelDisplayList.m"; do
+          for file in "$root/integration/NFSourceRenderCoordinator.m" "$root/integration/NFSourcePageFidelity.m" "$root/NFNativeTileCheck.m" "$root/vector/NFVectorCameraView.m" "$root/vector/NFIndependentPage.m" "$root/vector/NFQuartzMetalSurface.m" "$root/vector/NFVectorDisplayList.m" "$root/NFNativeDisplayList.m" "$root/NFParallelDisplayList.m"; do
             xcrun --sdk iphoneos clang "${flags[@]}" -c "$file" -o "$obj/$(basename "$file" .m).o"
           done
           for file in "$root/vector/NFVectorScene.mm" "$root/vector/NFVectorPDF.mm" "$root/vector/NFInkOutline.mm"; do
@@ -28,7 +28,7 @@ jobs:
           xcrun --sdk iphoneos libtool -static -o out/libNFSourceIntegration.a "$obj/"*.o
           cp "$root/"*.h out/include/
           cp "$root/vector/"*.h "$root/vector/"*.hpp out/include/vector/
-          cp "$root/integration/NFSourceRenderCoordinator.h" out/include/integration/
+          cp "$root/integration/"*.h out/include/integration/
           cp "$root/integration/README.md" out/README.md
       - name: Verify complete iOS linkage without executing a fixture
         run: |
