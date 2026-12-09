@@ -46,6 +46,7 @@ typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
 - (nullable NFIndependentPage *)pageByReplacingInk:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error;
 @property(nonatomic,readonly) CGRect bounds;
 @property(nonatomic,readonly) BOOL requiresBackdropRasterization;
+@property(nonatomic,readonly) NSUInteger quartzMetalBackdropPreparations;
 @property(nonatomic,readonly) NSUInteger residentGeometryBytes;
 // Return NO if the frame cannot be completed. Commit commands only after a
 // successful call. Calls for the same page must be serialized by the driver.

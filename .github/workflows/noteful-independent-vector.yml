@@ -29,7 +29,7 @@ jobs:
           xcrun clang -std=c17 -O2 -Wall -Wextra -Werror -framework CoreGraphics \
             noteful-presenter/tests/CGDisplayListABI.c -o "$RUNNER_TEMP/nf-display-list-abi"
           "$RUNNER_TEMP/nf-display-list-abi" > out/coregraphics-abi.txt
-          for file in noteful-presenter/vector/NFIndependentPage.m noteful-presenter/vector/NFVectorDisplayList.m noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
+          for file in noteful-presenter/vector/NFIndependentPage.m noteful-presenter/vector/NFQuartzMetalSurface.m noteful-presenter/vector/NFVectorDisplayList.m noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
             xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$file" \
               -o "$RUNNER_TEMP/$(basename "$file" .m).o"
           done
@@ -37,6 +37,7 @@ jobs:
             -framework Foundation -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore \
             noteful-presenter/vector/NFVectorScene.mm noteful-presenter/vector/NFVectorPDF.mm \
             noteful-presenter/vector/NFInkOutline.mm "$RUNNER_TEMP/NFIndependentPage.o" "$RUNNER_TEMP/NFVectorDisplayList.o" \
+            "$RUNNER_TEMP/NFQuartzMetalSurface.o" \
             "$RUNNER_TEMP/NFNativeDisplayList.o" "$RUNNER_TEMP/NFParallelDisplayList.o" \
             noteful-presenter/vector/VectorSceneTest.mm \
             -o /tmp/nf-independent-vector
@@ -56,6 +57,9 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -c noteful-presenter/vector/NFIndependentPage.m -o /tmp/NFIndependentPage.o
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/vector/NFQuartzMetalSurface.m -o /tmp/NFQuartzMetalSurface.o
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
             -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
             -c noteful-presenter/vector/NFVectorDisplayList.m -o /tmp/NFVectorDisplayList.o
@@ -82,6 +86,7 @@ jobs:
             noteful-presenter/NFParallelDisplayList.m noteful-presenter/NFNativeTileCheck.m \
             noteful-presenter/NFNativeTileCapture.m noteful-presenter/NFNativeTileProgram.m \
             noteful-presenter/NFDrawablePresenter.m /tmp/NFIndependentPage.o /tmp/NFVectorPDF.o \
+            /tmp/NFQuartzMetalSurface.o \
             /tmp/NFVectorDisplayList.o /tmp/NFVectorScene.o /tmp/NFInkOutline.o \
             /tmp/NFNativeStrokeModel.o /tmp/NFNativeInkInput.o -lc++ -o /tmp/NFViewport.dylib
       - uses: actions/upload-artifact@v4
@@ -119,7 +124,7 @@ jobs:
               }))
           PY
           vec=noteful-presenter/vector
-          for file in "$vec/NFIndependentPage.m" "$vec/NFVectorDisplayList.m" noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
+          for file in "$vec/NFIndependentPage.m" "$vec/NFQuartzMetalSurface.m" "$vec/NFVectorDisplayList.m" noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
             xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=16.4 \
               -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$file" \
               -o "$RUNNER_TEMP/$(basename "$file" .m).o"
@@ -135,6 +140,7 @@ jobs:
             -framework Metal -framework MetalKit -framework QuartzCore \
             "$vec/NFVectorCameraView.m" "$vec/VectorCameraFixture.m" \
             "$RUNNER_TEMP/NFVectorScene.o" "$RUNNER_TEMP/NFVectorPDF.o" "$RUNNER_TEMP/NFIndependentPage.o" \
+            "$RUNNER_TEMP/NFQuartzMetalSurface.o" \
             "$RUNNER_TEMP/NFNativeDisplayList.o" "$RUNNER_TEMP/NFParallelDisplayList.o" "$RUNNER_TEMP/NFVectorDisplayList.o" \
             -lc++ -o "$app/NFVectorCamera"
           codesign --force --sign - "$app"

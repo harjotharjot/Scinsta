@@ -201,6 +201,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
               @"failed_gpu_commands":@(_failedCommands),@"geometry_bytes":@(_view.page.residentGeometryBytes),
               @"revision_changes":@(_revisionChanges),@"revision":@(_view.revision),
               @"stale_revision_rejected":@(_staleRevisionRejected),@"raster_pdf":@(_view.page.requiresBackdropRasterization),
+              @"quartz_metal_backdrop_preparations":@(_view.page.quartzMetalBackdropPreparations),
               @"display_timestamps_available":@(_presentations.count>0),
               @"submitted_frames":@(_submissionAges.count),
               @"skipped":@{@"pdf_busy":@(_skips[NFVectorFrameSkipPDFBusy]),

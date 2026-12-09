@@ -479,6 +479,7 @@ int main(void) {
             if (needsSystemPDF) checkBackdropCancellation(combined,queue,texture);
             printf("checking_pdf_with_graphics_state=%s system_pdf=%d\n",graphicsState.UTF8String,needsSystemPDF);
             for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
+            if (needsSystemPDF) printf("quartz_metal_backdrop_preparations=%zu\n",combined.quartzMetalBackdropPreparations);
             CGPDFDocumentRelease(composite);
         }
         CGPDFDocumentRef resolvedPDF=makePDF(@"/RGB cs 0.78 0.66 0.35 sc 12 17 159 108 re f "
