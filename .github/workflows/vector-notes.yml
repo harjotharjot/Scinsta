@@ -35,13 +35,13 @@ jobs:
           import plistlib
           from pathlib import Path
           Path("Payload/VectorNotes.app/Info.plist").write_bytes(plistlib.dumps({
-              "CFBundleIdentifier":"com.scinsta.vectornotes",
+              "CFBundleIdentifier":"com.scinsta.vector-camera-vector",
               "CFBundleExecutable":"VectorNotes",
               "CFBundleName":"VectorNotes",
               "CFBundleDisplayName":"VectorNotes",
               "CFBundlePackageType":"APPL",
-              "CFBundleVersion":"1",
-              "CFBundleShortVersionString":"0.1",
+              "CFBundleVersion":"2",
+              "CFBundleShortVersionString":"0.2",
               "CFBundleSupportedPlatforms":["iPhoneOS"],
               "MinimumOSVersion":"18.0",
               "UIDeviceFamily":[2],
