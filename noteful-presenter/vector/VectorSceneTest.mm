@@ -150,8 +150,14 @@ static void checkNativeVectorRecording(id<MTLDevice> device,id<MTLCommandQueue> 
     for (BOOL raster:{NO,YES}) {
         NFNativeDisplayList *paper=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
             CGContextSetRGBFillColor(context,.55,.78,.92,1);
-            CGContextAddEllipseInRect(context,CGRectMake(3,6,192,136));
-            CGContextFillPath(context);
+            CGContextFillRect(context,CGRectMake(3,6,192,136));
+            CGContextSaveGState(context);
+            CGContextClipToRect(context,CGRectMake(8,17,181,111));
+            CGContextConcatCTM(context,CGAffineTransformMake(1.05,0,0,1.2,4,-6));
+            CGContextSetRGBFillColor(context,.11,.24,.51,.8);
+            const CGRect rules[]={CGRectMake(12,12,112,8),CGRectMake(19,42,158,1.3)};
+            CGContextFillRects(context,rules,2);
+            CGContextRestoreGState(context);
             CGContextSetBlendMode(context,raster?kCGBlendModeScreen:kCGBlendModeNormal);
             CGContextSetRGBFillColor(context,.88,.32,.75,.65);
             CGContextAddEllipseInRect(context,CGRectMake(73,21,92,66));
@@ -423,6 +429,16 @@ int main(void) {
             for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
             CGPDFDocumentRelease(composite);
         }
+        CGPDFDocumentRef resolvedPDF=makePDF(@"/DeviceRGB cs 0.78 0.66 0.35 sc 12 17 159 108 re f "
+                                            @"q /G1 gs 0.18 0.62 0.74 sc 55 31 65 56 re f Q");
+        CGPDFPageRef resolved=CGPDFDocumentGetPage(resolvedPDF,1);
+        assert(!NFReadVectorPDFPage(resolved,NULL,NULL));
+        NFIndependentPage *resolvedPage=[[NFIndependentPage alloc] initWithDevice:device
+            bounds:CGRectMake(0,0,200,150) paper:paper PDFPage:resolved ink:sample error:&error];
+        assert(resolvedPage&&!resolvedPage.requiresBackdropRasterization);
+        for (CGRect rect:cameras) checkViewport(resolvedPage,queue,texture,sample,rect,resolved);
+        CGPDFDocumentRelease(resolvedPDF);
+        printf("checked_pdf_color_operators_resolved_to_native_vector_fills\n");
         CGColorRelease(paper);
         printf("checking_rotated_and_cropped_pdf_placement\n");
         checkPlacedPDF(device,queue,texture,sample);

@@ -34,11 +34,11 @@ static CGPDFDocumentRef fixturePDF(void) {
     CGRect box=CGRectMake(0,0,840,1050);
     CGContextRef context=CGPDFContextCreate(consumer,&box,NULL);
     CGPDFContextBeginPage(context,NULL);
-    // The PDF contains a translucent multiply group. The page compiler
-    // exercises system PDF rendering with independent ink above it.
+    // Screen blending requires the system PDF renderer. Keep this case
+    // exercising the exact raster backdrop alongside native vector ink.
     CGContextSetRGBFillColor(context,.7,.87,.90,1);
     CGContextFillRect(context,CGRectMake(16,80,780,310));
-    CGContextSetBlendMode(context,kCGBlendModeMultiply);
+    CGContextSetBlendMode(context,kCGBlendModeScreen);
     CGContextSetRGBFillColor(context,.9,.55,.67,.61);
     CGContextFillEllipseInRect(context,CGRectMake(175,104,510,180));
     CGPDFContextEndPage(context);

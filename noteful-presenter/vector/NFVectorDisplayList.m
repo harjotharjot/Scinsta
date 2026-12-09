@@ -13,6 +13,9 @@ typedef struct {
     CGPathRef (*path)(const void *);
     CGAffineTransform (*transform)(const void *);
     unsigned (*mode)(const void *);
+    CFDataRef (*copyRects)(const void *);
+    CGAffineTransform (*rectTransform)(const void *);
+    unsigned (*rectMode)(const void *);
     CGColorRef (*color)(const void *);
     CGFloat (*alpha)(const void *);
     unsigned (*blend)(const void *);
@@ -25,7 +28,9 @@ typedef struct {
     const void *(*clipAt)(const void *,size_t);
     unsigned (*clipType)(const void *);
     unsigned pathType, normalMode, evenOddMode, normalBlend, multiplyBlend,rectClipType;
+    unsigned rectType,rectFillMode;
     BOOL pathInRecordingSpace,embeddedClipRect,hasRectClipType,brokenClipGetter,verified;
+    BOOL rectsVerified,rectsInRecordingSpace;
 } NFEntryAPI;
 
 static BOOL finiteRect(CGRect r) {
@@ -90,6 +95,68 @@ static void fillProbe(CGContextRef context,CGRect bounds,BOOL alternate) {
     else CGContextFillPath(context);
 }
 
+static void calibrateRectEntries(NFEntryAPI *result) {
+    NFEntryAPI api=*result;
+    if (!api.copyRects||!api.rectTransform||!api.rectMode) return;
+    const CGRect first=CGRectMake(4,5,8,9), second=CGRectMake(19,18,12,7);
+    const CGAffineTransform transform=CGAffineTransformMake(1.5,0,0,.75,13,8);
+    NFNativeDisplayList *probe=[NFNativeDisplayList recordBounds:CGRectMake(0,0,120,120)
+        draw:^BOOL(CGContextRef context) {
+            const CGRect boxes[]={first,second};
+            CGContextConcatCTM(context,transform);
+            CGContextFillRects(context,boxes,2);
+            return YES;
+        }];
+    if (probe.entryCount!=1) return;
+    [probe enumerateEntries:^(const void *entry,__unused bool *stop) {
+        unsigned kind=api.type(entry);
+        if (kind==api.pathType||api.blend(entry)!=api.normalBlend) return;
+        CFDataRef data=api.copyRects(entry);
+        if (!data) return;
+        if (CFGetTypeID(data)==CFDataGetTypeID()&&CFDataGetLength(data)==(CFIndex)(2*sizeof(CGRect))) {
+            CGRect stored[2];
+            memcpy(stored,CFDataGetBytePtr(data),sizeof(stored));
+            CGRect expected0=CGRectApplyAffineTransform(first,transform);
+            CGRect expected1=CGRectApplyAffineTransform(second,transform);
+            CGAffineTransform recorded=api.rectTransform(entry);
+            result->rectsInRecordingSpace=rectNear(stored[0],expected0)&&rectNear(stored[1],expected1);
+            result->rectsVerified=result->rectsInRecordingSpace||
+                (rectNear(CGRectApplyAffineTransform(stored[0],recorded),expected0)&&
+                 rectNear(CGRectApplyAffineTransform(stored[1],recorded),expected1));
+            result->rectType=kind;
+            result->rectFillMode=api.rectMode(entry);
+        }
+        CFRelease(data);
+    }];
+}
+
+static CGPathRef copyRectangleOutline(NFEntryAPI api,const void *entry) {
+    CFDataRef data=api.copyRects(entry);
+    if (!data) return NULL;
+    CFIndex signedLength=CFDataGetLength(data);
+    size_t length=signedLength>0?(size_t)signedLength:0;
+    CGMutablePathRef outline=NULL;
+    if (length>0&&length%sizeof(CGRect)==0&&length<=512*sizeof(CGRect)) {
+        size_t count=(size_t)length/sizeof(CGRect);
+        CGRect rects[512];
+        memcpy(rects,CFDataGetBytePtr(data),(size_t)length);
+        BOOL valid=YES;
+        for (size_t i=0;i<count&&valid;i++) {
+            valid=finiteRect(rects[i]);
+            // Quartz can accumulate alpha when rectangles overlap. Keep
+            // those entries in the original renderer until modeled exactly.
+            for (size_t j=0;j<i&&valid;j++) valid=CGRectIsEmpty(CGRectIntersection(rects[i],rects[j]));
+        }
+        if (valid) {
+            outline=CGPathCreateMutable();
+            CGAffineTransform transform=api.rectsInRecordingSpace?CGAffineTransformIdentity:api.rectTransform(entry);
+            if (outline) CGPathAddRects(outline,&transform,rects,count);
+        }
+    }
+    CFRelease(data);
+    return outline;
+}
+
 static NFEntryAPI loadEntryAPI(NSString **reason) {
     NFEntryAPI api={0};
     void *framework=dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",RTLD_LOCAL|RTLD_NOLOAD);
@@ -101,6 +168,9 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
     NF_ENTRY(path,"CGDisplayListEntryPathGetPath");
     NF_ENTRY(transform,"CGDisplayListEntryPathGetCTM");
     NF_ENTRY(mode,"CGDisplayListEntryPathGetDrawingMode");
+    api.copyRects=dlsym(framework,"CGDisplayListEntryRectsCopyRects");
+    api.rectTransform=dlsym(framework,"CGDisplayListEntryRectsGetCTM");
+    api.rectMode=dlsym(framework,"CGDisplayListEntryRectsGetDrawingMode");
     NF_ENTRY(color,"CGDisplayListEntryStateGetFillColor");
     NF_ENTRY(alpha,"CGDisplayListEntryStateGetAlpha");
     NF_ENTRY(blend,"CGDisplayListEntryStateGetCompositeOperation");
@@ -214,6 +284,7 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
     verified.verified=valid&&index==3&&verified.normalMode!=verified.evenOddMode&&
         verified.normalBlend!=verified.multiplyBlend;
     if (!verified.verified) *reason=failure?:@"Core Graphics collapsed the geometry probe modes";
+    else calibrateRectEntries(&verified);
     return verified;
 }
 
@@ -236,12 +307,15 @@ NSArray<NFVectorPaint *> *NFImportVectorDisplayList(NFNativeDisplayList *list,CG
     __block NSUInteger visited=0;
     [list enumerateEntries:^(const void *entry,bool *stop) {
         visited++;
-        if (api.type(entry)!=api.pathType||unsupportedEntry(api,entry)) {
+        unsigned kind=api.type(entry);
+        BOOL rectangles=api.rectsVerified&&kind==api.rectType;
+        if ((!rectangles&&kind!=api.pathType)||unsupportedEntry(api,entry)) {
             failure=@"The recording contains an unsupported native drawing operation";
             *stop=true;return;
         }
-        unsigned mode=api.mode(entry),operation=api.blend(entry);
-        if ((mode!=api.normalMode&&mode!=api.evenOddMode)||
+        unsigned mode=rectangles?api.rectMode(entry):api.mode(entry),operation=api.blend(entry);
+        BOOL supportedMode=rectangles?mode==api.rectFillMode:(mode==api.normalMode||mode==api.evenOddMode);
+        if (!supportedMode||
             (operation!=api.normalBlend&&operation!=api.multiplyBlend)) {
             failure=@"The recording uses an unsupported native fill or blend mode";
             *stop=true;return;
@@ -256,20 +330,20 @@ NSArray<NFVectorPaint *> *NFImportVectorDisplayList(NFNativeDisplayList *list,CG
             clip=CGRectIntersection(clip,recorded);
         }
         if (CGRectIsEmpty(clip)) return;
-        CGPathRef path=api.path(entry);
+        CGPathRef path=rectangles?NULL:api.path(entry);
         CGColorRef color=api.color(entry);
         CGFloat alpha=api.alpha(entry);
-        if (!path||!color||!isfinite(alpha)||alpha<0||alpha>1) {
+        if ((!rectangles&&!path)||!color||!isfinite(alpha)||alpha<0||alpha>1) {
             failure=@"The recording has an invalid native fill";
             *stop=true;return;
         }
-        CGAffineTransform transform=api.pathInRecordingSpace?CGAffineTransformIdentity:api.transform(entry);
-        CGPathRef outline=CGPathCreateCopyByTransformingPath(path,&transform);
+        CGAffineTransform transform=rectangles||api.pathInRecordingSpace?CGAffineTransformIdentity:api.transform(entry);
+        CGPathRef outline=rectangles?copyRectangleOutline(api,entry):CGPathCreateCopyByTransformingPath(path,&transform);
         CGColorRef adjusted=CGColorCreateCopyWithAlpha(color,CGColorGetAlpha(color)*alpha);
         if (!outline||!adjusted) failure=@"Unable to retain native fill geometry";
         else if (!CGPathIsEmpty(outline)) {
             NFVectorPaint *paint=[[NFVectorPaint alloc] initWithOutline:outline color:adjusted clip:clip
-                evenOdd:mode==api.evenOddMode blend:operation==api.multiplyBlend?NFVectorBlendMultiply:NFVectorBlendNormal];
+                evenOdd:!rectangles&&mode==api.evenOddMode blend:operation==api.multiplyBlend?NFVectorBlendMultiply:NFVectorBlendNormal];
             if (paint) [paints addObject:paint];
             else failure=@"The recording has invalid vector geometry";
         }
