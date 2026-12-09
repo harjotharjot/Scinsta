@@ -22,6 +22,9 @@ jobs:
       - name: Compile and exercise vector fills and camera reversals
         run: |
           mkdir -p out
+          xcrun clang -std=c17 -O2 -Wall -Wextra -Werror -framework CoreGraphics \
+            noteful-presenter/tests/CGDisplayListABI.c -o "$RUNNER_TEMP/nf-display-list-abi"
+          "$RUNNER_TEMP/nf-display-list-abi" > out/coregraphics-abi.txt
           for file in noteful-presenter/vector/NFIndependentPage.m noteful-presenter/vector/NFVectorDisplayList.m noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
             xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$file" \
               -o "$RUNNER_TEMP/$(basename "$file" .m).o"

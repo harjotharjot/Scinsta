@@ -82,6 +82,8 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
         fillProbe(context,plain,NO);
         CGContextSaveGState(context);
         CGContextClipToRect(context,clip);
+        CGRect observed=CGContextGetClipBoundingBox(context);
+        if (!rectNear(observed,clip)) return NO;
         CGContextSetAlpha(context,.625);
         CGContextSetBlendMode(context,kCGBlendModeMultiply);
         CGContextSetRGBFillColor(context,.7,.5,.1,.8);
@@ -150,8 +152,8 @@ static NFEntryAPI loadEntryAPI(NSString **reason) {
             CGRect sampled=stack?api.clipBounds(stack):CGRectNull;
             size_t clips=stack?api.clipCount(stack):0;
             const void *first=clips?api.clipAt(stack,0):NULL;
-            failure=[NSString stringWithFormat:@"Geometry probe entry %u has alpha %g, color alpha %g, %zu clips, first type %u, bounds (%g,%g,%g,%g)",
-                visit,api.alpha(entry),CGColorGetAlpha(color),clips,first?api.clipType(first):0,
+            failure=[NSString stringWithFormat:@"Geometry probe entry %u has alpha %g, color alpha %g, clip stack %@, %zu clips, first type %u, bounds (%g,%g,%g,%g)",
+                visit,api.alpha(entry),CGColorGetAlpha(color),stack?@"present":@"absent",clips,first?api.clipType(first):0,
                 sampled.origin.x,sampled.origin.y,sampled.size.width,sampled.size.height];
             *stop=true;
         }
