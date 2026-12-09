@@ -21,6 +21,13 @@ typedef struct {
 // A caller must still establish complete composition and revision identity.
 FOUNDATION_EXPORT BOOL NFSourceComparePage(NFIndependentPage *page, id<MTLDevice> device,
     NSArray<NFSourcePageSample *> *samples, NFSourceFidelityReport * _Nullable report);
+// Full-page approval requires references covering the complete model bounds,
+// not merely the visible viewport. References may be whole-page images drawn
+// directly by the host compositor; no native tile cache is required.
+// A structurally complete host snapshot is still required independently.
+FOUNDATION_EXPORT BOOL NFSourceCompareWholePage(NFIndependentPage *page, id<MTLDevice> device,
+    NSArray<NFSourcePageSample *> *samples, NFSourceFidelityReport * _Nullable report);
+
 // Convert the host's complete, ordered native paper and object recordings into
 // the independent renderer. Unsupported operations reject the whole page.
 // This creates a candidate, not an approval to replace native rendering.
