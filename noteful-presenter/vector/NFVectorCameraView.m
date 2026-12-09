@@ -6,6 +6,7 @@
 @property(nonatomic,strong) NFPreparedBackdrop *backdrop;
 @property(nonatomic) uint64_t revision;
 @property(nonatomic) uint64_t sequence;
+@property(nonatomic) uint64_t generation;
 @property(nonatomic) CGRect camera;
 @property(nonatomic) CGSize size;
 @property(nonatomic) CFTimeInterval cameraTime;
@@ -22,7 +23,6 @@
     dispatch_queue_t _preparePDF;
     BOOL _preparing;
     BOOL _deliveringPreparedFrame;
-    BOOL _quartzDrawableRejected;
     NSUInteger _inFlightFrames;
     NSUInteger _peakInFlightFrames;
     NFPreparedCameraFrame *_readyFrame;
@@ -110,7 +110,6 @@
     (void)view;
     (void)size;
     [self invalidateSubmissionState];
-    _quartzDrawableRejected=NO;
 }
 
 - (BOOL)installPage:(NFIndependentPage *)page revision:(uint64_t)revision {
@@ -178,13 +177,14 @@
 
 - (void)finishPreparing:(NFPreparedCameraFrame *)frame result:(NFIndependentFrameResult)result {
     _preparing=NO;
+    if (frame.generation!=_submissionGeneration || self.revision!=frame.revision ||
+        !CGSizeEqualToSize(self.drawableSize,frame.size)) {
+        [self skip:NFVectorFrameSkipSupersededRevision];
+        return;
+    }
     if (result!=NFIndependentFrameEncoded) {
         if (frame.sequence==_nextSequence) _requestedRevision=0;
         [self encodingFailed:result];
-        return;
-    }
-    if (self.revision!=frame.revision || !CGSizeEqualToSize(self.drawableSize,frame.size)) {
-        [self skip:NFVectorFrameSkipSupersededRevision];
         return;
     }
     // Exactly one unpublished preparation may exist. The GPU can own at
@@ -203,7 +203,8 @@
 - (void)requestLatestPDF {
     NFIndependentPage *page=self.page;
     if (!page.requiresBackdropRasterization||self.paused||!self.window) return;
-    if (page.supportsDirectQuartzBackdrop&&!_quartzDrawableRejected) return;
+    // Probe and prepare Quartz surfaces only on the preparation queue.
+    // Direct drawable rendering is not validated on physical devices.
     CGRect camera=_viewport;
     CGSize size=self.drawableSize;
     if (!isfinite(size.width)||!isfinite(size.height)||size.width<1||size.height<1||
@@ -229,6 +230,7 @@
     NFPreparedCameraFrame *frame=[NFPreparedCameraFrame new];
     frame.revision=self.revision;
     frame.sequence=++_nextSequence;
+    frame.generation=_submissionGeneration;
     frame.camera=camera;
     frame.size=size;
     frame.cameraTime=_cameraTime;
@@ -238,10 +240,12 @@
     _requestedAt=now;
     _preparing=YES;
     dispatch_async(_preparePDF,^{
-        NFIndependentFrameResult result;
-        frame.backdrop=[page rasterizeBackdropForViewport:camera width:(NSUInteger)size.width
-                                                   height:(NSUInteger)size.height result:&result];
-        dispatch_async(dispatch_get_main_queue(),^{[self finishPreparing:frame result:result];});
+        @autoreleasepool {
+            NFIndependentFrameResult result=NFIndependentFrameInvalidTarget;
+            frame.backdrop=[page rasterizeBackdropForViewport:camera width:(NSUInteger)size.width
+                                                       height:(NSUInteger)size.height result:&result];
+            dispatch_async(dispatch_get_main_queue(),^{[self finishPreparing:frame result:result];});
+        }
     });
 }
 
@@ -274,7 +278,8 @@
         BOOL success=completed.status==MTLCommandBufferStatusCompleted;
         if (success) return;
         dispatch_async(dispatch_get_main_queue(),^{
-            if (frame.sequence==self->_nextSequence) self->_requestedRevision=0;
+            if (frame.generation==self->_submissionGeneration&&frame.sequence==self->_nextSequence)
+                self->_requestedRevision=0;
         });
     }];
     [self submit:commands drawable:drawable revision:frame.revision cameraTime:frame.cameraTime];
@@ -291,8 +296,7 @@
         if (!_deliveringPreparedFrame) [self requestLatestPDF];
         return;
     }
-    BOOL quartz=page.supportsDirectQuartzBackdrop&&!_quartzDrawableRejected;
-    if (page.requiresBackdropRasterization&&!quartz) {
+    if (page.requiresBackdropRasterization) {
         [self presentPreparedFrameInView:view];
         if (!_deliveringPreparedFrame) [self requestLatestPDF];
         return;
@@ -307,13 +311,7 @@
         return;
     }
     id<MTLCommandBuffer> commands=[_queue commandBuffer];
-    NFIndependentFrameResult result=quartz?
-        [page drawQuartzBackdropForViewport:camera texture:frame.texture commandBuffer:commands]:
-        [page prepareViewport:camera texture:frame.texture commandBuffer:commands];
-    if (result==NFIndependentFrameQuartzTargetUnsupported) {
-        _quartzDrawableRejected=YES;
-        [self requestLatestPDF];
-    }
+    NFIndependentFrameResult result=[page prepareViewport:camera texture:frame.texture commandBuffer:commands];
     if (result==NFIndependentFrameEncoded)
         [self submit:commands drawable:frame revision:self.revision cameraTime:_cameraTime];
     else [self encodingFailed:result];
