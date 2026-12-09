@@ -48,7 +48,7 @@ static uint64_t jobNumber;
 static double renderLatency=.035;
 // Main-thread instrumentation; bounded memory, no I/O in the rendering loop.
 typedef struct { double t,a,b,c,d; uint64_t layer; uint32_t frame; uint16_t event; } NFEvent;
-enum { NF_CAP=100000, NF_EVENT_COUNT=92 };
+enum { NF_CAP=100000, NF_EVENT_COUNT=97 };
 static NFEvent events[NF_CAP];
 static NSUInteger nEvents, dropped;
 static uint32_t diagFrame;
@@ -75,7 +75,8 @@ static NSString *const eventNames[] = {
  @"drawable_superseded",@"drawable_presented",@"drawable_hidden",
  @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera",@"drawable_committed",@"drawable_discarded",@"drawable_partial",@"drawable_gpu_completed",@"drawable_behind_native",@"drawable_acquired",
  @"independent_native_source",@"independent_native_pixels",@"native_producer_armed",@"native_producer_pixels",
- @"native_producer_gpu_pixels",@"native_producer_gpu_pixels_on_top"
+ @"native_producer_gpu_pixels",@"native_producer_gpu_pixels_on_top",
+ @"whole_page_reference",@"whole_page_verdict",@"revision_components",@"handoff_state",@"input_state"
 };
 _Static_assert(sizeof(eventNames)/sizeof(eventNames[0])==NF_EVENT_COUNT,"Viewport event table size");
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
@@ -824,7 +825,9 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
 #if NF_ENABLE_INDEPENDENT_HANDOFF
   NSMutableArray<NSValue *> *referenceRegions=[NSMutableArray arrayWithCapacity:grids.count];
   for (NFReplayGrid *grid in grids) [referenceRegions addObject:[NSValue valueWithCGRect:grid.rect]];
-  if (!NFSourceRegionsCoverRect(referenceRegions,state.replayBounds)) {
+  BOOL completeCoverage=NFSourceRegionsCoverRect(referenceRegions,state.replayBounds);
+  ev(92,layer,grids.count,completeCoverage,state.replayBounds.size.width,state.replayBounds.size.height);
+  if (!completeCoverage) {
     // A viewport-only reference cannot approve the entire page.
     state.replayRetry=CACurrentMediaTime()+.5;
     return;
@@ -878,6 +881,7 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           ev(87,live,result.pixels,result.different,result.interior,result.textured);
           if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
 #if NF_ENABLE_INDEPENDENT_HANDOFF
+          ev(93,live,matched,report.comparedSamples,report.rejectedSamples,report.texturedSamples);
           if (!matched||inputBlocksReplay()) return;
           state.completePageVerified=YES;
           state.presenter=[[NFDrawablePresenter alloc] initWithIndependentPage:scene device:device
@@ -960,7 +964,11 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   if (!primary||!capturing||![s.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
     [s.presenter hide];return;
   }
-  if (inputBlocksReplay()) {ev(78,l,1,0,0,0);[s.presenter hide];return;}
+  if (inputBlocksReplay()) {ev(78,l,1,0,0,0);[s.presenter hide];
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+    ev(96,l,pencilDown,singleTouch,pinchTouch,MAX(0,editUntil-CACurrentMediaTime()));
+#endif
+    return;}
   DrawPayload payload={0};
   if (!payloadFor(l,&payload)) {resetReplay(s);ev(78,l,2,0,0,0);return;}
   NFContentToken *token=contentToken(&payload,YES);
@@ -976,6 +984,15 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
 #endif
   s.replayPreview=preview;
   if (snapshotChanged||previewChanged) {
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+    unsigned changedMask=(!s.replayToken||token.rep!=s.replayToken.rep?1:0)|
+        (!s.replayToken||token.objects!=s.replayToken.objects?2:0)|
+        (s.replayPage!=payload.storage[0]?4:0)|
+        (![s.replayStyle isEqualToData:style]?8:0)|
+        (s.replayContainer!=container?16:0)|
+        (!CGRectEqualToRect(s.replayBounds,l.bounds)?32:0);
+    ev(94,l,changedMask,previewChanged,zoom,s.completePageVerified);
+#endif
     resetReplay(s);
     s.replayToken=token;s.replayPage=payload.storage[0];s.replayStyle=style;s.replayContainer=container;s.replayBounds=l.bounds;
     ev(77,l,snapshotChanged,previewChanged,preview,0);
@@ -1011,6 +1028,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   CGRect viewport=[l convertRect:window.bounds fromLayer:window];
   CGSize size=replayPixelSize(s.window);
 #if NF_ENABLE_INDEPENDENT_HANDOFF
+  ev(95,l,s.completePageVerified,s.presenter!=nil,zoom,pinchTouch);
   if (!s.completePageVerified) {[s.presenter hide];return;}
   // From this point on, the entire immutable page is available to the
   // independent encoder. Camera movement never requests reference tiles.
