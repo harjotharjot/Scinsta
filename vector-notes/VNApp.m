@@ -56,10 +56,10 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     return paints;
 }
 
-@interface VNCanvas : NFVectorCameraView
+@interface VNInputSurface : UIView
 @property(nonatomic,copy) void (^pencilInput)(UITouch *, UIEvent *, NSInteger);
 @end
-@implementation VNCanvas
+@implementation VNInputSurface
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *t in touches) if (t.type==UITouchTypePencil && self.pencilInput) self.pencilInput(t,event,0);
 }
@@ -72,6 +72,18 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     for (UITouch *t in touches) if (t.type==UITouchTypePencil && self.pencilInput) self.pencilInput(t,event,3);
 }
+@end
+
+@interface VNPageSlot : NSObject
+@property(nonatomic,strong) UIView *clip;
+@property(nonatomic,strong) NFVectorCameraView *canvas;
+@property(nonatomic,strong) NFIndependentPage *base;
+@property(nonatomic,strong) NFIndependentPage *scene;
+@property(nonatomic,copy) NSString *key;
+@property(nonatomic) NSUInteger index;
+@property(nonatomic) BOOL preparing;
+@end
+@implementation VNPageSlot
 @end
 
 // A reusable, scrollable library/page list rather than an unbounded action sheet.
@@ -107,7 +119,20 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
 @interface VNEditor : UIViewController <UIDocumentPickerDelegate,UIGestureRecognizerDelegate>
 @end
 @implementation VNEditor {
-    VNCanvas *_canvas;
+    NFVectorCameraView *_canvas;
+    VNInputSurface *_inputSurface;
+    UIView *_documentView;
+    NSMutableDictionary<NSString *,VNPageSlot *> *_slots;
+    NSMutableArray<NSValue *> *_pageRects;
+    CGRect _documentCamera;
+    NSUInteger _documentGeneration;
+    BOOL _layoutInProgress;
+    UIScrollView *_tabScroll;
+    UIStackView *_tabs;
+    NSMutableArray<NSURL *> *_openTabs;
+    NSMutableDictionary<NSString *,NSString *> *_tabTitles;
+    NSMutableDictionary<NSString *,NSValue *> *_tabCameras;
+    dispatch_queue_t _pageQueue;
     UIStackView *_toolbar;
     UISegmentedControl *_tools, *_widths, *_palette;
     UILabel *_pageLabel;
@@ -168,25 +193,30 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor=UIColor.whiteColor;
-    _canvas=[[VNCanvas alloc] initWithFrame:self.view.bounds device:MTLCreateSystemDefaultDevice()];
+    self.view.backgroundColor=[UIColor colorWithRed:.16 green:.25 blue:.39 alpha:1];
+    _documentView=[[UIView alloc] initWithFrame:self.view.bounds];_documentView.backgroundColor=[UIColor colorWithWhite:.79 alpha:1];_documentView.clipsToBounds=YES;
+    [self.view addSubview:_documentView];
+    _canvas=[[NFVectorCameraView alloc] initWithFrame:_documentView.bounds device:MTLCreateSystemDefaultDevice()];
     if (!_canvas) { [self alert:@"Metal is unavailable on this device."]; return; }
     _canvas.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
     _canvas.multipleTouchEnabled=YES;
     _canvas.preferredFramesPerSecond=MIN(120,UIScreen.mainScreen.maximumFramesPerSecond);
-    [self.view addSubview:_canvas];
+    _slots=[NSMutableDictionary dictionary];_pageRects=[NSMutableArray array];
+    _openTabs=[NSMutableArray array];_tabTitles=[NSMutableDictionary dictionary];_tabCameras=[NSMutableDictionary dictionary];
+    _pageQueue=dispatch_queue_create("com.scinsta.vectornotes.page-preparation",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+    _inputSurface=[[VNInputSurface alloc] initWithFrame:_documentView.bounds];_inputSurface.backgroundColor=UIColor.clearColor;_inputSurface.multipleTouchEnabled=YES;[_documentView addSubview:_inputSurface];
     // The same MTKView, two-in-flight driver and camera mailbox as the fixture.
     for (UIGestureRecognizer *g in [_canvas.gestureRecognizers copy]) [_canvas removeGestureRecognizer:g];
     UIPinchGestureRecognizer *pinch=[[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(pinch:)];
     UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)];
     pan.maximumNumberOfTouches=1;pan.minimumNumberOfTouches=1;
     for (UIGestureRecognizer *g in @[pinch,pan]) {
-        g.allowedTouchTypes=@[@(UITouchTypeDirect)];g.delegate=self;[_canvas addGestureRecognizer:g];
+        g.allowedTouchTypes=@[@(UITouchTypeDirect)];g.delegate=self;[_inputSurface addGestureRecognizer:g];
     }
     _liveInk=[CAShapeLayer layer]; _liveInk.fillColor=UIColor.blackColor.CGColor;
     _liveInk.fillRule=kCAFillRuleNonZero; [_canvas.layer addSublayer:_liveInk];
     __weak VNEditor *weakSelf=self;
-    _canvas.pencilInput=^(UITouch *t,UIEvent *e,NSInteger phase){[weakSelf input:t event:e phase:phase];};
+    _inputSurface.pencilInput=^(UITouch *t,UIEvent *e,NSInteger phase){[weakSelf input:t event:e phase:phase];};
     _canvas.didPresentFrame=^(uint64_t revision,CFTimeInterval cameraTime,CFTimeInterval presented) {
         (void)cameraTime;
         VNEditor *s=weakSelf;if (!s||presented<=0) return;
@@ -227,11 +257,16 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     _presentButton=[self button:@"Present" action:@selector(togglePresenter)];
     UIStackView *bottom=[[UIStackView alloc] initWithArrangedSubviews:@[[self button:@"Import PDF" action:@selector(importPDF)],[self button:@"◀" action:@selector(previous)],_pageLabel,[self button:@"▶" action:@selector(next)],[self button:@"Pages" action:@selector(pageList)],[self button:@"Fit" action:@selector(fit)],_presentButton]];
     for(UIStackView *row in @[top,bottom]) {row.spacing=8;row.alignment=UIStackViewAlignmentCenter;row.distribution=UIStackViewDistributionEqualSpacing;}
-    _toolbar=[[UIStackView alloc] initWithArrangedSubviews:@[top,bottom]];
+    _tabs=[[UIStackView alloc] init];_tabs.axis=UILayoutConstraintAxisHorizontal;_tabs.spacing=3;_tabs.alignment=UIStackViewAlignmentFill;
+    _tabScroll=[UIScrollView new];_tabScroll.showsHorizontalScrollIndicator=NO;_tabScroll.backgroundColor=[UIColor colorWithRed:.16 green:.25 blue:.39 alpha:1];
+    _tabs.translatesAutoresizingMaskIntoConstraints=NO;[_tabScroll addSubview:_tabs];
+    [NSLayoutConstraint activateConstraints:@[[_tabs.leadingAnchor constraintEqualToAnchor:_tabScroll.contentLayoutGuide.leadingAnchor constant:6],[_tabs.trailingAnchor constraintEqualToAnchor:_tabScroll.contentLayoutGuide.trailingAnchor constant:-6],[_tabs.topAnchor constraintEqualToAnchor:_tabScroll.contentLayoutGuide.topAnchor],[_tabs.bottomAnchor constraintEqualToAnchor:_tabScroll.contentLayoutGuide.bottomAnchor],[_tabs.heightAnchor constraintEqualToAnchor:_tabScroll.frameLayoutGuide.heightAnchor]]];
+    [_tabScroll.heightAnchor constraintEqualToConstant:36].active=YES;
+    _toolbar=[[UIStackView alloc] initWithArrangedSubviews:@[_tabScroll,top,bottom]];
     _toolbar.axis=UILayoutConstraintAxisVertical;_toolbar.spacing=8;_toolbar.layoutMargins=UIEdgeInsetsMake(8,12,8,12);_toolbar.layoutMarginsRelativeArrangement=YES;
-    _toolbar.backgroundColor=[UIColor colorWithWhite:1 alpha:.98];_toolbar.layer.cornerRadius=12;
+    _toolbar.backgroundColor=[UIColor colorWithWhite:.97 alpha:1];_toolbar.layer.cornerRadius=0;
     _toolbar.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:_toolbar];
-    [NSLayoutConstraint activateConstraints:@[[_toolbar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:4],[_toolbar.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:8],[_toolbar.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-8]]];
+    [NSLayoutConstraint activateConstraints:@[[_toolbar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],[_toolbar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],[_toolbar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]]];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displayChanged:) name:UIScreenDidConnectNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displayChanged:) name:UIScreenDidDisconnectNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(displayChanged:) name:UIScreenModeDidChangeNotification object:nil];
@@ -243,8 +278,12 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (!_canvas) return;
-    CGSize size=_canvas.bounds.size;
+    CGFloat top=CGRectGetMaxY(_toolbar.frame);
+    _documentView.frame=CGRectMake(0,top,self.view.bounds.size.width,MAX(1,self.view.bounds.size.height-top-self.view.safeAreaInsets.bottom));
+    _inputSurface.frame=_documentView.bounds;
+    CGSize size=_documentView.bounds.size;
     if (!CGSizeEqualToSize(size,_oldSize)&&size.width>0&&size.height>0) { _oldSize=size;[self fit]; }
+    else [self layoutDocument];
 }
 - (NSString *)pageKey { return (_pageNumber>0&&_pageNumber<=_pageOrder.count)?_pageOrder[_pageNumber-1]:nil; }
 - (NSURL *)inkURL:(NSString *)key folder:(NSURL *)folder {
@@ -305,10 +344,11 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     _pages=[NSMutableDictionary dictionary];_pageOrder=[NSMutableArray array];_pdfPages=[NSMutableDictionary dictionary];_legacyPages=NO;
     _pageCount=pdf?CGPDFDocumentGetNumberOfPages(pdf):1;_pageNumber=1;
     for(NSUInteger i=1;i<=_pageCount;i++){NSString *key=NSUUID.UUID.UUIDString;[_pageOrder addObject:key];if(pdf)_pdfPages[key]=@(i);}
-    [self loadPage];if([self save])[NSUserDefaults.standardUserDefaults setObject:folder.lastPathComponent forKey:@"lastNotebook"];
+    [self resetDocument];[self registerTab];[self loadPage];if([self save])[NSUserDefaults.standardUserDefaults setObject:folder.lastPathComponent forKey:@"lastNotebook"];
 }
 - (void)openFolder:(NSURL *)folder {
     if(_drawing||![self save])return;
+    if(_folder&&!CGRectIsEmpty(_documentCamera))_tabCameras[_folder.lastPathComponent]=[NSValue valueWithCGRect:_documentCamera];
     NSData *raw=[NSData dataWithContentsOfURL:[folder URLByAppendingPathComponent:@"notes.json"]];
     NSDictionary *d=raw?[NSJSONSerialization JSONObjectWithData:raw options:0 error:nil]:nil;
     if (![d isKindOfClass:NSDictionary.class]) {[self alert:@"Could not read notebook."];return;}
@@ -335,7 +375,8 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     _legacyPages=legacy;_pages=legacy&&[d[@"pages"] isKindOfClass:NSDictionary.class]?[d[@"pages"] mutableCopy]:[NSMutableDictionary dictionary];
     _pageOrder=order;_pdfPages=mapping;_pageCount=order.count;_pageNumber=MAX(1,MIN(_pageCount,[d[@"current"] unsignedIntegerValue]));
     [NSUserDefaults.standardUserDefaults setObject:folder.lastPathComponent forKey:@"lastNotebook"];
-    [self loadPage];
+    [self resetDocument];[self registerTab];[self loadPage];
+    NSValue *saved=_tabCameras[folder.lastPathComponent];if(saved){_documentCamera=saved.CGRectValue;[self layoutDocument];}
 }
 - (NSArray *)inkForKey:(NSString *)key {
     NSArray *cached=_pages[key];if(cached)return cached;
@@ -348,6 +389,121 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
 - (CGPDFPageRef)currentPDFPage {
     NSUInteger index=[_pdfPages[self.pageKey] unsignedIntegerValue];
     return _pdf&&index&&index<=CGPDFDocumentGetNumberOfPages(_pdf)?CGPDFDocumentGetPage(_pdf,index):NULL;
+}
+- (void)registerTab {
+    if(!_folder)return;if(![_openTabs containsObject:_folder])[_openTabs addObject:_folder];
+    _tabTitles[_folder.lastPathComponent]=_title?:@"Notebook";[self refreshTabs];
+}
+- (void)refreshTabs {
+    for(UIView *v in [_tabs.arrangedSubviews copy]){[_tabs removeArrangedSubview:v];[v removeFromSuperview];}
+    for(NSUInteger i=0;i<_openTabs.count;i++){
+        NSURL *folder=_openTabs[i];BOOL active=[folder isEqual:_folder];
+        UIButton *b=[self button:_tabTitles[folder.lastPathComponent]?:@"Notebook" action:@selector(switchTab:)];
+        b.tag=i;b.titleLabel.lineBreakMode=NSLineBreakByTruncatingTail;b.contentEdgeInsets=UIEdgeInsetsMake(0,12,0,8);
+        b.backgroundColor=active?UIColor.whiteColor:[UIColor colorWithRed:.23 green:.35 blue:.52 alpha:1];[b setTitleColor:active?[UIColor colorWithRed:.13 green:.24 blue:.39 alpha:1]:UIColor.whiteColor forState:UIControlStateNormal];
+        UIButton *close=[self button:@"×" action:@selector(closeTab:)];close.tag=i;[close setTitleColor:active?UIColor.darkGrayColor:UIColor.whiteColor forState:UIControlStateNormal];[close.widthAnchor constraintEqualToConstant:28].active=YES;
+        UIStackView *tab=[[UIStackView alloc] initWithArrangedSubviews:@[b,close]];tab.backgroundColor=b.backgroundColor;tab.layer.cornerRadius=6;tab.clipsToBounds=YES;
+        [b.widthAnchor constraintLessThanOrEqualToConstant:210].active=YES;[_tabs addArrangedSubview:tab];
+    }
+}
+- (void)switchTab:(UIButton *)button {
+    if(_drawing||button.tag>=_openTabs.count)return;NSURL *folder=_openTabs[button.tag];if([folder isEqual:_folder])return;
+    if(_folder)_tabCameras[_folder.lastPathComponent]=[NSValue valueWithCGRect:_documentCamera];[self openFolder:folder];
+}
+- (void)closeTab:(UIButton *)button {
+    if(_drawing||button.tag>=_openTabs.count)return;NSURL *folder=_openTabs[button.tag];BOOL active=[folder isEqual:_folder];
+    if(active&&![self save])return;
+    if(active&&_openTabs.count>1){NSURL *next=_openTabs[button.tag==0?1:button.tag-1];[self openFolder:next];if([_folder isEqual:folder])return;}
+    [_openTabs removeObject:folder];[self refreshTabs];if(active&&!_openTabs.count)[self library];
+}
+- (CGRect)boundsForKey:(NSString *)key {
+    NSUInteger index=[_pdfPages[key] unsignedIntegerValue];CGPDFPageRef page=_pdf&&index&&index<=CGPDFDocumentGetNumberOfPages(_pdf)?CGPDFDocumentGetPage(_pdf,index):NULL;
+    if(!page)return CGRectMake(0,0,840,1080);
+    CGRect box=CGPDFPageGetBoxRect(page,kCGPDFCropBox);if(abs(CGPDFPageGetRotationAngle(page))%180==90)box.size=CGSizeMake(box.size.height,box.size.width);
+    return box.size.width>0&&box.size.height>0?CGRectMake(0,0,840,840*box.size.height/box.size.width):CGRectMake(0,0,840,1080);
+}
+- (void)resetDocument {
+    ++_documentGeneration;
+    for(VNPageSlot *slot in _slots.allValues){slot.canvas.paused=YES;[slot.clip removeFromSuperview];}
+    [_slots removeAllObjects];[_pageRects removeAllObjects];
+    CGFloat y=18;for(NSString *key in _pageOrder){CGRect b=[self boundsForKey:key];b.origin=CGPointMake(0,y);[_pageRects addObject:[NSValue valueWithCGRect:b]];y+=b.size.height+18;}
+    _documentCamera=CGRectZero;
+}
+- (VNPageSlot *)makeSlot:(NSUInteger)index canvas:(NFVectorCameraView *)canvas {
+    if(index>=_pageOrder.count)return nil;
+    NSString *key=_pageOrder[index];VNPageSlot *slot=[VNPageSlot new];slot.key=key;slot.index=index;
+    slot.clip=[[UIView alloc] initWithFrame:CGRectZero];slot.clip.backgroundColor=UIColor.whiteColor;slot.clip.clipsToBounds=YES;
+    slot.canvas=canvas?:[[NFVectorCameraView alloc] initWithFrame:_documentView.bounds device:_canvas.device];
+    slot.canvas.userInteractionEnabled=NO;slot.canvas.autoresizingMask=UIViewAutoresizingNone;
+    for(UIGestureRecognizer *g in [slot.canvas.gestureRecognizers copy])[slot.canvas removeGestureRecognizer:g];
+    [slot.clip addSubview:slot.canvas];[_documentView insertSubview:slot.clip belowSubview:_inputSurface];_slots[key]=slot;return slot;
+}
+- (void)prepareSlot:(VNPageSlot *)slot {
+    if(!slot||slot.preparing||slot.scene||slot.key==nil)return;
+    slot.preparing=YES;NSUInteger generation=_documentGeneration;NSString *key=slot.key;NSURL *folder=_folder;
+    CGRect bounds=[self boundsForKey:key];NSUInteger pdfIndex=[_pdfPages[key] unsignedIntegerValue];
+    NSArray *cached=_pages[key];NSURL *inkURL=[self inkURL:key folder:folder];id<MTLDevice> device=_canvas.device;NSCache *cache=_strokeGeometry;
+    __weak VNEditor *weak=self;
+    dispatch_async(_pageQueue,^{@autoreleasepool{
+        NSArray *ink=cached;if(!ink){NSData *raw=[NSData dataWithContentsOfURL:inkURL];ink=raw?[NSJSONSerialization JSONObjectWithData:raw options:0 error:nil]:@[];}
+        if(![ink isKindOfClass:NSArray.class])ink=nil;
+        CGPDFDocumentRef doc=pdfIndex?CGPDFDocumentCreateWithURL((__bridge CFURLRef)[folder URLByAppendingPathComponent:@"source.pdf"]):NULL;
+        CGPDFPageRef page=doc?CGPDFDocumentGetPage(doc,pdfIndex):NULL;
+        NFIndependentPage *base=ink&&(!pdfIndex||page)?[[NFIndependentPage alloc] initWithDevice:device bounds:bounds paper:UIColor.whiteColor.CGColor PDFPage:page ink:@[] error:nil]:nil;
+        if(doc)CGPDFDocumentRelease(doc);
+        NSMutableArray *paints=[NSMutableArray array];BOOL ok=base!=nil;
+        for(NSDictionary *stroke in ink){NSString *ck=[NSString stringWithFormat:@"%@/%@/%@",folder.lastPathComponent,key,stroke[@"id"]];NSArray *p=[cache objectForKey:ck];if(!p){p=VNStrokePaints(stroke,bounds);if(p)[cache setObject:p forKey:ck];}if(!p){ok=NO;break;}[paints addObjectsFromArray:p];}
+        NFIndependentPage *scene=ok?[base pageByReplacingInk:paints error:nil]:nil;
+        dispatch_async(dispatch_get_main_queue(),^{VNEditor *e=weak;if(!e||generation!=e->_documentGeneration||e->_slots[key]!=slot)return;
+            slot.preparing=NO;if(!scene)return;slot.base=base;slot.scene=scene;[slot.canvas installPage:scene revision:++e->_revision];
+            [e layoutDocument];
+        });
+    }});
+}
+- (void)layoutDocument {
+    if(_layoutInProgress||CGRectIsEmpty(_documentCamera)||!_pageRects.count)return;_layoutInProgress=YES;
+    CGSize size=_documentView.bounds.size;CGRect camera=_documentCamera;CGFloat sx=size.width/camera.size.width,sy=size.height/camera.size.height;
+    CGRect visible=CGRectInset(camera,0,-camera.size.height*.6);NSMutableSet *keep=[NSMutableSet set];
+    for(NSUInteger i=0;i<_pageRects.count;i++){
+        CGRect page=_pageRects[i].CGRectValue;if(!CGRectIntersectsRect(page,visible)&&i+1!=_pageNumber)continue;
+        NSString *key=_pageOrder[i];[keep addObject:key];VNPageSlot *slot=_slots[key];
+        if(!slot){slot=[self makeSlot:i canvas:i+1==_pageNumber?_canvas:nil];if(i+1!=_pageNumber)[self prepareSlot:slot];}
+        CGRect rect=CGRectMake((page.origin.x-camera.origin.x)*sx,(page.origin.y-camera.origin.y)*sy,page.size.width*sx,page.size.height*sy);
+        CGRect clipped=CGRectIntersection(rect,_documentView.bounds);BOOL shown=!CGRectIsNull(clipped)&&!CGRectIsEmpty(clipped);
+        slot.clip.hidden=!shown;slot.canvas.paused=!shown;
+        if(shown){
+            [CATransaction begin];[CATransaction setDisableActions:YES];slot.clip.frame=clipped;
+            // The drawable remains viewport-sized even when the page clips.
+            slot.canvas.frame=CGRectMake(-clipped.origin.x,-clipped.origin.y,size.width,size.height);
+            [CATransaction commit];
+            slot.canvas.viewport=CGRectOffset(camera,-page.origin.x,-page.origin.y);
+        }else if(i+1==_pageNumber){slot.canvas.frame=CGRectMake(0,0,size.width,size.height);slot.canvas.viewport=CGRectOffset(camera,-page.origin.x,-page.origin.y);}
+    }
+    for(NSString *key in [_slots.allKeys copy])if(![keep containsObject:key]){VNPageSlot *slot=_slots[key];slot.canvas.paused=YES;[slot.clip removeFromSuperview];[_slots removeObjectForKey:key];}
+    _layoutInProgress=NO;[self syncOutputCamera];[self positionAllWet];
+}
+- (NSUInteger)pageAtDocumentY:(CGFloat)y {
+    CGFloat best=CGFLOAT_MAX;NSUInteger result=_pageNumber;
+    for(NSUInteger i=0;i<_pageRects.count;i++){CGRect r=_pageRects[i].CGRectValue;CGFloat d=y<CGRectGetMinY(r)?CGRectGetMinY(r)-y:(y>CGRectGetMaxY(r)?y-CGRectGetMaxY(r):0);if(d<best){best=d;result=i+1;}}
+    return result;
+}
+- (void)activateVisiblePage:(NSUInteger)n {
+    if(n==_pageNumber||n<1||n>_pageCount||_drawing)return;
+    NSString *key=_pageOrder[n-1];VNPageSlot *slot=_slots[key];if(!slot.scene)return;
+    if(![self inkForKey:key])return;
+    // Existing pending geometry must be retained before changing the active page.
+    if(_building||_buildPending)return;
+    [self scheduleInkSave];[self clearAllWet];_pageNumber=n;_strokes=[[self inkForKey:key] mutableCopy];_model=[self boundsForKey:key];_base=slot.base;
+    _canvas.didPresentFrame=nil;_canvas=slot.canvas;[_canvas.layer addSublayer:_liveInk];[self configurePresentCallback:_canvas];_scenePageKey=key;
+    _undo=[NSMutableArray array];_redo=[NSMutableArray array];[self prepareOutputPage];if(_outputCanvas)[self rebuild];
+    _pageLabel.text=[NSString stringWithFormat:@"%lu / %lu",(unsigned long)_pageNumber,(unsigned long)_pageCount];
+    [self layoutDocument];
+}
+- (void)configurePresentCallback:(NFVectorCameraView *)canvas {
+    __weak VNEditor *weak=self;__weak NFVectorCameraView *weakCanvas=canvas;
+    canvas.didPresentFrame=^(uint64_t revision,CFTimeInterval cameraTime,CFTimeInterval presented){(void)cameraTime;VNEditor *e=weak;if(!e||e->_canvas!=weakCanvas||presented<=0)return;
+        if(e->_previewRevision&&revision>=e->_previewRevision){[e clearPresentedWet:e->_pendingWet revision:revision];e->_previewRevision=0;}
+    };
 }
 - (void)loadPage {
     ++_buildGeneration;_scenePageKey=nil;
@@ -367,6 +523,8 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     NSError *error=nil;
     _base=[[NFIndependentPage alloc] initWithDevice:_canvas.device bounds:_model paper:UIColor.whiteColor.CGColor PDFPage:pdf ink:@[] error:&error];
     if (!_base) { [self alert:error.localizedDescription?:@"The page renderer could not be prepared."];return; }
+    VNPageSlot *slot=_slots[self.pageKey];if(!slot){slot=[self makeSlot:_pageNumber-1 canvas:_canvas];}else if(slot.canvas!=_canvas){_canvas.didPresentFrame=nil;_canvas=slot.canvas;}
+    slot.base=_base;[self configurePresentCallback:_canvas];[_canvas.layer addSublayer:_liveInk];
     [self prepareOutputPage];[self rebuild];[self fit];_pageLabel.text=[NSString stringWithFormat:@"%lu / %lu",(unsigned long)_pageNumber,(unsigned long)_pageCount];
 }
 - (void)clearPresentedWet:(NSMutableArray<CALayer *> *)layers revision:(NSUInteger)revision {
@@ -412,6 +570,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
                         NSUInteger rev=++e->_revision;
                         [e->_canvas installPage:scene revision:rev];
                         e->_scenePageKey=key;e->_installedBuild=generation;
+                        VNPageSlot *slot=e->_slots[key];slot.base=base;slot.scene=scene;
                         for(CALayer *l in e->_pendingWet)l.name=[NSString stringWithFormat:@"%lu",(unsigned long)rev];
                         e->_previewRevision=rev;
                         if(external&&outBase==e->_outputBase&&e->_outputCanvas){
@@ -427,34 +586,42 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     });
 }
 - (void)fit {
-    if (CGRectIsEmpty(_model)||!_canvas.bounds.size.width||!_canvas.bounds.size.height) return;
-    CGSize s=_canvas.bounds.size;
-    CGFloat top=MAX(100,CGRectGetMaxY(_toolbar.frame)+8);
-    CGFloat scale=MAX(.001,MIN(s.width/_model.size.width,MAX(1,s.height-top)/_model.size.height))*.98;
-    CGFloat w=s.width/scale,h=s.height/scale;
-    _canvas.viewport=CGRectMake((_model.size.width-w)/2,(_model.size.height-h)/2-top/(2*scale),w,h);[self syncOutputCamera];[self positionAllWet];
+    if(!_pageRects.count||_pageNumber<1||_pageNumber>_pageRects.count)return;
+    CGSize size=_documentView.bounds.size;if(size.width<=0||size.height<=0)return;
+    CGRect page=_pageRects[_pageNumber-1].CGRectValue;
+    CGFloat w=page.size.width*1.06,h=w*size.height/size.width;
+    _documentCamera=CGRectMake(CGRectGetMidX(page)-w/2,page.origin.y-12,w,h);
+    [self layoutDocument];
 }
 - (CGPoint)modelPoint:(CGPoint)p {
     CGRect v=_canvas.viewport;CGSize s=_canvas.bounds.size;
     return CGPointMake(v.origin.x+p.x*v.size.width/s.width,v.origin.y+p.y*v.size.height/s.height);
 }
+- (void)boundCamera {
+    CGFloat w=_documentCamera.size.width,h=_documentCamera.size.height;
+    CGFloat total=CGRectGetMaxY(_pageRects.lastObject.CGRectValue)+18;
+    _documentCamera.origin.y=MAX(-h*.15,MIN(_documentCamera.origin.y,MAX(0,total-h)+h*.15));
+    CGFloat margin=MAX(0,w-840)/2;
+    _documentCamera.origin.x=MAX(-margin-w*.1,MIN(_documentCamera.origin.x,840-w+margin+w*.1));
+}
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g { (void)g;return !_drawing; }
 - (void)pinch:(UIPinchGestureRecognizer *)g {
-    if (_drawing) return;CGPoint p=[g locationInView:_canvas];CGSize s=_canvas.bounds.size;
+    if(_drawing||CGRectIsEmpty(_documentCamera))return;CGPoint p=[g locationInView:_inputSurface];CGSize s=_inputSurface.bounds.size;
     CGPoint u=CGPointMake(p.x/s.width,p.y/s.height);
-    if (g.state==UIGestureRecognizerStateBegan) {_pinchStart=_canvas.viewport;_anchor=[self modelPoint:p];}
-    if (g.state!=UIGestureRecognizerStateBegan&&g.state!=UIGestureRecognizerStateChanged) return;
-    CGFloat minW=_model.size.width/32,maxW=_model.size.width*3;
-    CGFloat w=fmax(minW,fmin(maxW,_pinchStart.size.width/MAX(.01,g.scale)));
-    CGFloat h=w*s.height/s.width;
-    _canvas.viewport=CGRectMake(_anchor.x-u.x*w,_anchor.y-u.y*h,w,h);[self syncOutputCamera];[self positionAllWet];
+    if(g.state==UIGestureRecognizerStateBegan){_pinchStart=_documentCamera;_anchor=CGPointMake(_documentCamera.origin.x+u.x*_documentCamera.size.width,_documentCamera.origin.y+u.y*_documentCamera.size.height);}
+    if(g.state==UIGestureRecognizerStateBegan||g.state==UIGestureRecognizerStateChanged){
+        CGFloat w=fmax(840./32,fmin(840*1.5,_pinchStart.size.width/MAX(.01,g.scale))),h=w*s.height/s.width;
+        _documentCamera=CGRectMake(_anchor.x-u.x*w,_anchor.y-u.y*h,w,h);[self boundCamera];[self layoutDocument];
+    }else if(g.state==UIGestureRecognizerStateEnded){[self activateVisiblePage:[self pageAtDocumentY:CGRectGetMidY(_documentCamera)]];}
 }
 - (void)pan:(UIPanGestureRecognizer *)g {
-    if (_drawing) return;
-    if (g.state==UIGestureRecognizerStateBegan) _panStart=_canvas.viewport;
-    if (g.state!=UIGestureRecognizerStateBegan&&g.state!=UIGestureRecognizerStateChanged) return;
-    CGPoint d=[g translationInView:_canvas];CGSize s=_canvas.bounds.size;
-    _canvas.viewport=CGRectOffset(_panStart,-d.x*_panStart.size.width/s.width,-d.y*_panStart.size.height/s.height);[self syncOutputCamera];[self positionAllWet];
+    if(_drawing||CGRectIsEmpty(_documentCamera))return;
+    if(g.state==UIGestureRecognizerStateBegan)_panStart=_documentCamera;
+    if(g.state==UIGestureRecognizerStateBegan||g.state==UIGestureRecognizerStateChanged){
+        CGPoint d=[g translationInView:_inputSurface];CGSize s=_inputSurface.bounds.size;
+        _documentCamera=CGRectOffset(_panStart,-d.x*_panStart.size.width/s.width,-d.y*_panStart.size.height/s.height);
+        [self boundCamera];[self layoutDocument];
+    }else if(g.state==UIGestureRecognizerStateEnded){[self activateVisiblePage:[self pageAtDocumentY:CGRectGetMidY(_documentCamera)]];}
 }
 - (void)toolChanged { _tool=(VNTool)_tools.selectedSegmentIndex; }
 - (void)colorChanged { _colorIndex=(NSUInteger)_palette.selectedSegmentIndex; }
@@ -466,6 +633,10 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
 }
 - (void)rememberUndo {[_undo addObject:[_strokes copy]];if(_undo.count>100)[_undo removeObjectAtIndex:0];[_redo removeAllObjects];}
 - (void)input:(UITouch *)touch event:(UIEvent *)event phase:(NSInteger)phase {
+    if (phase==0) {
+        CGPoint location=[touch locationInView:_inputSurface];CGFloat y=_documentCamera.origin.y+location.y*_documentCamera.size.height/MAX(1,_inputSurface.bounds.size.height);
+        NSUInteger n=[self pageAtDocumentY:y];if(n!=_pageNumber)[self activateVisiblePage:n];if(n!=_pageNumber)return;
+    }
     if(!_strokes||!_base)return;
     if (phase==0) {
         CGPoint p=[self modelPoint:[touch locationInView:_canvas]];
@@ -542,8 +713,8 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     if(!group||!path)return;
     CAShapeLayer *layer=index<group.sublayers.count?(CAShapeLayer *)group.sublayers[index]:nil;
     if(!layer){layer=[CAShapeLayer layer];layer.fillRule=kCAFillRuleNonZero;layer.fillColor=[VNColors()[_colorIndex] colorWithAlphaComponent:1].CGColor;
-        layer.contentsScale=UIScreen.mainScreen.scale;layer.frame=_model;[group addSublayer:layer];}
-    layer.path=path;
+        layer.contentsScale=UIScreen.mainScreen.scale;layer.anchorPoint=CGPointZero;[group addSublayer:layer];}
+    CGRect b=CGRectInset(CGPathGetPathBoundingBox(path),-1,-1);layer.bounds=b;layer.position=b.origin;layer.path=path;
 }
 - (void)updatePreview {
     if(!_previewPending||!_samples.count||_tool==VNEraser)return;
@@ -568,7 +739,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
 - (void)goToPage:(NSUInteger)n {
     if(_drawing||n<1||n>_pageCount||n==_pageNumber||![self save])return;
     if(![self inkForKey:_pageOrder[n-1]]){[self alert:@"Could not read destination page."];return;}
-    _pageNumber=n;[self loadPage];[self save];
+    _pageNumber=n;[self resetDocument];[self loadPage];[self save];
 }
 - (void)previous {[self goToPage:_pageNumber-1];}
 - (void)next {[self goToPage:_pageNumber+1];}
@@ -580,13 +751,13 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     if(![self writeJSON:ink to:[self inkURL:key folder:_folder] error:&error]){[self alert:error.localizedDescription];return;}
     [_pageOrder insertObject:key atIndex:index];
     if(duplicate&&_pdfPages[self.pageKey])_pdfPages[key]=_pdfPages[self.pageKey];
-    _pages[key]=ink;_pageCount=_pageOrder.count;_pageNumber=index+1;[self loadPage];[self save];
+    _pages[key]=ink;_pageCount=_pageOrder.count;_pageNumber=index+1;[self resetDocument];[self loadPage];[self save];
 }
 - (void)addPage {[self insertPage:NO];}
 - (void)movePage:(NSInteger)delta {
     NSInteger dest=(NSInteger)_pageNumber+delta;
     if(_drawing||dest<1||dest>(NSInteger)_pageCount||![self save])return;
-    NSString *key=self.pageKey;[_pageOrder removeObjectAtIndex:_pageNumber-1];[_pageOrder insertObject:key atIndex:dest-1];_pageNumber=dest;
+    NSString *key=self.pageKey;[_pageOrder removeObjectAtIndex:_pageNumber-1];[_pageOrder insertObject:key atIndex:dest-1];_pageNumber=dest;[self resetDocument];[self loadPage];
     _pageLabel.text=[NSString stringWithFormat:@"%lu / %lu",(unsigned long)_pageNumber,(unsigned long)_pageCount];[self save];
 }
 - (void)deletePage {
@@ -596,7 +767,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     [a addAction:[UIAlertAction actionWithTitle:@"Delete" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *x){
         if(![self save])return;
         NSString *key=self.pageKey;[_pageOrder removeObject:key];[_pdfPages removeObjectForKey:key];[_pages removeObjectForKey:key];
-        _pageCount=_pageOrder.count;_pageNumber=MIN(_pageNumber,_pageCount);[self loadPage];[self save];
+        _pageCount=_pageOrder.count;_pageNumber=MIN(_pageNumber,_pageCount);[self resetDocument];[self loadPage];[self save];
     }]];[self presentViewController:a animated:YES completion:nil];
 }
 - (void)pageActions {
@@ -645,8 +816,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     CGRect v=_canvas.viewport;
     CGFloat w=MIN(v.size.width,_model.size.width),h=w*size.height/size.width;
     CGFloat x=CGRectGetMidX(v)-w/2;
-    CGFloat localTop=MAX(100,CGRectGetMaxY(_toolbar.frame)+8);
-    CGFloat y=v.origin.y+localTop*v.size.height/MAX(1,_canvas.bounds.size.height);
+    CGFloat y=v.origin.y;
     x=MAX(CGRectGetMinX(_model),MIN(x,CGRectGetMaxX(_model)-w));
     y=h>=_model.size.height?CGRectGetMidY(_model)-h/2:MAX(CGRectGetMinY(_model),MIN(y,CGRectGetMaxY(_model)-h));
     _outputCanvas.viewport=CGRectMake(x,y,w,h);[self positionAllWet];
@@ -711,7 +881,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     [a addAction:[UIAlertAction actionWithTitle:@"Rename" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *x){
         NSString *name=[a.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];if(!name.length)return;
         NSMutableDictionary *manifest=[d mutableCopy];manifest[@"title"]=name;NSError *error=nil;
-        if([self writeJSON:manifest to:url error:&error]){if([folder isEqual:_folder])_title=name;}else [self alert:error.localizedDescription];
+        if([self writeJSON:manifest to:url error:&error]){if([folder isEqual:_folder])_title=name;_tabTitles[folder.lastPathComponent]=name;[self refreshTabs];}else [self alert:error.localizedDescription];
     }]];[self presentViewController:a animated:YES completion:nil];
 }
 - (void)notebookActions:(NSURL *)folder {
