@@ -2,6 +2,10 @@
 
 This branch adds an opt-in coordinator for a host editor with authorized source access. It does not modify a compiled application, install a binary patch, or change the validated independent renderer.
 
+## Fixed application baseline
+
+Noteful 1.5.3 NativeViewport Async V4, commit `b92c91b96cf2b61d255edeac036f43dd5fbea348`. The independent renderer has a separate V5 architecture / V8 validation sequence. Do not substitute the later native-tile experiment builds as the application baseline.
+
 ## Host contract
 
 The host must own the document model and all editing interactions. Supply a dedicated viewport container with an opaque, full-coverage native render-only view. Keep edit controls, live ink, selection handles, gesture recognizers and any unsupported composition layers outside this container, above both renderers. The native renderer must continue updating even when covered.
@@ -13,7 +17,7 @@ The host must own the document model and all editing interactions. Supply a dedi
 5. The coordinator keeps the native renderer on top until the first valid presentation for that renderer revision. Encoding failure, GPU failure or presentation timeout restores the native view. The editor remains authoritative; the coordinator never writes a document or implements undo/redo.
 6. Call stop on the main thread before destroying the editor or coordinator.
 
-No native fidelity certification is implemented here. Do not approve snapshots based solely on stroke geometry or approximate colors. PDF placement, all native compositing operations, erasure, opacity, blending, images, text, and live edit overlays must be represented or explicitly rejected.
+`NFSourceComparePage` now implements the read-only native reference comparison. It rejects missing samples, failed encodes, untextured-only evidence, major interior differences and per-tile differences above 0.5%. It does not certify complete composition, and must run serially before the page is submitted for display. No full host fidelity certification is implemented here. Do not approve snapshots based solely on stroke geometry or approximate colors. PDF placement, all native compositing operations, erasure, opacity, blending, images, text, and live edit overlays must be represented or explicitly rejected.
 
 ## Integration release gate
 
