@@ -643,6 +643,15 @@ static void submitViewport(CALayer *l,NFViewportState *s,DrawPayload payload,CGR
 }
 #if NF_ENABLE_DRAWABLE_REPLAY
 static BOOL replayBuildPending;
+// Production handoff is independent of trace recording. Comparison-only
+// configurations remain opt-in.
+static BOOL replayEnabled(void) {
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+  return YES;
+#else
+  return capturing;
+#endif
+}
 static CFTimeInterval editUntil;
 static BOOL pencilDown, singleTouch, pinchTouch;
 static IMP nativeSendEvent;
@@ -894,7 +903,7 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
         dispatch_async(dispatch_get_main_queue(),^{
           replayBuildPending=NO;
           CALayer *live=weakLayer;
-          if (!capturing||serial!=state.replaySerial||!replayRevisionMatches(live,state)) return;
+          if (!replayEnabled()||serial!=state.replaySerial||!replayRevisionMatches(live,state)) return;
           ev(86,live,paints!=nil,paints.count,paper.entryCount,decodeMs);
           ev(87,live,result.pixels,result.different,result.interior,result.textured);
           if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
@@ -988,7 +997,7 @@ static void buildReplay(CALayer *l,NFViewportState *s,DrawPayload payload,
 #endif
 static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect visible,
                        CGFloat sx,CGFloat sy,BOOL zoom,CADisplayLink *link,BOOL primary) {
-  if (!primary||!capturing||![s.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+  if (!primary||!replayEnabled()||![s.window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
     [s.presenter hide];return;
   }
   if (inputBlocksReplay()) {ev(78,l,1,0,0,0);[s.presenter hide];
@@ -1067,7 +1076,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   [s.presenter showInPage:l aboveTiles:container viewport:viewport pixelWidth:(NSUInteger)size.width
               pixelHeight:(NSUInteger)size.height deadline:link.targetTimestamp validContent:^BOOL{
     NFViewportState *state=weakState;
-    return state&&capturing&&serial==state.replaySerial&&!inputBlocksReplay()&&
+    return state&&replayEnabled()&&serial==state.replaySerial&&!inputBlocksReplay()&&
            replayRevisionMatches(weakLayer,state);
   }];
 }
@@ -1096,7 +1105,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   unsigned rendered=0;
 #if NF_ENABLE_DRAWABLE_REPLAY
   CALayer *primary=nil;
-  if (capturing) {
+  if (replayEnabled()) {
     CGFloat largest=0;
     for (CALayer *candidate in states.keyEnumerator) {
       NFViewportState *state=[states objectForKey:candidate];
@@ -1136,7 +1145,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     BOOL zoom=zoomFlag(l)||scaleChanged;
     if(zoom)s.changed=now;
 #if NF_ENABLE_DRAWABLE_REPLAY
-    if (capturing) {
+    if (replayEnabled()) {
 #if NF_ENABLE_INDEPENDENT_HANDOFF
       if (s.cover||s.pending) clear(s);
 #endif
@@ -1144,8 +1153,8 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     }
 #if NF_ENABLE_INDEPENDENT_HANDOFF
     // Keep the stock tile path underneath the independent presenter. Avoid
-    // simultaneous legacy viewport covers during the comparison session.
-    if (capturing) continue;
+    // simultaneous legacy viewport covers during production handoff.
+    if (replayEnabled()) continue;
 #endif
 #if !NF_ENABLE_INDEPENDENT_COMPARE
     continue;
@@ -1303,7 +1312,12 @@ static NSString *statusText(void){
   if(initStatus==3)return @"Layer class not found";
   if(initStatus==4)return @"Page metadata missing";
   if(initStatus!=5)return @"Renderer not initialized";
-  #if NF_ENABLE_INDEPENDENT_COMPARE
+  #if NF_ENABLE_INDEPENDENT_HANDOFF
+  for (NFViewportState *state in states.objectEnumerator) {
+    if (state.completePageVerified && state.presenter) return @"Independent page prepared";
+  }
+  return @"Waiting for a verified page";
+  #elif NF_ENABLE_INDEPENDENT_COMPARE
   return capturing?@"Comparing independent ink":@"Start vector comparison";
   #elif NF_ENABLE_DRAWABLE_REPLAY
   if (!capturing) return @"Tap to start native replay";
@@ -1324,14 +1338,16 @@ static NSString *statusText(void){
     memcpy(initialCounts,counts,sizeof(counts));capturing=YES;
 #if NF_ENABLE_DRAWABLE_REPLAY
     lastScan=0;
+#if !NF_ENABLE_INDEPENDENT_HANDOFF
     pencilDown=singleTouch=pinchTouch=NO;
     editUntil=0;
+#endif
 #endif
 #if NF_ENABLE_NATIVE_DISPLAY_CAPTURE && !NF_ENABLE_INDEPENDENT_COMPARE
     captureRequested=YES;
 #endif
     ev(48,nil,initStatus,states.count,successes,failures);
-#if NF_ENABLE_INDEPENDENT_COMPARE
+#if NF_ENABLE_INDEPENDENT_COMPARE && !NF_ENABLE_INDEPENDENT_HANDOFF
     armNativeProducerCheck(epoch,NO);
 #endif
     [sender setTitle:@"Stop + export" forState:UIControlStateNormal];
@@ -1342,7 +1358,7 @@ static NSString *statusText(void){
 #if NF_ENABLE_INDEPENDENT_COMPARE
   NFCancelNativeTileComparison();
 #endif
-#if NF_ENABLE_DRAWABLE_REPLAY
+#if NF_ENABLE_DRAWABLE_REPLAY && !NF_ENABLE_INDEPENDENT_HANDOFF
   for (NFViewportState *state in states.objectEnumerator) resetReplay(state);
 #endif
   [sender setTitle:@"Exporting..." forState:UIControlStateNormal];
