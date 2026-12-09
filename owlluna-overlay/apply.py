@@ -12,8 +12,9 @@ def edit(path, pairs):
     p.write_text(s)
 
 edit("OwlLuna/Editor/EditorView.swift", [
+('        PageStack(session: session)\n', '        PageStack(session: session, liveOutput: session.liveOutput)\n'),
 ('        let start = Button { enter(.presenting) } label: { Label("Start Presenting", systemImage: "play.rectangle") }',
-'''        let start = Button { enter(.presenting) } label: { Label("Start Presenting", systemImage: "play.rectangle") }
+'''        let start = Button { session.liveOutput = false; enter(.presenting) } label: { Label("Start Presenting", systemImage: "play.rectangle") }
         let live = Button { session.liveOutput.toggle() } label: {
             Label(session.liveOutput ? "Stop Live HDMI Output" : "Start Live HDMI Output", systemImage: "tv")
         }'''),
@@ -48,9 +49,10 @@ edit("OwlLuna/Canvas/StrokeHold.swift", [
 ])
 
 edit("OwlLuna/Canvas/PageStack.swift", [
+('    let session: EditorSession\n\n    func makeUIViewController', '    let session: EditorSession\n    var liveOutput = false\n\n    func makeUIViewController'),
 ('    func updateUIViewController(_ controller: PageStackController, context: Context) {}',
 '''    func updateUIViewController(_ controller: PageStackController, context: Context) {
-        controller.setLiveOutput(session.liveOutput)
+        controller.setLiveOutput(liveOutput)
     }'''),
 ('    private var mirrored: String?', '    private var mirrored: String?\n    private var liveOutput = false\n    private var wetPoints: [CGPoint] = []\n    private var wetPage: UUID?'),
 ('        strokeHold.onTouchDown = { [weak self] in self?.session.onTouchDown?() }',
@@ -121,7 +123,8 @@ edit("OwlLuna/Canvas/PageStack.swift", [
 ('        let lifted = session.liftedTapes\n        let liftedKey',
 '''        let lifted = session.liftedTapes
         if liveOutput && !isPresenting {
-            let key = "live-\(page.id)-\(page.thumbnailKey)-\(page.inkRect)-\(lifted)-\(EvenHighlights.isOn)"
+            let liftedKey = lifted.map(\\.uuidString).sorted().joined()
+            let key = "live-\(page.id)-\(page.thumbnailKey)-\(page.inkRect)-\(liftedKey)-\(EvenHighlights.isOn)"
             guard mirrored != key else { return }
             mirrored = key
             if let ink = document.loadedInk(page.id) {
@@ -147,6 +150,13 @@ edit("OwlLuna/Canvas/PageStack.swift", [
             ExternalDisplay.shared.wetInk([], color: .clear, width: 0, by: self)
         }
         BenchProbes'''),
+('        guard let ink = document.loadedInk(pageID) else { return }\n        replayPages[pageID] = nil', '''        guard let ink = document.loadedInk(pageID) else { return }
+        if liveOutput { mirrored = nil; mirrorPresentation() }
+        replayPages[pageID] = nil'''),
+('        pages = updated\n        refreshItems(all: renamed)\n        refreshZoomWindow()', '''        pages = updated
+        refreshItems(all: renamed)
+        refreshZoomWindow()
+        if liveOutput { mirrorPresentation() }'''),
 ('        BenchProbes.touchDown()\n        let canvas','        BenchProbes.touchDown()\n        session.pageTouchRevision &+= 1\n        session.dish = nil\n        let canvas'),
 ('        case .zoomWindow:\n            if writing { session.setZoomWindow(!session.isZoomWindowOpen) }','        case .zoomWindow:\n            if writing { session.setZoomWindow(!session.isZoomWindowOpen) }\n        case .fitPage:\n            if writing { smoothFitPage() }'),
 ('    func fit(_ fit: PageFit) {',

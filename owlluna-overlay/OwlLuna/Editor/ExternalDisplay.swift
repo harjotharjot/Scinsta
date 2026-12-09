@@ -170,6 +170,7 @@ final class PresentationStageController: UIViewController {
     private let wetLayer = CAShapeLayer()
     private var wetPoints: [CGPoint] = []
     private var wetWidth: CGFloat = 0
+    private let wetClip = CAShapeLayer()
     private var live = false
     private let trail = LaserTrailView()
     private var pageSize = CGSize.zero
@@ -190,6 +191,7 @@ final class PresentationStageController: UIViewController {
         wetLayer.fillColor = nil
         wetLayer.lineCap = .round
         wetLayer.lineJoin = .round
+        wetLayer.mask = wetClip
         view.layer.addSublayer(wetLayer)
         trail.frame = view.bounds
         trail.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -220,6 +222,8 @@ final class PresentationStageController: UIViewController {
         pageSize = page.size
         pageView.isHidden = true
         liveView.isHidden = false
+        wetPoints.removeAll(keepingCapacity: true)
+        wetLayer.path = nil
         liveView.content = .init(page: page, ink: ink, assets: assets, links: links, lifted: lifted)
         place()
     }
@@ -241,6 +245,8 @@ final class PresentationStageController: UIViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         wetLayer.frame = view.bounds
+        wetClip.frame = wetLayer.bounds
+        wetClip.path = CGPath(rect: liveView.frame, transform: nil)
         wetLayer.lineWidth = max(0.5, wetWidth*frame.width)
         wetLayer.path = path
         CATransaction.commit()
@@ -305,9 +311,10 @@ private final class LivePageSurface: UIView {
         if let screen = window?.windowScene?.screen { contentScaleFactor = screen.scale }
     }
     override func draw(_ rect: CGRect) {
-        guard let content, let ctx = UIGraphicsGetCurrentContext() else { return }
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
         ctx.setFillColor(UIColor.black.cgColor)
         ctx.fill(bounds)
+        guard let content else { return }
         let frame = pageFrame, page = content.page
         guard frame.width > 0, frame.height > 0 else { return }
         let factor = frame.width / max(page.size.width, 1)
