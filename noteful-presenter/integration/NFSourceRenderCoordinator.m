@@ -26,6 +26,11 @@ static BOOL NFValidViewport(CGRect r) {
     BOOL _eligible;
     BOOL _stopped;
     BOOL _independentVisible;
+    CADisplayLink *_gestureDisplayLink;
+    NFSourceGestureReport _gestureReport;
+    CFTimeInterval _lastGesturePresentation;
+    CFTimeInterval _lastGestureDisplayTick;
+    BOOL _gestureActive;
 }
 
 - (instancetype)initWithContainer:(UIView *)container
@@ -186,6 +191,43 @@ static BOOL NFValidViewport(CGRect r) {
     if (_eligible) _camera.paused = NO;
 }
 
+- (void)beginCameraGesture {
+    if (!NSThread.isMainThread || _stopped || _gestureActive) return;
+    _gestureReport = (NFSourceGestureReport){0};
+    _lastGesturePresentation = 0;
+    _lastGestureDisplayTick = 0;
+    _gestureActive = YES;
+    _gestureDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(sampleGestureInterval:)];
+    _gestureDisplayLink.preferredFramesPerSecond = 60;
+    [_gestureDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+- (void)sampleGestureInterval:(CADisplayLink *)link {
+    if (!_gestureActive) return;
+    CFTimeInterval nominal = 1.0 / 60.0;
+    NSUInteger intervals = 1;
+    if (_lastGestureDisplayTick > 0) {
+        intervals = MAX((NSUInteger)1,(NSUInteger)llround((link.timestamp-_lastGestureDisplayTick)/nominal));
+    }
+    _lastGestureDisplayTick = link.timestamp;
+    _gestureReport.displayIntervals += intervals;
+    if (_independentVisible && _eligible && _viewportValid && _camera.window) {
+        ++_gestureReport.independentIntervals;
+        // Unknown skipped display intervals are not certified as independent.
+        _gestureReport.nativeFallbackIntervals += intervals-1;
+    } else {
+        _gestureReport.nativeFallbackIntervals += intervals;
+    }
+}
+
+- (NFSourceGestureReport)endCameraGesture {
+    if (!NSThread.isMainThread) return (NFSourceGestureReport){0};
+    _gestureActive = NO;
+    [_gestureDisplayLink invalidate];
+    _gestureDisplayLink = nil;
+    return _gestureReport;
+}
+
 - (void)handlePresentation:(uint64_t)revision
                 cameraTime:(CFTimeInterval)cameraTime
              presentedTime:(CFTimeInterval)presentedTime {
@@ -193,6 +235,16 @@ static BOOL NFValidViewport(CGRect r) {
         revision != _rendererRevision || presentedTime <= 0 ||
         cameraTime < _lastPresentedCamera) return;
     _lastPresentedCamera = cameraTime;
+    if (_gestureActive && presentedTime > _lastGesturePresentation) {
+        if (_lastGesturePresentation > 0) {
+            NSUInteger elapsed = MAX((NSUInteger)1,(NSUInteger)llround((presentedTime-_lastGesturePresentation)*60.0));
+            _gestureReport.missedPresentationIntervals += elapsed-1;
+        }
+        _lastGesturePresentation = presentedTime;
+        ++_gestureReport.presentedFrames;
+        double lagMS = MAX(0.0,(presentedTime-cameraTime)*1000.0);
+        _gestureReport.maximumCameraLagMS = MAX(_gestureReport.maximumCameraLagMS,lagMS);
+    }
     if (_camera.currentCameraTime - cameraTime <= NFMaximumCameraLag) {
         _pendingSince = 0;
         [self setCandidateVisible:YES];
@@ -216,6 +268,7 @@ static BOOL NFValidViewport(CGRect r) {
     if (!NSThread.isMainThread || _stopped) return;
     [self rejectCurrentPage];
     _stopped = YES;
+    [self endCameraGesture];
     [_watchdog invalidate];
     _watchdog = nil;
     _camera.didPresentFrame = nil;
