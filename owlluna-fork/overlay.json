@@ -54,12 +54,56 @@
       [
         "        let level = LineSmoothness.current\n        guard level != .standard, let drawn, canvas.tool is PKInkingTool, !canvas.rulerIsOut, !document.isReadOnly,\n              let reshaped = LineSmoothing.reshaped(drawn, level, zoom: canvas.zoomScale) else { return }\n        canvas.hold(reshaped, for: drawn)",
         "        let level = LineSmoothness.current\n        guard let drawn, canvas.tool is PKInkingTool, !canvas.rulerIsOut, !document.isReadOnly else { return }\n        let smoothed = LineSmoothing.reshaped(drawn, level, zoom: canvas.zoomScale)\n        let tipped = toolbox.pen.flatMap { PenTipProfile.apply(to: smoothed ?? drawn, preset: $0) }\n        if let changed = tipped ?? smoothed { canvas.hold(changed, for: drawn) }"
+      ],
+      [
+        "    private var mirrored: String?",
+        "    private var mirrored: String?\n    private var liveMirrorKey: String?\n    private var liveInkRevision: UInt64 = 0\n    private var wetPageID: UUID?"
+      ],
+      [
+        "        toolTrayDidChange()\n    }\n\n    /// With a keyboard attached",
+        "        toolTrayDidChange()\n        if session.liveOutput { setLiveOutput(true) }\n    }\n\n    /// With a keyboard attached"
+      ],
+      [
+        "        ExternalDisplay.shared.end(for: self)\n        anchor.resignFirstResponder()",
+        "        ExternalDisplay.shared.end(for: self)\n        liveMirrorKey = nil\n        wetPageID = nil\n        anchor.resignFirstResponder()"
+      ],
+      [
+        "        let other = canvas === zoomCanvas ? canvases[pageID] : zoomWindow?.pageID == pageID ? zoomCanvas : nil",
+        "        if session.liveOutput {\n            liveInkRevision &+= 1\n            mirrorLiveOutput()\n        }\n        let other = canvas === zoomCanvas ? canvases[pageID] : zoomWindow?.pageID == pageID ? zoomCanvas : nil"
+      ],
+      [
+        "        mirrored = nil\n        mirrorPresentation()\n    }\n\n    /// Keeps a second screen",
+        "        mirrored = nil\n        liveMirrorKey = nil\n        mirrorPresentation()\n    }\n\n    /// Keeps a second screen"
+      ],
+      [
+        "    private func mirrorPresentation() {\n        guard let index = presentedPage",
+        "    private func mirrorPresentation() {\n        if session.liveOutput && !isPresenting { mirrorLiveOutput(); return }\n        guard let index = presentedPage"
+      ],
+      [
+        "        strokeHold.fingersDraw = {",
+        "        strokeHold.onLiveTouch = { [weak self] touch, event in self?.liveTouch(touch, event: event) }\n        strokeHold.fingersDraw = {"
+      ],
+      [
+        "    // MARK: The second screen\n",
+        "    // MARK: The second screen\n\n    func setLiveOutput(_ enabled: Bool) {\n        liveMirrorKey = nil\n        wetPageID = nil\n        if enabled {\n            ExternalDisplay.shared.begin(for: self)\n            mirrorLiveOutput()\n        } else if !isPresenting {\n            ExternalDisplay.shared.end(for: self)\n        }\n        IdleTimer.shared.hold(enabled || isPresenting, by: self)\n    }\n\n    private func liveIndex() -> Int? {\n        guard !pages.isEmpty, effectiveScale > 0 else { return nil }\n        let index = pendingPage ?? currentPage\n        return pages.indices.contains(index) ? index : nil\n    }\n\n    private func mirrorLiveOutput() {\n        guard session.liveOutput, !isPresenting, let index = liveIndex(),\n              ExternalDisplay.shared.pixelSize(for: self) != nil else { return }\n        let frame = presentedFrame(index), area = readableArea\n        guard frame.width > 0, frame.height > 0 else { return }\n        let page = layout.solo == index ? Whiteboard.piece(of: pages[index], in: frame) : pages[index]\n        let visible = CGRect(x: (scrollView.contentOffset.x + area.minX) / effectiveScale,\n                             y: (scrollView.contentOffset.y + area.minY) / effectiveScale,\n                             width: area.width / effectiveScale, height: area.height / effectiveScale).intersection(frame)\n        let viewport = visible.isNull || visible.isEmpty ? CGRect(x: 0, y: 0, width: 1, height: 1) :\n            CGRect(x: (visible.minX - frame.minX) / frame.width, y: (visible.minY - frame.minY) / frame.height,\n                   width: visible.width / frame.width, height: visible.height / frame.height)\n        ExternalDisplay.shared.setLiveViewport(viewport, by: self)\n        let lifted = session.liftedTapes, titles = linkTitles, even = EvenHighlights.isOn\n        let liftedKey = lifted.map(\\.uuidString).sorted().joined()\n        let key = \"\\(page.id)-\\(page.thumbnailKey)-\\(page.inkRect)-\\(liveInkRevision)-\\(liftedKey)-\\(even)\"\n        guard key != liveMirrorKey else { return }\n        liveMirrorKey = key\n        let assets = document.package.assetsDirectory\n        if let ink = document.loadedInk(page.id) {\n            ExternalDisplay.shared.showLive(page, ink: ink, assets: assets, links: titles, lifted: lifted, even: even, by: self)\n        } else {\n            Task { [weak self] in\n                guard let self else { return }\n                let ink = await document.ink(page.id)\n                guard liveMirrorKey == key, session.liveOutput else { return }\n                ExternalDisplay.shared.showLive(page, ink: ink, assets: assets, links: titles, lifted: lifted, even: even, by: self)\n            }\n        }\n    }\n\n    private func liveTouch(_ touch: UITouch, event: UIEvent) {\n        guard session.liveOutput, !isLocked, touch.type == .pencil,\n              let index = liveIndex(), let pen = toolbox.pen, let kind = pen.inkType,\n              zoomCanvas == nil else { return }\n        let page = pages[index], frame = presentedFrame(index)\n        guard frame.width > 0, frame.height > 0 else { return }\n        if touch.phase == .cancelled {\n            ExternalDisplay.shared.clearWet(by: self); wetPageID = nil; return\n        }\n        if touch.phase == .ended { wetPageID = nil; return }\n        let samples = event.coalescedTouches(for: touch) ?? [touch]\n        let points = samples.map { sample -> CGPoint in\n            let local = contentView.convert(sample.location(in: view), from: view)\n            return CGPoint(x: (local.x / bakedScale - frame.minX) / frame.width,\n                           y: (local.y / bakedScale - frame.minY) / frame.height)\n        }\n        guard let first = points.first else { return }\n        if touch.phase == .began {\n            guard CGRect(x: 0, y: 0, width: 1, height: 1).contains(first) else { return }\n            wetPageID = page.id\n            ExternalDisplay.shared.beginWet(color: pen.uiColor, width: CGFloat(pen.width), marker: kind == .marker, by: self)\n        }\n        guard wetPageID == page.id else { return }\n        ExternalDisplay.shared.appendWet(points, by: self)\n    }\n\n"
       ]
     ],
     "OwlLuna/Editor/EditorSession.swift": [
       [
         "    var dish: CGPoint?",
         "    var dish: CGPoint?\n    var pageTouchRevision = 0"
+      ],
+      [
+        "    var pageTouchRevision = 0",
+        "    var pageTouchRevision = 0\n    var liveOutput = false {\n        didSet { if liveOutput != oldValue { canvas?.setLiveOutput(liveOutput) } }\n    }"
+      ],
+      [
+        "    func setPresenting(_ presenting: Bool)",
+        "    func setPresenting(_ presenting: Bool)\n    func setLiveOutput(_ enabled: Bool)"
+      ],
+      [
+        "struct ItemSelection: Equatable {",
+        "extension EditorCanvasControlling {\n    func setLiveOutput(_ enabled: Bool) {}\n}\n\nstruct ItemSelection: Equatable {"
       ]
     ],
     "OwlLuna/Design/PanelPresenter.swift": [
@@ -98,6 +142,14 @@
       [
         "            .overlay { AnyView(InkCard(session: session)) }",
         "            .overlay { AnyView(InkCard(session: session)) }\n            .safeAreaInset(edge: .top, spacing: 0) {\n                if usesTopTray && session.showsToolTray && !isCovered {\n                    ToolTray(session: session, room: paneWidth, atTop: true, use: use)\n                        .padding(.vertical, 4).frame(maxWidth: .infinity).background(Color.desk)\n                }\n            }"
+      ],
+      [
+        "        let start = Button { enter(.presenting) } label: { Label(\"Start Presenting\", systemImage: \"play.rectangle\") }",
+        "        let start = Button { session.liveOutput = false; enter(.presenting) } label: { Label(\"Start Presenting\", systemImage: \"play.rectangle\") }\n        Button { session.liveOutput.toggle() } label: {\n            Label(session.liveOutput ? \"Stop Live HDMI Output\" : \"Start Live HDMI Output\", systemImage: session.liveOutput ? \"tv.slash\" : \"tv\")\n        }"
+      ],
+      [
+        "        if mode == .presenting {\n            presentingSince = .now",
+        "        if mode == .presenting {\n            session.liveOutput = false\n            presentingSince = .now"
       ]
     ],
     "OwlLuna/Models/ToolPreset.swift": [
@@ -117,10 +169,71 @@
         "PRODUCT_BUNDLE_IDENTIFIER = \"$(BUNDLE_ID_PREFIX).OwlLuna\";",
         "PRODUCT_BUNDLE_IDENTIFIER = \"com.scinsta.vector-camera-vector\";"
       ]
+    ],
+    "OwlLuna/Canvas/StrokeHold.swift": [
+      [
+        "    var onTouchDown: (() -> Void)?",
+        "    var onTouchDown: (() -> Void)?\n    var onLiveTouch: ((UITouch, UIEvent) -> Void)?"
+      ],
+      [
+        "    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {",
+        "    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {\n        for touch in touches { onLiveTouch?(touch, event) }"
+      ],
+      [
+        "    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {",
+        "    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {\n        for touch in touches { onLiveTouch?(touch, event) }"
+      ],
+      [
+        "    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {",
+        "    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {\n        for touch in touches { onLiveTouch?(touch, event) }"
+      ],
+      [
+        "    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {",
+        "    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {\n        for touch in touches { onLiveTouch?(touch, event) }"
+      ]
+    ],
+    "OwlLuna/Editor/ExternalDisplay.swift": [
+      [
+        "import UIKit",
+        "import UIKit\nimport PencilKit"
+      ],
+      [
+        "    func laser(_ event: LaserEvent, color: UIColor, by presenter: AnyObject) {",
+        "    func showLive(_ page: NotebookPage, ink: PKDrawing, assets: URL, links: LinkTitles?, lifted: Set<UUID>, even: Bool, by presenter: AnyObject) {\n        guard presenter === self.presenter else { return }\n        stage?.showLive(page, ink: ink, assets: assets, links: links, lifted: lifted, even: even)\n    }\n\n    func setLiveViewport(_ viewport: CGRect, by presenter: AnyObject) {\n        guard presenter === self.presenter else { return }\n        stage?.setLiveViewport(viewport)\n    }\n\n    func beginWet(color: UIColor, width: CGFloat, marker: Bool, by presenter: AnyObject) {\n        guard presenter === self.presenter else { return }\n        stage?.beginWet(color: color, width: width, marker: marker)\n    }\n    func appendWet(_ points: [CGPoint], by presenter: AnyObject) {\n        guard presenter === self.presenter else { return }\n        stage?.appendWet(points)\n    }\n    func clearWet(by presenter: AnyObject) {\n        guard presenter === self.presenter else { return }\n        stage?.clearWet()\n    }\n\n    func laser(_ event: LaserEvent, color: UIColor, by presenter: AnyObject) {"
+      ],
+      [
+        "            window = UIWindow(windowScene: scene)",
+        "            let screen = scene.screen\n            if let mode = screen.availableModes.first(where: { $0.size == CGSize(width: 1920, height: 1080) }) {\n                if screen.currentMode != mode { screen.currentMode = mode }\n            }\n            screen.overscanCompensation = .none\n            window = UIWindow(windowScene: scene)"
+      ],
+      [
+        "        window?.isHidden = true\n        window = nil",
+        "        stage?.stopLive()\n        window?.isHidden = true\n        window = nil"
+      ],
+      [
+        "    private let pageView = UIImageView()",
+        "    private let pageView = UIImageView()\n    private let liveSurface = LivePresentationSurface(frame: .zero)\n    private var liveLink: CADisplayLink?\n    private var liveDirty = false"
+      ],
+      [
+        "        view.addSubview(pageView)\n        trail.frame",
+        "        view.addSubview(pageView)\n        liveSurface.isHidden = true\n        view.addSubview(liveSurface)\n        trail.frame"
+      ],
+      [
+        "        trail.weight = max(1, min(view.bounds.width, view.bounds.height) / 480)\n        place()",
+        "        trail.weight = max(1, min(view.bounds.width, view.bounds.height) / 480)\n        let w = min(view.bounds.width, view.bounds.height * 16 / 9)\n        let h = w * 9 / 16\n        liveSurface.frame = CGRect(x: view.bounds.midX - w / 2, y: view.bounds.midY - h / 2, width: w, height: h)\n        liveSurface.contentScaleFactor = view.window?.windowScene?.screen.scale ?? 1\n        liveDirty = true\n        place()"
+      ],
+      [
+        "        self.pageSize = pageSize\n        pageView.image = image",
+        "        stopLive()\n        self.pageSize = pageSize\n        pageView.image = image"
+      ],
+      [
+        "    private func place() {\n        guard isViewLoaded else { return }",
+        "    func showLive(_ page: NotebookPage, ink: PKDrawing, assets: URL, links: LinkTitles?, lifted: Set<UUID>, even: Bool) {\n        loadViewIfNeeded()\n        pageView.isHidden = true\n        liveSurface.isHidden = false\n        liveSurface.update(page, ink: ink, assets: assets, links: links, lifted: lifted, even: even)\n        liveDirty = true\n        if liveLink == nil {\n            let link = CADisplayLink(target: self, selector: #selector(drawLive))\n            link.preferredFramesPerSecond = 60\n            link.add(to: .main, forMode: .common)\n            liveLink = link\n        }\n    }\n\n    func setLiveViewport(_ viewport: CGRect) {\n        loadViewIfNeeded()\n        guard liveSurface.viewport != viewport else { return }\n        liveSurface.viewport = viewport\n        liveDirty = true\n    }\n\n    func beginWet(color: UIColor, width: CGFloat, marker: Bool) {\n        liveSurface.beginWet(color: color, width: width, marker: marker)\n        liveDirty = true\n    }\n    func appendWet(_ points: [CGPoint]) { liveSurface.appendWet(points); liveDirty = true }\n    func clearWet() { liveSurface.clearWet(); liveDirty = true }\n\n    @objc private func drawLive() {\n        guard liveDirty else { return }\n        liveDirty = false\n        liveSurface.setNeedsDisplay()\n    }\n\n    func stopLive() {\n        liveLink?.invalidate()\n        liveLink = nil\n        liveSurface.isHidden = true\n        liveSurface.reset()\n        pageView.isHidden = false\n    }\n\n    private func place() {\n        guard isViewLoaded else { return }"
+      ]
     ]
   },
   "newFiles": {
-    "OwlLuna/Canvas/PenTipProfile.swift": "import PencilKit\nenum PenTipProfile {\n    static func apply(to stroke: PKStroke, preset: ToolPreset) -> PKStroke? {\n        guard stroke.mask == nil, [.pen, .monoline, .fountainPen].contains(stroke.ink.inkType) else { return nil }\n        let sharp = min(1, max(0, preset.tipSharpness ?? 0)), flat = min(1, max(0, preset.tipFlatness ?? 0))\n        guard sharp > 0 || flat > 0 else { return nil }\n        let points = Array(stroke.path)\n        guard points.count > 2 else { return nil }\n        var distances = [CGFloat](repeating: 0, count: points.count)\n        for i in 1..<points.count {\n            let a = points[i - 1].location, b = points[i].location\n            distances[i] = distances[i - 1] + hypot(b.x - a.x, b.y - a.y)\n        }\n        let length = distances.last ?? 0\n        guard length > 0.1 else { return nil }\n        let reach = min(length / 3, max(CGFloat(preset.width) * 2, 2))\n        let updated = points.enumerated().map { i, point -> PKStrokePoint in\n            let t = min(1, min(distances[i], length - distances[i]) / reach)\n            let taper = 1 - CGFloat(sharp) * 0.78 * (1 - t * t * (3 - 2 * t))\n            let size = CGSize(width: max(0.2, point.size.width * taper), height: max(0.2, point.size.height * taper * (1 - CGFloat(flat) * 0.65)))\n            return PKStrokePoint(location: point.location, timeOffset: point.timeOffset, size: size, opacity: point.opacity, force: point.force, azimuth: point.azimuth, altitude: point.altitude)\n        }\n        var changed = stroke\n        changed.path = PKStrokePath(controlPoints: updated, creationDate: stroke.path.creationDate)\n        return changed\n    }\n}\n"
+    "OwlLuna/Canvas/PenTipProfile.swift": "import PencilKit\nenum PenTipProfile {\n    static func apply(to stroke: PKStroke, preset: ToolPreset) -> PKStroke? {\n        guard stroke.mask == nil, [.pen, .monoline, .fountainPen].contains(stroke.ink.inkType) else { return nil }\n        let sharp = min(1, max(0, preset.tipSharpness ?? 0)), flat = min(1, max(0, preset.tipFlatness ?? 0))\n        guard sharp > 0 || flat > 0 else { return nil }\n        let points = Array(stroke.path)\n        guard points.count > 2 else { return nil }\n        var distances = [CGFloat](repeating: 0, count: points.count)\n        for i in 1..<points.count {\n            let a = points[i - 1].location, b = points[i].location\n            distances[i] = distances[i - 1] + hypot(b.x - a.x, b.y - a.y)\n        }\n        let length = distances.last ?? 0\n        guard length > 0.1 else { return nil }\n        let reach = min(length / 3, max(CGFloat(preset.width) * 2, 2))\n        let updated = points.enumerated().map { i, point -> PKStrokePoint in\n            let t = min(1, min(distances[i], length - distances[i]) / reach)\n            let taper = 1 - CGFloat(sharp) * 0.78 * (1 - t * t * (3 - 2 * t))\n            let size = CGSize(width: max(0.2, point.size.width * taper), height: max(0.2, point.size.height * taper * (1 - CGFloat(flat) * 0.65)))\n            return PKStrokePoint(location: point.location, timeOffset: point.timeOffset, size: size, opacity: point.opacity, force: point.force, azimuth: point.azimuth, altitude: point.altitude)\n        }\n        var changed = stroke\n        changed.path = PKStrokePath(controlPoints: updated, creationDate: stroke.path.creationDate)\n        return changed\n    }\n}\n",
+    "OwlLuna/Editor/LivePresentationSurface.swift": "import UIKit\nimport PencilKit\n\n/// Native-resolution external page, drawn from document coordinates, never a scaled page screenshot.\nfinal class LivePresentationSurface: UIView {\n    private struct Content {\n        let page: NotebookPage\n        let ink: PKDrawing\n        let assets: URL\n        let links: LinkTitles?\n        let lifted: Set<UUID>\n        let even: Bool\n    }\n    private var content: Content?\n    var viewport = CGRect(x: 0, y: 0, width: 1, height: 1)\n    private var wet = [CGPoint]()\n    private var wetColor = UIColor.black\n    private var wetWidth: CGFloat = 1\n    private var wetMarker = false\n\n    override init(frame: CGRect) {\n        super.init(frame: frame)\n        backgroundColor = .black\n        isOpaque = true\n        clipsToBounds = true\n        isUserInteractionEnabled = false\n        contentMode = .redraw\n        accessibilityIdentifier = \"presentation.live\"\n    }\n    required init?(coder: NSCoder) { fatalError() }\n\n    func update(_ page: NotebookPage, ink: PKDrawing, assets: URL, links: LinkTitles?, lifted: Set<UUID>, even: Bool) {\n        content = Content(page: page, ink: ink, assets: assets, links: links, lifted: lifted, even: even)\n        clearWet()\n    }\n    func reset() { content = nil; clearWet(); setNeedsDisplay() }\n    func beginWet(color: UIColor, width: CGFloat, marker: Bool) {\n        wet.removeAll(keepingCapacity: true)\n        wetColor = color; wetWidth = width; wetMarker = marker\n    }\n    func appendWet(_ points: [CGPoint]) { wet.append(contentsOf: points) }\n    func clearWet() { wet.removeAll(keepingCapacity: true) }\n\n    static func pageFrame(page: CGSize, viewport: CGRect, stage: CGSize) -> CGRect {\n        guard page.width > 0, page.height > 0, stage.width > 0, stage.height > 0 else { return .zero }\n        let fraction = max(0.01, min(1, viewport.width))\n        let scale = stage.width / (fraction * page.width)\n        let size = CGSize(width: page.width * scale, height: page.height * scale)\n        let x = min(0, max(stage.width - size.width, stage.width / 2 - viewport.midX * size.width))\n        let y = size.height <= stage.height ? (stage.height - size.height) / 2 :\n            min(0, max(stage.height - size.height, stage.height / 2 - viewport.midY * size.height))\n        return CGRect(x: x, y: y, width: size.width, height: size.height)\n    }\n\n    override func draw(_ rect: CGRect) {\n        guard let ctx = UIGraphicsGetCurrentContext() else { return }\n        ctx.setFillColor(UIColor.black.cgColor); ctx.fill(bounds)\n        guard let c = content else { return }\n        let page = c.page, f = Self.pageFrame(page: page.size, viewport: viewport, stage: bounds.size)\n        guard f.width > 0, f.height > 0, page.inkRect.width > 0 else { return }\n        let scale = f.width / page.size.width\n        ctx.saveGState()\n        ctx.clip(to: f.intersection(bounds))\n        ctx.translateBy(x: f.minX, y: f.minY)\n        ctx.scaleBy(x: scale, y: scale)\n        PageRenderer.drawBackground(page, assets: c.assets, in: ctx, size: page.size, links: c.links)\n        let visible = bounds.intersection(f).offsetBy(dx: -f.minX, dy: -f.minY)\n        let factor = page.inkRect.width / page.size.width\n        let inkVisible = CGRect(x: page.inkRect.minX + visible.minX / scale * factor,\n                                y: page.inkRect.minY + visible.minY / scale * factor,\n                                width: visible.width / scale * factor, height: visible.height / scale * factor)\n            .insetBy(dx: -2, dy: -2)\n        let shown = c.ink.strokes.filter { $0.renderBounds.intersects(inkVisible) }\n        let style = InkVectors.Style(appearance: page.inkAppearance(night: false), multipliesHighlighter: !page.isDark(night: false),\n                                     pictureScale: max(1, scale * contentScaleFactor), evenHighlights: c.even)\n        InkVectors.draw(PKDrawing(strokes: shown), from: page.inkRect, in: ctx, size: page.size, style: style)\n        if let first = wet.first {\n            ctx.saveGState()\n            ctx.setBlendMode(wetMarker ? .multiply : .normal)\n            ctx.setStrokeColor(wetColor.cgColor); ctx.setFillColor(wetColor.cgColor)\n            ctx.setLineWidth(max(0.2, wetWidth)); ctx.setLineCap(.round); ctx.setLineJoin(.round)\n            func local(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x * page.size.width, y: point.y * page.size.height) }\n            let start = local(first)\n            if wet.count == 1 {\n                ctx.fillEllipse(in: CGRect(x: start.x - wetWidth / 2, y: start.y - wetWidth / 2, width: wetWidth, height: wetWidth))\n            } else {\n                ctx.move(to: start)\n                for point in wet.dropFirst() { ctx.addLine(to: local(point)) }\n                ctx.strokePath()\n            }\n            ctx.restoreGState()\n        }\n        PageRenderer.drawOverInk(page, assets: c.assets, in: ctx, size: page.size, lifted: c.lifted)\n        ctx.restoreGState()\n    }\n}\n"
   },
   "globalReplacements": [
     "OwlLuna.xcodeproj/project.pbxproj"
