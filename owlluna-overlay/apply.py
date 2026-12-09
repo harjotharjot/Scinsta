@@ -1203,3 +1203,5 @@ final class FountainStrokeBuilder {
     }
 }
 """)
+
+# Retry the same build; no source behavior changes.
