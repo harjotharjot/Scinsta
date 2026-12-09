@@ -401,6 +401,17 @@ static NSArray<NFVectorPaint *> *pdfPaints(CGPDFDocumentRef *document) {
     return paint;
 }
 
+static void reportSustained(const char *label,const char *orientation,std::vector<double> samples,
+                            NSUInteger longestMissRun) {
+    assert(!samples.empty());
+    std::sort(samples.begin(),samples.end());
+    auto percentile=[&](size_t p){return samples[(samples.size()-1)*p/100];};
+    size_t misses=std::count_if(samples.begin(),samples.end(),[](double ms){return ms>16.667;});
+    printf("sustained_%s orientation=%s frames=%zu p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f "
+           "over_16_7ms=%zu longest_miss_run=%lu\n",label,orientation,samples.size(),percentile(50),
+           percentile(95),percentile(99),samples.back(),misses,(unsigned long)longestMissRun);
+}
+
 static void benchmarkCamera(id<MTLDevice> device,id<MTLCommandQueue> queue) {
     NSMutableArray<NFVectorPaint *> *paints=[NSMutableArray array];
     for (NSUInteger i=0;i<1600;i++) {
@@ -476,6 +487,69 @@ static void benchmarkCamera(id<MTLDevice> device,id<MTLCommandQueue> queue) {
     printf("complex_pdf_camera_frames=%zu offscreen_p50_ms=%.3f offscreen_p95_ms=%.3f max_ms=%.3f over_16_7ms=%lu quartz_preparations=%zu\n",
            timings.size(),timings[timings.size()/2],timings[(timings.size()*95)/100],timings.back(),
            (unsigned long)over,complexPage.quartzMetalBackdropPreparations);
+
+    // Measure sustained, variable-anchor zooming in both physical orientations.
+    // Keep the short historical benchmark above unchanged for comparisons.
+    for (NSUInteger orientation=0;orientation<2;orientation++) {
+        MTLTextureDescriptor *target=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                width:orientation?2048:2732 height:orientation?2732:2048 mipmapped:NO];
+        target.storageMode=MTLStorageModePrivate;
+        target.usage=MTLTextureUsageRenderTarget;
+        id<MTLTexture> output=[device newTextureWithDescriptor:target];
+        assert(output);
+        for (NSUInteger complex=0;complex<2;complex++) {
+            std::vector<double> total,prepare,encode,gpu;
+            NSUInteger run=0,longest=0;
+            uint32_t rng=0x82a3b519u;
+            for (NSUInteger frame=0;frame<248;frame++) {
+                @autoreleasepool {
+                    // Reproducible but irregular zoom and anchor changes;
+                    // the renderer never receives the next camera in advance.
+                    rng=rng*1664525u+1013904223u;
+                    CGFloat z=1+11.0*(rng>>8)/16777215.0;
+                    rng=rng*1664525u+1013904223u;
+                    CGFloat ax=(rng>>8)/16777215.0;
+                    rng=rng*1664525u+1013904223u;
+                    CGFloat ay=(rng>>8)/16777215.0;
+                    CGFloat aspect=(CGFloat)output.width/output.height;
+                    CGFloat h=fmin(1050.,840./aspect)/z,w=h*aspect;
+                    CGRect camera=CGRectMake((840-w)*ax,(1050-h)*ay,w,h);
+                    CFTimeInterval start=CACurrentMediaTime();
+                    NFPreparedBackdrop *backdrop=nil;
+                    NFIndependentFrameResult result=NFIndependentFrameInvalidTarget;
+                    if (complex) {
+                        backdrop=[complexPage rasterizeBackdropForViewport:camera width:output.width
+                                                                  height:output.height result:&result];
+                        assert(backdrop&&result==NFIndependentFrameEncoded);
+                    }
+                    CFTimeInterval prepared=CACurrentMediaTime();
+                    id<MTLCommandBuffer> cmd=[queue commandBuffer];
+                    if (complex) assert([complexPage encodePreparedBackdrop:backdrop texture:output
+                                                           commandBuffer:cmd]==NFIndependentFrameEncoded);
+                    else assert([scene encodeViewport:camera texture:output commandBuffer:cmd]);
+                    CFTimeInterval encoded=CACurrentMediaTime();
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    assert(cmd.status==MTLCommandBufferStatusCompleted);
+                    double ms=(CACurrentMediaTime()-start)*1000;
+                    if (frame>=8) {
+                        total.push_back(ms);
+                        prepare.push_back((prepared-start)*1000);
+                        encode.push_back((encoded-prepared)*1000);
+                        if (cmd.GPUStartTime>0&&cmd.GPUEndTime>cmd.GPUStartTime)
+                            gpu.push_back((cmd.GPUEndTime-cmd.GPUStartTime)*1000);
+                        run=ms>16.667?run+1:0;
+                        longest=MAX(longest,run);
+                    }
+                }
+            }
+            const char *direction=orientation?"portrait":"landscape";
+            reportSustained(complex?"complex_pdf":"vector",direction,total,longest);
+            reportSustained(complex?"complex_pdf_prepare":"vector_prepare",direction,prepare,0);
+            reportSustained(complex?"complex_pdf_encode":"vector_encode",direction,encode,0);
+            if (!gpu.empty()) reportSustained(complex?"complex_pdf_gpu":"vector_gpu",direction,gpu,0);
+        }
+    }
 }
 
 static void checkThinInk(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
