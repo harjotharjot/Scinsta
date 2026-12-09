@@ -21,7 +21,7 @@ static UIColor *VNStrokeColor(NSDictionary *stroke) {
     UIColor *c=colors[MIN(index,colors.count-1)];
     return [c colorWithAlphaComponent:[stroke[@"marker"] boolValue] ? .30 : 1.0];
 }
-static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
+static CGPathRef VNPath(NSArray *samples, BOOL wet) CF_RETURNS_RETAINED {
     NSUInteger count=samples.count;
     if (!count) return NULL;
     // Keep the full stored stroke. For long gestures, sample evenly within
@@ -33,8 +33,29 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
         NSArray *p=samples[n==1?0:i*(count-1)/(n-1)];
         buffer[i]=(NFInkSample){CGPointMake([p[0] doubleValue],[p[1] doubleValue]),[p[2] doubleValue]};
     }
-    return NFCreateInkOutline(buffer,n,NULL);
+    return wet?NFCreateWetInkOutline(buffer,n):NFCreateInkOutline(buffer,n,NULL);
 }
+static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
+    return VNPath(samples,NO);
+}
+static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bounds) {
+    NSArray *samples=stroke[@"points"];
+    if(!samples.count)return @[];
+    NSMutableArray *paints=[NSMutableArray array];
+    BOOL marker=[stroke[@"marker"] boolValue];
+    // Opaque pen pieces have small bounding boxes instead of one huge
+    // fragment workload spanning all the empty space of a long stroke.
+    NSUInteger step=marker?samples.count:24;
+    for(NSUInteger i=0;i<samples.count;i+=step){
+        NSUInteger start=i?i-1:0,end=MIN(samples.count,i+step);
+        CGPathRef path=VNOutline([samples subarrayWithRange:NSMakeRange(start,end-start)]);
+        if(!path)return nil;
+        NFVectorPaint *p=[[NFVectorPaint alloc] initWithOutline:path color:VNStrokeColor(stroke).CGColor clip:bounds evenOdd:NO blend:NFVectorBlendNormal];
+        CGPathRelease(path);if(!p)return nil;[paints addObject:p];
+    }
+    return paints;
+}
+
 @interface VNCanvas : NFVectorCameraView
 @property(nonatomic,copy) void (^pencilInput)(UITouch *, UIEvent *, NSInteger);
 @end
@@ -91,6 +112,14 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     UISegmentedControl *_tools, *_widths, *_palette;
     UILabel *_pageLabel;
     CAShapeLayer *_liveInk;
+    CALayer *_wetGroup, *_outputWetGroup;
+    NSUInteger _wetFrozen, _buildGeneration;
+    NSMutableArray<CALayer *> *_pendingWet, *_pendingOutputWet;
+    dispatch_queue_t _sceneQueue;
+    NSCache *_strokeGeometry;
+    BOOL _building, _buildPending;
+    NSUInteger _installedBuild;
+    NSString *_scenePageKey;
     NSMutableArray<NSArray *> *_samples;
     NSMutableArray<NSDictionary *> *_strokes;
     NSMutableArray<NSArray *> *_undo, *_redo;
@@ -161,8 +190,8 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     _canvas.didPresentFrame=^(uint64_t revision,CFTimeInterval cameraTime,CFTimeInterval presented) {
         (void)cameraTime;
         VNEditor *s=weakSelf;if (!s||presented<=0) return;
-        if (s->_previewRevision && revision>=s->_previewRevision && !s->_drawing) {
-            s->_liveInk.path=NULL;s->_previewRevision=0;
+        if (s->_previewRevision && revision>=s->_previewRevision) {
+            [s clearPresentedWet:s->_pendingWet revision:revision];s->_previewRevision=0;
         }
         if (s->_lastPresent && presented-s->_lastPresent<.25) {
             [s->_frameIntervals addObject:@((presented-s->_lastPresent)*1000)];
@@ -177,6 +206,9 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     _root=[[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"Notebooks" isDirectory:YES];
     [NSFileManager.defaultManager createDirectoryAtURL:_root withIntermediateDirectories:YES attributes:nil error:nil];
     _paintCache=[NSMutableDictionary dictionary];
+    _sceneQueue=dispatch_queue_create("com.scinsta.vectornotes.scene",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+    _strokeGeometry=[NSCache new];_strokeGeometry.countLimit=4096;
+    _pendingWet=[NSMutableArray array];_pendingOutputWet=[NSMutableArray array];
     _inkWriteQueue=dispatch_queue_create("com.scinsta.vectornotes.ink-writes",DISPATCH_QUEUE_SERIAL);
     _tools=[[UISegmentedControl alloc] initWithItems:@[@"Pen",@"Marker",@"Erase"]];_tools.selectedSegmentIndex=0;
     [_tools addTarget:self action:@selector(toolChanged) forControlEvents:UIControlEventValueChanged];
@@ -318,7 +350,8 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     return _pdf&&index&&index<=CGPDFDocumentGetNumberOfPages(_pdf)?CGPDFDocumentGetPage(_pdf,index):NULL;
 }
 - (void)loadPage {
-    _drawing=NO;_liveInk.path=NULL;_outputInk.path=NULL;_previewRevision=0;_previewPending=NO;_inkTick.paused=YES;_base=nil;
+    ++_buildGeneration;_scenePageKey=nil;
+    [self clearAllWet];_drawing=NO;_liveInk.path=NULL;_outputInk.path=NULL;_previewRevision=0;_previewPending=NO;_inkTick.paused=YES;_base=nil;
     NSArray *ink=[self inkForKey:self.pageKey];
     _strokes=[ink mutableCopy];
     if(!ink){[_canvas installPage:nil revision:++_revision];if(_outputCanvas)[_outputCanvas installPage:nil revision:_revision];[self alert:@"Page ink could not be read. It has not been overwritten."];return;}
@@ -336,25 +369,62 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     if (!_base) { [self alert:error.localizedDescription?:@"The page renderer could not be prepared."];return; }
     [self prepareOutputPage];[self rebuild];[self fit];_pageLabel.text=[NSString stringWithFormat:@"%lu / %lu",(unsigned long)_pageNumber,(unsigned long)_pageCount];
 }
-- (NFVectorPaint *)paint:(NSDictionary *)stroke {
-    NSString *key=stroke[@"id"];NFVectorPaint *paint=_paintCache[key];if (paint) return paint;
-    CGPathRef outline=VNOutline(stroke[@"points"]);if (!outline) return nil;
-    paint=[[NFVectorPaint alloc] initWithOutline:outline color:VNStrokeColor(stroke).CGColor clip:_model evenOdd:NO blend:NFVectorBlendNormal];
-    CGPathRelease(outline);if (paint && key) _paintCache[key]=paint;return paint;
+- (void)clearPresentedWet:(NSMutableArray<CALayer *> *)layers revision:(NSUInteger)revision {
+    for(CALayer *layer in [layers copy]){
+        NSUInteger rev=(NSUInteger)layer.name.longLongValue;
+        if(rev&&rev<=revision){[layer removeFromSuperlayer];[layers removeObject:layer];}
+    }
+}
+- (void)clearAllWet {
+    [_wetGroup removeFromSuperlayer];[_outputWetGroup removeFromSuperlayer];_wetGroup=nil;_outputWetGroup=nil;
+    for(CALayer *layer in _pendingWet)[layer removeFromSuperlayer];
+    for(CALayer *layer in _pendingOutputWet)[layer removeFromSuperlayer];
+    [_pendingWet removeAllObjects];[_pendingOutputWet removeAllObjects];
 }
 - (BOOL)rebuild {
-    if (!_base||!_strokes) return NO;
-    NSMutableArray *paints=[NSMutableArray arrayWithCapacity:_strokes.count];
-    for (NSDictionary *s in _strokes) {NFVectorPaint *p=[self paint:s];if (!p) {[self alert:@"A stroke could not be rendered."];return NO;}[paints addObject:p];}
-    NSError *error=nil;
-    NFIndependentPage *scene=[_base pageByReplacingInk:paints error:&error];
-    if (!scene||![_canvas installPage:scene revision:++_revision]) { [self alert:error.localizedDescription?:@"Could not render the edit."];return NO; }
-    if(_outputCanvas&&_outputBase){
-        NFIndependentPage *out=[_outputBase pageByReplacingInk:paints error:&error];
-        if(out)[_outputCanvas installPage:out revision:_revision];
-        else {[self stopOutput];[self alert:error.localizedDescription?:@"External page could not be rendered."];}
-    }
-    return YES;
+    if(!_base||!_strokes)return NO;
+    ++_buildGeneration;_buildPending=YES;
+    [self startSceneBuild];return YES;
+}
+- (void)startSceneBuild {
+    if(_building||!_buildPending||!_base||!_strokes)return;
+    _building=YES;_buildPending=NO;
+    NSUInteger generation=_buildGeneration;NSString *key=[self.pageKey copy];NSURL *folder=_folder;
+    NFIndependentPage *base=_base,*outBase=_outputBase;
+    CGRect bounds=_model;NSArray *strokes=[_strokes copy];NSCache *cache=_strokeGeometry;
+    __weak VNEditor *weak=self;
+    dispatch_async(_sceneQueue,^{
+        @autoreleasepool {
+            NSMutableArray *paints=[NSMutableArray array];BOOL ok=YES;
+            for(NSDictionary *stroke in strokes){
+                NSString *cacheKey=[NSString stringWithFormat:@"%@/%@/%@",folder.lastPathComponent,key,stroke[@"id"]];
+                NSArray *p=[cache objectForKey:cacheKey];
+                if(!p){p=VNStrokePaints(stroke,bounds);if(p)[cache setObject:p forKey:cacheKey];}
+                if(!p){ok=NO;break;}[paints addObjectsFromArray:p];
+            }
+            NSError *error=nil;
+            NFIndependentPage *scene=ok?[base pageByReplacingInk:paints error:&error]:nil;
+            NFIndependentPage *external=scene&&outBase?[outBase pageByReplacingInk:paints error:&error]:nil;
+            dispatch_async(dispatch_get_main_queue(),^{
+                VNEditor *e=weak;if(!e)return;e->_building=NO;
+                if(generation==e->_buildGeneration&&base==e->_base&&[key isEqual:e.pageKey]&&[folder isEqual:e->_folder]){
+                    if(scene){
+                        NSUInteger rev=++e->_revision;
+                        [e->_canvas installPage:scene revision:rev];
+                        e->_scenePageKey=key;e->_installedBuild=generation;
+                        for(CALayer *l in e->_pendingWet)l.name=[NSString stringWithFormat:@"%lu",(unsigned long)rev];
+                        e->_previewRevision=rev;
+                        if(external&&outBase==e->_outputBase&&e->_outputCanvas){
+                            [e->_outputCanvas installPage:external revision:rev];
+                            for(CALayer *l in e->_pendingOutputWet)l.name=[NSString stringWithFormat:@"%lu",(unsigned long)rev];
+                            e->_outputPreviewRevision=rev;
+                        }
+                    } else [e alert:error.localizedDescription?:@"Could not prepare the page geometry. Ink has been retained."];
+                }
+                [e startSceneBuild];
+            });
+        }
+    });
 }
 - (void)fit {
     if (CGRectIsEmpty(_model)||!_canvas.bounds.size.width||!_canvas.bounds.size.height) return;
@@ -362,7 +432,7 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     CGFloat top=MAX(100,CGRectGetMaxY(_toolbar.frame)+8);
     CGFloat scale=MAX(.001,MIN(s.width/_model.size.width,MAX(1,s.height-top)/_model.size.height))*.98;
     CGFloat w=s.width/scale,h=s.height/scale;
-    _canvas.viewport=CGRectMake((_model.size.width-w)/2,(_model.size.height-h)/2-top/(2*scale),w,h);[self syncOutputCamera];
+    _canvas.viewport=CGRectMake((_model.size.width-w)/2,(_model.size.height-h)/2-top/(2*scale),w,h);[self syncOutputCamera];[self positionAllWet];
 }
 - (CGPoint)modelPoint:(CGPoint)p {
     CGRect v=_canvas.viewport;CGSize s=_canvas.bounds.size;
@@ -377,14 +447,14 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     CGFloat minW=_model.size.width/32,maxW=_model.size.width*3;
     CGFloat w=fmax(minW,fmin(maxW,_pinchStart.size.width/MAX(.01,g.scale)));
     CGFloat h=w*s.height/s.width;
-    _canvas.viewport=CGRectMake(_anchor.x-u.x*w,_anchor.y-u.y*h,w,h);[self syncOutputCamera];
+    _canvas.viewport=CGRectMake(_anchor.x-u.x*w,_anchor.y-u.y*h,w,h);[self syncOutputCamera];[self positionAllWet];
 }
 - (void)pan:(UIPanGestureRecognizer *)g {
     if (_drawing) return;
     if (g.state==UIGestureRecognizerStateBegan) _panStart=_canvas.viewport;
     if (g.state!=UIGestureRecognizerStateBegan&&g.state!=UIGestureRecognizerStateChanged) return;
     CGPoint d=[g translationInView:_canvas];CGSize s=_canvas.bounds.size;
-    _canvas.viewport=CGRectOffset(_panStart,-d.x*_panStart.size.width/s.width,-d.y*_panStart.size.height/s.height);[self syncOutputCamera];
+    _canvas.viewport=CGRectOffset(_panStart,-d.x*_panStart.size.width/s.width,-d.y*_panStart.size.height/s.height);[self syncOutputCamera];[self positionAllWet];
 }
 - (void)toolChanged { _tool=(VNTool)_tools.selectedSegmentIndex; }
 - (void)colorChanged { _colorIndex=(NSUInteger)_palette.selectedSegmentIndex; }
@@ -401,13 +471,14 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
         CGPoint p=[self modelPoint:[touch locationInView:_canvas]];
         if (!CGRectContainsPoint(_model,p)) return;
         // Do not reject the next stroke merely because the preceding GPU frame is pending.
-        _previewRevision=0;_outputPreviewRevision=0;
-        _drawing=YES;_samples=[NSMutableArray array];_liveInk.path=NULL;_inkTick.paused=NO;
+        _drawing=YES;_samples=[NSMutableArray array];_liveInk.path=NULL;_inkTick.paused=NO;_wetFrozen=0;
+        _wetGroup=[self newWetGroupIn:_canvas];_outputWetGroup=_outputCanvas?[self newWetGroupIn:_outputCanvas]:nil;
         if (_tool==VNEraser) [self rememberUndo];
     }
     if (!_drawing) return;
     if (phase==3) {
         if (_tool==VNEraser&&_undo.count) {_strokes=[_undo.lastObject mutableCopy];[_undo removeLastObject];[self rebuild];}
+        [_wetGroup removeFromSuperlayer];[_outputWetGroup removeFromSuperlayer];_wetGroup=nil;_outputWetGroup=nil;
         _drawing=NO;_liveInk.path=NULL;_outputInk.path=NULL;_inkTick.paused=YES;return;
     }
     NSArray *points=[event coalescedTouchesForTouch:touch]?:@[touch];
@@ -418,9 +489,15 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
             CGRect probe=CGRectInset(CGRectMake(p.x,p.y,0,0),-radius,-radius);
             NSIndexSet *hit=[_strokes indexesOfObjectsPassingTest:^BOOL(NSDictionary *s,NSUInteger idx,BOOL *stop){
                 (void)idx;(void)stop;
-                NFVectorPaint *paint=[self paint:s];if(!paint||!CGRectIntersectsRect(CGPathGetPathBoundingBox(paint.outline),probe))return NO;
-                if(CGPathContainsPoint(paint.outline,NULL,p,false))return YES;
-                for(NSArray *sample in s[@"points"]) if(hypot([sample[0] doubleValue]-p.x,[sample[1] doubleValue]-p.y)<=radius+[sample[2] doubleValue]*.5)return YES;
+                (void)probe;NSArray *prev=nil;
+                for(NSArray *sample in s[@"points"]){
+                    CGFloat x=[sample[0] doubleValue],y=[sample[1] doubleValue],r=radius+[sample[2] doubleValue]*.5;
+                    if(hypot(x-p.x,y-p.y)<=r)return YES;
+                    if(prev){CGFloat ax=[prev[0] doubleValue],ay=[prev[1] doubleValue],dx=x-ax,dy=y-ay;
+                        CGFloat t=MAX(0,MIN(1,((p.x-ax)*dx+(p.y-ay)*dy)/MAX(1e-9,dx*dx+dy*dy)));
+                        if(hypot(p.x-ax-t*dx,p.y-ay-t*dy)<=r)return YES;}
+                    prev=sample;
+                }
                 return NO;
             }];
             if(hit.count){[_strokes removeObjectsAtIndexes:hit];[self rebuild];}
@@ -430,35 +507,61 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
             [_samples addObject:@[@(p.x),@(p.y),@([self diameter:t])]];_previewPending=YES;
         }
     }
+    if(phase==1&&_previewPending)[self updatePreview];
     if(phase==2){
         _drawing=NO;_inkTick.paused=YES;
         if(_tool!=VNEraser&&_samples.count){
             [self updatePreview];[self rememberUndo];
             NSDictionary *stroke=@{@"id":NSUUID.UUID.UUIDString,@"points":[_samples copy],@"color":@(_colorIndex),@"marker":@(_tool==VNHighlighter)};
             [_strokes addObject:stroke];
-            if([self rebuild]) {_previewRevision=_revision;_outputPreviewRevision=_revision;}else {_liveInk.path=NULL;_outputInk.path=NULL;_previewRevision=0;}
+            if(_wetGroup)[_pendingWet addObject:_wetGroup];if(_outputWetGroup)[_pendingOutputWet addObject:_outputWetGroup];
+            _wetGroup=nil;_outputWetGroup=nil;[self rebuild];
         }
+        if(_wetGroup){[_wetGroup removeFromSuperlayer];_wetGroup=nil;}if(_outputWetGroup){[_outputWetGroup removeFromSuperlayer];_outputWetGroup=nil;}
         [self scheduleInkSave];
     }
 }
-- (void)updatePreview {
-    if (!_previewPending||!_samples.count||_tool==VNEraser)return;
-    _previewPending=NO;CGPathRef outline=VNOutline(_samples);if(!outline)return;
-    CGRect v=_canvas.viewport;CGSize s=_canvas.bounds.size;
-    CGFloat sx=s.width/v.size.width,sy=s.height/v.size.height;
-    CGAffineTransform t=CGAffineTransformMake(sx,0,0,sy,-v.origin.x*sx,-v.origin.y*sy);
-    CGPathRef screen=CGPathCreateCopyByTransformingPath(outline,&t);
+- (CALayer *)newWetGroupIn:(NFVectorCameraView *)canvas {
+    CALayer *group=[CALayer layer];group.anchorPoint=CGPointZero;group.position=CGPointZero;group.bounds=_model;
+    group.masksToBounds=YES;group.opacity=_tool==VNHighlighter?.30:1.0;
+    group.allowsGroupOpacity=YES;[canvas.layer addSublayer:group];[self positionWet:group canvas:canvas];return group;
+}
+- (void)positionWet:(CALayer *)group canvas:(NFVectorCameraView *)canvas {
+    if(!group||!canvas)return;CGRect v=canvas.viewport;CGSize size=canvas.bounds.size;
+    if(v.size.width<=0||v.size.height<=0)return;
+    CGFloat sx=size.width/v.size.width,sy=size.height/v.size.height;
     [CATransaction begin];[CATransaction setDisableActions:YES];
-    _liveInk.frame=_canvas.bounds;
-    _liveInk.fillColor=VNStrokeColor(@{@"color":@(_colorIndex),@"marker":@(_tool==VNHighlighter)}).CGColor;
-    _liveInk.path=screen;
-    if(_outputCanvas){CGRect ov=_outputCanvas.viewport;CGSize os=_outputCanvas.bounds.size;
-        CGFloat ox=os.width/ov.size.width,oy=os.height/ov.size.height;
-        CGAffineTransform ot=CGAffineTransformMake(ox,0,0,oy,-ov.origin.x*ox,-ov.origin.y*oy);
-        CGPathRef op=CGPathCreateCopyByTransformingPath(outline,&ot);
-        _outputInk.frame=_outputCanvas.bounds;_outputInk.fillColor=_liveInk.fillColor;_outputInk.path=op;CGPathRelease(op);
+    group.affineTransform=CGAffineTransformMake(sx,0,0,sy,-v.origin.x*sx,-v.origin.y*sy);
+    [CATransaction commit];
+}
+- (void)positionAllWet {
+    [self positionWet:_wetGroup canvas:_canvas];for(CALayer *l in _pendingWet)[self positionWet:l canvas:_canvas];
+    [self positionWet:_outputWetGroup canvas:_outputCanvas];for(CALayer *l in _pendingOutputWet)[self positionWet:l canvas:_outputCanvas];
+}
+- (void)setWetPath:(CGPathRef)path index:(NSUInteger)index group:(CALayer *)group {
+    if(!group||!path)return;
+    CAShapeLayer *layer=index<group.sublayers.count?(CAShapeLayer *)group.sublayers[index]:nil;
+    if(!layer){layer=[CAShapeLayer layer];layer.fillRule=kCAFillRuleNonZero;layer.fillColor=[VNColors()[_colorIndex] colorWithAlphaComponent:1].CGColor;
+        layer.contentsScale=UIScreen.mainScreen.scale;layer.frame=_model;[group addSublayer:layer];}
+    layer.path=path;
+}
+- (void)updatePreview {
+    if(!_previewPending||!_samples.count||_tool==VNEraser)return;
+    _previewPending=NO;
+    // Freeze complete small segments; only the last segment is regenerated.
+    // Never run CGPath boolean normalization in the live input loop.
+    const NSUInteger block=24;
+    [CATransaction begin];[CATransaction setDisableActions:YES];
+    while(_wetFrozen+block<_samples.count){
+        NSUInteger start=_wetFrozen?_wetFrozen-1:0,end=_wetFrozen+block;
+        CGPathRef path=VNPath([_samples subarrayWithRange:NSMakeRange(start,end-start)],YES);
+        if(path){[self setWetPath:path index:_wetFrozen/block group:_wetGroup];[self setWetPath:path index:_wetFrozen/block group:_outputWetGroup];CGPathRelease(path);}
+        _wetFrozen+=block;
     }
-    [CATransaction commit];CGPathRelease(screen);CGPathRelease(outline);
+    NSUInteger start=_wetFrozen?_wetFrozen-1:0;
+    CGPathRef tail=VNPath([_samples subarrayWithRange:NSMakeRange(start,_samples.count-start)],YES);
+    if(tail){[self setWetPath:tail index:_wetFrozen/block group:_wetGroup];[self setWetPath:tail index:_wetFrozen/block group:_outputWetGroup];CGPathRelease(tail);}
+    [CATransaction commit];
 }
 - (void)undo {if(!_undo.count||_drawing)return;[_redo addObject:[_strokes copy]];_strokes=[_undo.lastObject mutableCopy];[_undo removeLastObject];[self rebuild];[self scheduleInkSave];}
 - (void)redo {if(!_redo.count||_drawing)return;[_undo addObject:[_strokes copy]];_strokes=[_redo.lastObject mutableCopy];[_redo removeLastObject];[self rebuild];[self scheduleInkSave];}
@@ -523,6 +626,7 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     return nil;
 }
 - (void)stopOutput {
+    [_outputWetGroup removeFromSuperlayer];_outputWetGroup=nil;for(CALayer *l in _pendingOutputWet)[l removeFromSuperlayer];[_pendingOutputWet removeAllObjects];
     _outputCanvas.paused=YES;_outputWindow.hidden=YES;_outputWindow.rootViewController=nil;
     _outputInk=nil;_outputCanvas=nil;_outputBase=nil;_outputWindow=nil;_outputPreviewRevision=0;
     _presenting=NO;[_presentButton setTitle:@"Present" forState:UIControlStateNormal];
@@ -545,7 +649,7 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     CGFloat y=v.origin.y+localTop*v.size.height/MAX(1,_canvas.bounds.size.height);
     x=MAX(CGRectGetMinX(_model),MIN(x,CGRectGetMaxX(_model)-w));
     y=h>=_model.size.height?CGRectGetMidY(_model)-h/2:MAX(CGRectGetMinY(_model),MIN(y,CGRectGetMaxY(_model)-h));
-    _outputCanvas.viewport=CGRectMake(x,y,w,h);
+    _outputCanvas.viewport=CGRectMake(x,y,w,h);[self positionAllWet];
 }
 - (void)startOutput {
     UIScreen *screen=[self externalScreen];
@@ -565,11 +669,11 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     [controller.view addSubview:_outputCanvas];_outputInk=[CAShapeLayer layer];[_outputCanvas.layer addSublayer:_outputInk];
     __weak VNEditor *weak=self;
     _outputCanvas.didPresentFrame=^(uint64_t rev,CFTimeInterval cameraTime,CFTimeInterval presented){
-        (void)cameraTime;VNEditor *e=weak;if(e&&presented>0&&e->_outputPreviewRevision&&rev>=e->_outputPreviewRevision&&!e->_drawing){e->_outputInk.path=NULL;e->_outputPreviewRevision=0;}
+        (void)cameraTime;VNEditor *e=weak;if(e&&presented>0&&e->_outputPreviewRevision&&rev>=e->_outputPreviewRevision&&!e->_drawing){[e clearPresentedWet:e->_pendingOutputWet revision:rev];e->_outputPreviewRevision=0;}
     };
     _outputWindow.hidden=NO;[controller.view layoutIfNeeded];[self layoutOutput];
     _presenting=YES;[_presentButton setTitle:@"Stop" forState:UIControlStateNormal];
-    [self prepareOutputPage];[self rebuild];[self syncOutputCamera];
+    [self prepareOutputPage];[self rebuild];[self syncOutputCamera];[self positionAllWet];
 }
 - (void)layoutOutput {
     if(!_outputCanvas||!_outputWindow)return;
@@ -578,7 +682,7 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     if(w<=0||h<=0)return;
     // Preserve aspect ratio even when a receiver reports asymmetric overscan insets.
     _outputCanvas.frame=CGRectMake(CGRectGetMidX(b)-w/2,CGRectGetMidY(b)-h/2,w,h);
-    [self syncOutputCamera];
+    [self syncOutputCamera];[self positionAllWet];
 }
 - (void)displayChanged:(NSNotification *)note {
     (void)note;if(!_presenting)return;
