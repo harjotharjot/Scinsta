@@ -432,13 +432,26 @@ static NSCache *geometryBlocks(id<MTLDevice> device) {
         texture.sampleCount!=1 || !(texture.usage&MTLTextureUsageRenderTarget)) return NO;
     double sx=texture.width/viewport.size.width,sy=texture.height/viewport.size.height;
     if (!isfinite(sx)||!isfinite(sy)||sx>1e5||sy>1e5) return NO;
+    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture=texture;
+    pass.colorAttachments[0].loadAction=loadBackground?MTLLoadActionLoad:MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor=_background;
+    id<MTLRenderCommandEncoder> encoder=[commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return NO;
+    BOOL ok=[self encodePaintsForViewport:viewport texture:texture encoder:encoder];
+    [encoder endEncoding];
+    return ok;
+}
+
+- (BOOL)encodePaintsForViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
+                       encoder:(id<MTLRenderCommandEncoder>)encoder {
+    double sx=texture.width/viewport.size.width,sy=texture.height/viewport.size.height;
     if (_chunks) {
-        BOOL loaded=loadBackground;
         CGRect expanded=CGRectInset(viewport,-1/sx,-1/sy);
         for(NFVectorScene *chunk in _chunks) {
-            if (loaded && !CGRectIntersectsRect(chunk->_coverage,expanded)) continue;
-            if (![chunk encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:loaded]) return NO;
-            loaded=YES;
+            if (!CGRectIntersectsRect(chunk->_coverage,expanded)) continue;
+            if (![chunk encodePaintsForViewport:viewport texture:texture encoder:encoder]) return NO;
         }
         return YES;
     }
@@ -468,13 +481,6 @@ static NSCache *geometryBlocks(id<MTLDevice> device) {
         encoded=[_device newBufferWithBytes:visible.data() length:visible.size()*sizeof(VisiblePaint) options:MTLResourceStorageModeShared];
         if (!encoded) return NO;
     }
-    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture=texture;
-    pass.colorAttachments[0].loadAction=loadBackground?MTLLoadActionLoad:MTLLoadActionClear;
-    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor=_background;
-    id<MTLRenderCommandEncoder> encoder=[commands renderCommandEncoderWithDescriptor:pass];
-    if (!encoder) return NO;
     if (encoded) {
         [encoder setVertexBuffer:encoded offset:0 atIndex:0];
         [encoder setVertexBytes:&camera length:sizeof(camera) atIndex:1];
@@ -490,7 +496,6 @@ static NSCache *geometryBlocks(id<MTLDevice> device) {
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:last-first baseInstance:first];
         }
     }
-    [encoder endEncoding];
     return YES;
 }
 @end
