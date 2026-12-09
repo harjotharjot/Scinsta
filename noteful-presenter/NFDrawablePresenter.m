@@ -150,15 +150,24 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     }
 
     _latestViewport=viewport;
+#if NF_ENABLE_INDEPENDENT_LAYER
+    // Independent frames are complete device-resolution camera images, not
+    // page-space tile images. Keep the last complete frame at the current
+    // viewport footprint until its replacement arrives. A delayed camera
+    // therefore causes temporal lag instead of stretching its old pixels
+    // with the page or exposing the native tiles on every pinch reversal.
+    if (_independentPage) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _layer.frame=renderRect;
+        [CATransaction commit];
+    } else
+#endif
     if (_replayAbove) {
         CGFloat density;
         CGFloat coverage=NFSharpCoverage(_presentedViewport,_presentedCamera,viewport,
                                        _pageBounds,&density);
-        if (coverage<=0
-#if NF_ENABLE_INDEPENDENT_LAYER
-            || (_independentPage && coverage<.999)
-#endif
-        ) {
+        if (coverage<=0) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             // A hidden CAMetalLayer can discard a drawable when the
@@ -255,11 +264,14 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
                    NFSharpCoverage(self->_presentedViewport,self->_presentedCamera,
                                    camera,self->_pageBounds,&previousDensity):0;
                 self->_report(NFDrawableAcquired,frame,requested,0,acquireMs);
-                if (coverage<=0 || (coverage<.999&&coverage<previous)
+                // Page-space replay is valid only where the previous
+                // camera provides sharp coverage. Independent camera frames
+                // instead cover the full output surface at native density.
 #if NF_ENABLE_INDEPENDENT_LAYER
-                    || (independent && coverage<.999)
+                if (!independent && (coverage<=0 || (coverage<.999&&coverage<previous))) {
+#else
+                if (coverage<=0 || (coverage<.999&&coverage<previous)) {
 #endif
-                ) {
                     self->_report(NFDrawableSuperseded,frame,requested,0,renderMs);
                     return;
                 }
@@ -272,7 +284,18 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
                 }];
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
-                self->_layer.frame=renderRect;
+                CGRect presentationRect=renderRect;
+#if NF_ENABLE_INDEPENDENT_LAYER
+                if (independent) {
+                    // Match the *latest* viewport footprint, not the older
+                    // model-space camera used to encode the drawable. Both
+                    // have the same fixed device-pixel dimensions.
+                    CGRect current=self->_latestViewport;
+                    presentationRect=CGRectInset(current,-(CGFloat)NFDrawableBorder*current.size.width/(width-2*NFDrawableBorder),
+                                                   -(CGFloat)NFDrawableBorder*current.size.height/(height-2*NFDrawableBorder));
+                }
+#endif
+                self->_layer.frame=presentationRect;
                 if (!self->_replayAbove) [livePage insertSublayer:self->_layer above:liveTiles];
                 [drawable present];
                 self->_replayAbove=YES;
