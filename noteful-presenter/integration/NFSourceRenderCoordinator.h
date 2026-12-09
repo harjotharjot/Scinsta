@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import "../vector/NFVectorCameraView.h"
+#import "NFSourcePageFidelity.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -26,6 +27,19 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)installPage:(nullable NFIndependentPage *)page
         updateToken:(uint64_t)token
    fidelityApproved:(BOOL)approved;
+
+// Prepare and compare a complete host-owned immutable recording before
+// installation. The host supplies full-composition certification separately
+// from sampled image comparison. Completion is delivered on the main thread.
+- (void)preparePaper:(NFNativeDisplayList *)paper
+             objects:(NFNativeDisplayList *)objects
+          paperColor:(CGColorRef)color
+              bounds:(CGRect)bounds
+             samples:(NSArray<NFSourcePageSample *> *)samples
+         updateToken:(uint64_t)token
+  completeComposition:(BOOL)complete
+          completion:(void (^)(BOOL installed, NFSourceFidelityReport report,
+                               NSString * _Nullable reason))completion;
 
 // Use the host's camera, in the independent page's y-down model coordinates.
 // No independent pinch recognizer or editor input is used.
