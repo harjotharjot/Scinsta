@@ -3,13 +3,31 @@
 #import "NFVectorPDF.h"
 #import <math.h>
 
+// Drive camera input and submission from the same scheduled MTKView tick.
+// Only the test harness changes; the renderer and its native pixel grid do not.
+@interface NFVectorCameraView (FixtureDrawing)
+- (void)drawInMTKView:(MTKView *)view;
+@end
+@interface NFSynchronizedFixtureView : NFVectorCameraView
+@property(nonatomic,copy,nullable) void (^beforeDraw)(CFTimeInterval time);
+@end
+@implementation NFSynchronizedFixtureView
+- (void)drawInMTKView:(MTKView *)view {
+    void (^tick)(CFTimeInterval)=self.beforeDraw;
+    if (tick) tick(CACurrentMediaTime());
+    if (!self.paused) [super drawInMTKView:view];
+}
+@end
+
 @interface NFVectorFixtureApp : UIResponder <UIApplicationDelegate>
 @property(nonatomic,strong) UIWindow *window;
+- (void)moveCameraAtTime:(CFTimeInterval)time;
 @end
 
 @implementation NFVectorFixtureApp {
-    NFVectorCameraView *_view;
-    CADisplayLink *_link;
+    NFSynchronizedFixtureView *_view;
+    NSMutableArray<NSNumber *> *_cameraSampleTimes;
+    NSMutableArray<NSDictionary *> *_presentationEvents;
     CFTimeInterval _start;
     NSMutableArray<NSNumber *> *_presentations;
     NSMutableArray<NSNumber *> *_cameraAges;
@@ -68,7 +86,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     _window=[[UIWindow alloc] initWithFrame:frame];
     UIViewController *controller=[UIViewController new];
     _window.rootViewController=controller;
-    _view=[[NFVectorCameraView alloc] initWithFrame:frame device:MTLCreateSystemDefaultDevice()];
+    _view=[[NFSynchronizedFixtureView alloc] initWithFrame:frame device:MTLCreateSystemDefaultDevice()];
     if (!_view) {
         [self writeReport:@{@"scene":@NO,@"reason":@"The simulator did not expose a Metal device"}];
         return YES;
@@ -144,6 +162,8 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     }
 
     _presentations=[NSMutableArray array];
+    _cameraSampleTimes=[NSMutableArray array];
+    _presentationEvents=[NSMutableArray array];
     _cameraAges=[NSMutableArray array];
     _submissionAges=[NSMutableArray array];
     _stageTimings=[NSMutableDictionary dictionary];
@@ -155,7 +175,11 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     __weak NFVectorFixtureApp *weakSelf=self;
     _view.didPresentFrame=^(uint64_t revision,CFTimeInterval cameraTime,CFTimeInterval time) {
         NFVectorFixtureApp *s=weakSelf;
-        if (!s || !s->_start || s->_settling || cameraTime<s->_start) return;
+        if (!s || !s->_start || cameraTime<s->_start ||
+            (s->_settling && cameraTime>=s->_settleStart)) return;
+        [s->_presentationEvents addObject:@{@"camera_ms":@((cameraTime-s->_start)*1000),
+            @"presented_ms":@(time>0?(time-s->_start)*1000:0),@"timestamp_valid":@(time>0),
+            @"revision":@(revision)}];
         if (time>0) {
             [s->_presentations addObject:@(time)];
             NSNumber *camera=@(cameraTime);
@@ -201,28 +225,25 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         NFVectorFixtureApp *s=weakSelf;
         if (s && reason<=NFIndependentFrameInkEncodingFailed) s->_encodingFailures[reason]++;
     };
-    _link=[CADisplayLink displayLinkWithTarget:self selector:@selector(moveCamera:)];
-    _link.preferredFramesPerSecond=60;
-    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    _view.beforeDraw=^(CFTimeInterval time) { [weakSelf moveCameraAtTime:time]; };
     return YES;
 }
 
-- (void)moveCamera:(CADisplayLink *)displayLink {
-    if (!_start) _start=displayLink.timestamp;
-    double elapsed=displayLink.timestamp-_start;
+- (void)moveCameraAtTime:(CFTimeInterval)time {
+    if (!_start) _start=time;
+    double elapsed=time-_start;
     if (elapsed>4) {
         if (!_settling) {
             _settling=YES;
             _activeElapsed=elapsed;
-            _settleStart=displayLink.timestamp;
+            _settleStart=time;
             // A last unpredictable camera change after motion ends must
             // reach the GPU, even if the preceding preparation was busy.
             _view.viewport=CGRectMake(211.125,347.375,97.5,121.875);
             return;
         }
-        if (displayLink.timestamp-_settleStart<.75) return;
-        [_link invalidate];
-        _link=nil;
+        if (time-_settleStart<.75) return;
+        _view.beforeDraw=nil;
         _view.paused=YES;
         _view.didPresentFrame=nil;
         _view.didCompleteFrame=nil;
@@ -268,6 +289,16 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                 @"p95_ms":samples[(samples.count-1)*95/100],@"max_ms":samples.lastObject};
         }
         report[@"stage_timings"]=stageReport;
+        report[@"test_version"]=@"v3-single-clock";
+        report[@"camera_sampling_clock"]=@"MTKView_draw_callback";
+        report[@"camera_sample_times_ms"]=_cameraSampleTimes;
+        report[@"presentation_events"]=_presentationEvents;
+        report[@"camera_cohort_distinct_presented_per_second"]=@(_presentedCameras.count/_activeElapsed);
+        NSUInteger activeShown=0;
+        for (NSNumber *shownTime in _presentedCameras.objectEnumerator)
+            if (shownTime.doubleValue>=_start && shownTime.doubleValue<_settleStart) ++activeShown;
+        report[@"active_window_distinct_displayed_cameras"]=@(activeShown);
+        report[@"active_window_distinct_presented_per_second"]=@(activeShown/_activeElapsed);
         if (_submissionAges.count) {
             [_submissionAges sortUsingSelector:@selector(compare:)];
             report[@"camera_age_at_submission_p95_ms"]=_submissionAges[(_submissionAges.count-1)*95/100];
@@ -329,6 +360,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     }
     double w=840/zoom,h=1050/zoom;
     _cameraUpdates++;
+    [_cameraSampleTimes addObject:@((time-_start)*1000)];
     _view.viewport=CGRectMake((840-w)*(.50+.30*sin(elapsed*3)),
                               (1050-h)*(.50+.27*cos(elapsed*4)),w,h);
 }
