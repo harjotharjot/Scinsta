@@ -354,10 +354,17 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     return rendered?prepared:nil;
 }
 
+- (BOOL)canReusePreparedBackdrop:(NFPreparedBackdrop *)prepared {
+    return prepared && !prepared.encoded && _PDFBackdrop &&
+        prepared.backdrop==_PDFBackdrop && prepared.page &&
+        CGRectEqualToRect(prepared.page.bounds,_bounds) &&
+        CGColorEqualToColor(prepared.page->_paper,_paper);
+}
+
 - (NFIndependentFrameResult)encodePreparedBackdrop:(NFPreparedBackdrop *)prepared
                                             texture:(id<MTLTexture>)texture
                                       commandBuffer:(id<MTLCommandBuffer>)commands {
-    if (prepared.page!=self||prepared.encoded||!texture||texture.device!=_device||!commands||commands.device!=_device)
+    if (![self canReusePreparedBackdrop:prepared]||!texture||texture.device!=_device||!commands||commands.device!=_device)
         return NFIndependentFrameInvalidTarget;
     NFPDFFrame *pdfFrame=prepared.frame;
     const uint64_t reservation=prepared.reservation;

@@ -310,7 +310,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                 @"p95_ms":samples[(samples.count-1)*95/100],@"max_ms":samples.lastObject};
         }
         report[@"stage_timings"]=stageReport;
-        report[@"test_version"]=@"v4-warmup-framebuffer";
+        report[@"test_version"]=@"v5-reuse-immutable-backdrop";
         report[@"warmup_seconds"]=@(_start-_warmupStart);
         report[@"thermal_state_at_start"]=@(_thermalStateAtStart);
         report[@"thermal_state_at_end"]=@(NSProcessInfo.processInfo.thermalState);

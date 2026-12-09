@@ -67,6 +67,8 @@ typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
                                                         width:(NSUInteger)width
                                                        height:(NSUInteger)height
                                                        result:(NFIndependentFrameResult *)result;
+// A not-yet-encoded backdrop may be reused only across an identical immutable background.
+- (BOOL)canReusePreparedBackdrop:(NFPreparedBackdrop *)prepared;
 - (NFIndependentFrameResult)encodePreparedBackdrop:(NFPreparedBackdrop *)prepared
                                            texture:(id<MTLTexture>)texture
                                      commandBuffer:(id<MTLCommandBuffer>)commands;

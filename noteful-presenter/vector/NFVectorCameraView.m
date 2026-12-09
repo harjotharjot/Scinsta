@@ -116,9 +116,19 @@
 
 - (BOOL)installPage:(NFIndependentPage *)page revision:(uint64_t)revision {
     if (!NSThread.isMainThread||revision<=_revision) return NO;
+    // Ink-only edits share the exact immutable background. Preserve the
+    // unsubmitted prepared background, never old ink or old commands.
+    NFPreparedCameraFrame *ready=_readyFrame;
+    BOOL retainReady=ready && CGSizeEqualToSize(ready.size,self.drawableSize) &&
+        [page canReusePreparedBackdrop:ready.backdrop];
     [self invalidateSubmissionState];
     _page=page;
     _revision=revision;
+    if (retainReady) {
+        ready.revision=revision;
+        ready.generation=_submissionGeneration;
+        _readyFrame=ready;
+    }
     [self requestLatestPDF];
     return YES;
 }
