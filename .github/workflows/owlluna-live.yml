@@ -1,0 +1,66 @@
+name: OwlLuna live presenter IPA
+on:
+  push:
+    branches: [owlluna-live-presenter]
+    paths: ['owlluna-overlay/**', '.github/workflows/owlluna-live.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: owlluna-live
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: customization
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: owaisazmal/OwlLuna
+          ref: f4a133eceaf9ce98da0dd78efa5d3813a27b1f3a
+          path: upstream
+          persist-credentials: false
+      - name: Apply customization
+        run: |
+          set -euo pipefail
+          cp -R customization/owlluna-overlay/OwlLuna/. upstream/OwlLuna/
+          python3 customization/owlluna-overlay/apply.py upstream
+          cd upstream
+          git diff --stat
+          # Reuse the existing camera-test app ID; omit the optional widgets from the packaged IPA.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("OwlLuna.xcodeproj/project.pbxproj")
+          s = p.read_text().replace('PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).OwlLuna";','PRODUCT_BUNDLE_IDENTIFIER = com.scinsta.vector-camera-vector;')
+          p.write_text(s)
+          PY
+          printf 'BUNDLE_ID_PREFIX = com.scinsta\nAPP_ENTITLEMENTS = Config/OwlLuna.entitlements\nMAC_APP_ENTITLEMENTS = Config/OwlLuna-Mac.entitlements\n' > Config/Signing.local.xcconfig
+      - name: Build unsigned ARM64 app
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -project OwlLuna.xcodeproj -scheme OwlLuna -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/owlluna-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_ENTITLEMENTS="" build
+      - name: Package for SideStore
+        run: |
+          set -euo pipefail
+          mkdir -p Payload out
+          cp -R "$RUNNER_TEMP/owlluna-build/Build/Products/Release-iphoneos/OwlLuna.app" Payload/
+          rm -rf Payload/OwlLuna.app/PlugIns
+          cp upstream/LICENSE Payload/OwlLuna.app/OwlLuna-LICENSE.txt
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/OwlLuna.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/OwlLuna.app/Info.plist
+          file Payload/OwlLuna.app/OwlLuna
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload out/OwlLuna-Live.ipa
+          unzip -tq out/OwlLuna-Live.ipa
+          git -C customization rev-parse HEAD > out/customization-commit.txt
+          git -C upstream rev-parse HEAD > out/upstream-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OwlLuna-Live-iPad-IPA
+          path: out/
+          if-no-files-found: error
