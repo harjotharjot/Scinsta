@@ -12,5 +12,7 @@ typedef void (^NFNativeTileCaptureResult)(CGImageRef _Nullable nativeImage,
 // renderer draws and returns its native image in every case. The result
 // runs on the main queue with strong ownership of any returned values.
 BOOL NFRequestNativeTileComparison(NFNativeTileCaptureResult result);
+// Cancel the pending request. A comparison already drawing may still finish.
+void NFCancelNativeTileComparison(void);
 
 NS_ASSUME_NONNULL_END

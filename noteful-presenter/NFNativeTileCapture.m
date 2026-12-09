@@ -76,10 +76,12 @@ static UIImage *tileImage(UIGraphicsImageRenderer *self,SEL selector,NFTileImage
         }];
         action(context);
     });
-    CGImageRef nativeResult=image.CGImage;
-    BOOL match=[program matchesNativeImage:nativeResult];
-    dispatch_async(dispatch_get_main_queue(),^{
-        comparison(image.CGImage,program,match,includesObjectOnTop);
+    NFNativeTileProgram *recording=program;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+        BOOL match=[recording matchesNativeImage:image.CGImage];
+        dispatch_async(dispatch_get_main_queue(),^{
+            comparison(image.CGImage,recording,match,includesObjectOnTop);
+        });
     });
     return image;
 }
@@ -119,4 +121,11 @@ BOOL NFRequestNativeTileComparison(NFNativeTileCaptureResult result) {
     if (free) pendingComparison=[result copy];
     os_unfair_lock_unlock(&captureLock);
     return free;
+}
+
+void NFCancelNativeTileComparison(void) {
+    if (!NSThread.isMainThread) return;
+    os_unfair_lock_lock(&captureLock);
+    pendingComparison=nil;
+    os_unfair_lock_unlock(&captureLock);
 }

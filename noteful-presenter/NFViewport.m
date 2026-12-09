@@ -17,6 +17,7 @@
 #import "NFDrawablePresenter.h"
 #import "NFNativeTileCheck.h"
 #if NF_ENABLE_INDEPENDENT_COMPARE
+#import "NFNativeTileCapture.h"
 #import "vector/NFIndependentPage.h"
 #import "vector/NFVectorDisplayList.h"
 #endif
@@ -37,7 +38,7 @@ static uint64_t jobNumber;
 static double renderLatency=.035;
 // Main-thread instrumentation; bounded memory, no I/O in the rendering loop.
 typedef struct { double t,a,b,c,d; uint64_t layer; uint32_t frame; uint16_t event; } NFEvent;
-enum { NF_CAP=100000, NF_EVENT_COUNT=88 };
+enum { NF_CAP=100000, NF_EVENT_COUNT=90 };
 static NFEvent events[NF_CAP];
 static NSUInteger nEvents, dropped;
 static uint32_t diagFrame;
@@ -63,7 +64,7 @@ static NSString *const eventNames[] = {
  @"drawable_submitted",@"drawable_busy",@"drawable_unavailable",
  @"drawable_superseded",@"drawable_presented",@"drawable_hidden",
  @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera",@"drawable_committed",@"drawable_discarded",@"drawable_partial",@"drawable_gpu_completed",@"drawable_behind_native",@"drawable_acquired",
- @"independent_native_source",@"independent_native_pixels"
+ @"independent_native_source",@"independent_native_pixels",@"native_producer_armed",@"native_producer_pixels"
 };
 _Static_assert(sizeof(eventNames)/sizeof(eventNames[0])==NF_EVENT_COUNT,"Viewport event table size");
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
@@ -1128,11 +1129,24 @@ static NSString *statusText(void){
     captureRequested=YES;
 #endif
     ev(48,nil,initStatus,states.count,successes,failures);
+#if NF_ENABLE_INDEPENDENT_COMPARE
+    CFTimeInterval session=epoch;
+    BOOL armed=initStatus==5&&NFRequestNativeTileComparison(^(CGImageRef image,NFNativeTileProgram *program,
+                                                             BOOL exact,BOOL hasOnTop) {
+      if (!capturing||epoch!=session) return;
+      double pixels=image?(double)CGImageGetWidth(image)*CGImageGetHeight(image):0;
+      ev(89,nil,pixels,exact,hasOnTop,program.commands.entryCount);
+    });
+    ev(88,nil,armed,0,0,0);
+#endif
     [sender setTitle:@"Stop + export" forState:UIControlStateNormal];
     return;
   }
   ev(49,nil,initStatus,states.count,successes,failures);
   capturing=NO;exporting=YES;
+#if NF_ENABLE_INDEPENDENT_COMPARE
+  NFCancelNativeTileComparison();
+#endif
 #if NF_ENABLE_DRAWABLE_REPLAY
   for (NFViewportState *state in states.objectEnumerator) resetReplay(state);
 #endif
