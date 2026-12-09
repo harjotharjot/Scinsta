@@ -22,7 +22,7 @@ edit("OwlLuna/Editor/EditorView.swift", [
 ('        } else {\n            start\n        }\n    }\n\n    // MARK: Import','        } else {\n            live\n            start\n        }\n    }\n\n    // MARK: Import'),
 ('                pageStack\n                if side == .trailing',
 '''                VStack(spacing: 0) {
-                    if session.showsToolTray, !isCovered, !inStrip {
+                    if session.showsToolTray, !isCovered, !inStrip, isCompact {
                         ToolTray(session: session, room: paneWidth, atTop: true, use: use)
                             .padding(.vertical, 2)
                             .background(Color.surface)
@@ -160,41 +160,96 @@ edit("OwlLuna/Canvas/PageStack.swift", [
 ('        BenchProbes.touchDown()\n        let canvas','        BenchProbes.touchDown()\n        session.pageTouchRevision &+= 1\n        session.dish = nil\n        let canvas'),
 ('        case .zoomWindow:\n            if writing { session.setZoomWindow(!session.isZoomWindowOpen) }','        case .zoomWindow:\n            if writing { session.setZoomWindow(!session.isZoomWindowOpen) }\n        case .fitPage:\n            if writing { smoothFitPage() }'),
 ('    func fit(_ fit: PageFit) {',
-'''    private func smoothFitPage() {
-        guard !pages.isEmpty, layout.frames.indices.contains(currentPage), !isSolo,
-              !UIAccessibility.isReduceMotionEnabled else { fit(.page); return }
-        let frame = layout.frames[currentPage].scaled(by: bakedScale)
-        let area = readableArea
-        let target = min(fitZoom(.page, page: currentPage), maximumZoom)
-        minimumZoom = min(minimumZoom, target)
-        scrollView.minimumZoomScale = min(scrollView.minimumZoomScale, target / zoom)
-        let scale = max(target / zoom, 0.001)
-        let size = CGSize(width: scrollView.bounds.width / scale, height: scrollView.bounds.height / scale)
-        let origin = CGPoint(x: frame.midX - area.midX / scale, y: frame.midY - area.midY / scale)
-        scrollView.zoom(to: CGRect(origin: origin, size: size), animated: true)
+'''    private var lastDoubleTapFit: (page: UUID, height: Bool, scale: CGFloat)?
+    private func smoothFitPage() {
+        catchUpWithWidth()
+        guard !pages.isEmpty, layout.frames.indices.contains(currentPage), fitScale > 0 else { return }
+        if isSolo { fit(.page); return }
+        let index = currentPage, frame = layout.frames[index], area = readableArea
+        let width = min(fitZoom(.width, page: index), maximumZoom)
+        let height = min(area.height / ((frame.height + PageStackLayout.margin * 2) * fitScale), maximumZoom)
+        let actual = effectiveScale / fitScale
+        let tolerance = max(0.002, width * 0.015)
+        let atWidth = abs(actual - width) <= tolerance
+        let wasHeight = lastDoubleTapFit.map { $0.page == pages[index].id && $0.height && abs($0.scale - actual) <= max(0.002, actual * 0.015) } ?? false
+        let toHeight = atWidth && !wasHeight
+        if toHeight {
+            minimumZoom = min(minimumZoom, height)
+            pendingPage = nil
+            bake(zoom: height)
+            scrollView.contentOffset = clamped(CGPoint(x: frame.midX * bakedScale - area.midX, y: frame.midY * bakedScale - area.midY))
+            if currentPage != index { pendingPage = index }
+            updateWindow(force: true)
+            session.pageDidChange(index)
+        } else {
+            fit(.width)
+        }
+        lastDoubleTapFit = (pages[index].id, toHeight, zoom)
     }
 
-    func fit(_ fit: PageFit) {'''),
-('''        let inset = scrollView.contentInset
-        catchUpWithWidth()
-        bake(zoom: before / fitScale)
-        let ratio = bakedScale / before
-        scrollView.contentOffset = clamped(CGPoint(x: (offset.x + inset.left) * ratio - scrollView.contentInset.left,
-                                                   y: (offset.y + inset.top) * ratio - scrollView.contentInset.top))''',
-'''        let area = readableArea
-        let anchor = CGPoint(x: (offset.x + area.midX) / before, y: (offset.y + area.midY) / before)
-        catchUpWithWidth()
-        bake(zoom: before / fitScale)
-        let newArea = readableArea
-        let desired = CGPoint(x: anchor.x * bakedScale - newArea.midX, y: anchor.y * bakedScale - newArea.midY)
-        let target = clamped(desired)
-        scrollView.contentOffset = desired
-        scrollView.setContentOffset(target, animated: !UIAccessibility.isReduceMotionEnabled && hypot(target.x-desired.x, target.y-desired.y) > 1)''')
+    func fit(_ fit: PageFit) {''')
 ])
 print("Applied verified OwlLuna source transformations.")
 
 edit("OwlLuna/Models/ToolPreset.swift", [["    var width: Double\n\n    init(id:","    var width: Double\n    var tipSharpness: Double? = nil\n    var tipFlatness: Double? = nil\n\n    init(id:"]])
 
-edit("OwlLuna/Editor/PenOptions.swift", [["            if ink == .marker { evenColour }","            if [.pen, .monoline, .fountainPen].contains(ink) {\n                VStack(alignment: .leading, spacing: 3) {\n                    Text(\"Tip Sharpness\")\n                    Slider(value: Binding(get: { pen.tipSharpness ?? 0 }, set: { value in\n                        toolbox.changePen(id) { $0.tipSharpness = value }\n                    }), in: 0...1)\n                    Text(\"Tip Flatness\")\n                    Slider(value: Binding(get: { pen.tipFlatness ?? 0 }, set: { value in\n                        toolbox.changePen(id) { $0.tipFlatness = value }\n                    }), in: 0...1)\n                }\n            }\n            if ink == .marker { evenColour }"]])
+# Stability build: preserve saved optional tip fields but use the original PencilKit tools
+# and original stroke-finalization path. No experimental post-stroke reshaping.
+edit("OwlLuna/Editor/EditorView.swift", [
+('        if isNarrow {\n            ToolbarItem(placement: .topBarTrailing) {',
+ '        if isCompact {\n            ToolbarItem(placement: .topBarTrailing) {'),
+('''            if showsBoardMenu {
+                ToolbarItem(placement: .topBarTrailing)''','''            if showsBoardMenu {
+                ToolbarItem(placement: .topBarLeading)'''),
+('''            ToolbarItem(placement: .topBarTrailing) {
+                BarGroup { undoButtons }''','''            ToolbarItem(placement: .topBarLeading) {
+                BarGroup { undoButtons }'''),
+('''            ToolbarItem(placement: .topBarTrailing) {
+                BarGroup {
+                    AnyView(addMenu)''','''            ToolbarItem(placement: .topBarLeading) {
+                BarGroup {
+                    AnyView(addMenu)'''),
+('''                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { bar.buttons = $0 }
+            }
+            .boardBackground()
+        }
+    }
 
-edit("OwlLuna/Canvas/PageStack.swift", [["        let level = LineSmoothness.current\n        guard level != .standard, let drawn, canvas.tool is PKInkingTool, !canvas.rulerIsOut, !document.isReadOnly,\n              let reshaped = LineSmoothing.reshaped(drawn, level, zoom: canvas.zoomScale) else { return }\n        canvas.hold(reshaped, for: drawn)","        let level = LineSmoothness.current\n        guard let drawn, canvas.tool is PKInkingTool, !canvas.rulerIsOut, !document.isReadOnly else { return }\n        let smoothed = LineSmoothing.reshaped(drawn, level, zoom: canvas.zoomScale)\n        let tipped = toolbox.pen.flatMap { PenTipProfile.apply(to: smoothed ?? drawn, preset: $0) }\n        if let changed = tipped ?? smoothed { canvas.hold(changed, for: drawn) }"]])
+    @ViewBuilder
+    private var undoButtons''','''                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { bar.buttons = $0 }
+            }
+            .boardBackground()
+            if session.showsToolTray, !isCovered, !inStrip {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ToolTray(session: session, room: max(280, min(460, paneWidth * 0.42)), atTop: true, use: use)
+                        .environment(\\.panelAnchorHeight, 44)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var undoButtons'''),
+('        let isNarrow = isNarrow, boardMenu = showsBoardMenu, leaveBoard = showsLeaveBoard',
+ '        let isNarrow = isCompact, boardMenu = showsBoardMenu, leaveBoard = showsLeaveBoard\n        let trayRoom: CGFloat = !isCompact && session.showsToolTray && !isCovered ? max(280, min(460, paneWidth * 0.42)) : 0'),
+('            return max(paneWidth - buttons - 90 - (leaveBoard ? bar.leaveBoard + Space.x2 : 0), 44)',
+ '            return max(paneWidth - buttons - trayRoom - 90 - (leaveBoard ? bar.leaveBoard + Space.x2 : 0), 44)')
+])
+
+edit("OwlLuna/Canvas/PageStack.swift", [
+('''    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        pendingPage = nil''','''    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        session.pageTouchRevision &+= 1
+        session.dish = nil
+        pendingPage = nil'''),
+('''    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        isPinching = true''','''    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        guard !isBaking else { return }
+        session.pageTouchRevision &+= 1
+        session.dish = nil
+        isPinching = true'''),
+('''    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        isPinching = false''','''    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        guard !isBaking else { return }
+        isPinching = false''')
+])

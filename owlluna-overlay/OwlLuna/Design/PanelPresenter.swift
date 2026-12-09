@@ -233,6 +233,7 @@ private struct PanelStage<Panel: View>: View {
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
                 .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in close(nil) })
+                .simultaneousGesture(MagnifyGesture(minimumScaleDelta: 0).onChanged { _ in close(nil) })
                 .accessibilityLabel(Text("Close"))
                 .ignoresSafeArea()
         }
