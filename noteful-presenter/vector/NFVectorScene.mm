@@ -230,11 +230,11 @@ fragment float4 vectorFragment(RasterPoint point [[stage_in]],
     if (any(high<=low)) return float4(0);
     uint first=min(paint.binCount-1,uint(low.y/paint.extent.y*paint.binCount));
     uint last=min(paint.binCount-1,uint(high.y/paint.extent.y*paint.binCount));
-    float constant;
+    float uniformCoverage;
     if (first==last&&constantCoverage(low,high,paint.evenOdd!=0,bins[paint.firstBin+first],
-                                      curves,indices,constant)) {
+                                      curves,indices,uniformCoverage)) {
         float2 extent=(high-low)/camera.inverseScale;
-        float alpha=paint.color.a*clamp(constant*extent.x*extent.y,0.f,1.f);
+        float alpha=paint.color.a*clamp(uniformCoverage*extent.x*extent.y,0.f,1.f);
         return float4(paint.color.rgb*alpha,alpha);
     }
     float covered=0;
