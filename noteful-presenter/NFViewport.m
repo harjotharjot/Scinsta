@@ -723,6 +723,9 @@ static NSArray<NFReplayGrid *> *tileGrids(CALayer *container,CGRect visible,CGFl
 static BOOL replayRevisionMatches(CALayer *page,NFViewportState *state) {
   DrawPayload live={0};
   return page&&page.superlayer&&state.replayContainer.superlayer==page&&
+#if NF_ENABLE_INDEPENDENT_COMPARE
+    previewRevisionFor(page)==state.replayPreview&&
+#endif
     objectField(page,0x101b64ca8)==state.replayContainer&&
     CGRectEqualToRect(page.bounds,state.replayBounds)&&payloadFor(page,&live)&&
     live.storage[0]==state.replayPage&&
@@ -889,12 +892,15 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   CFTimeInterval now=CACurrentMediaTime();
   BOOL snapshotChanged=!sameReplayToken(token,s.replayToken)||s.replayPage!=payload.storage[0]||
       ![s.replayStyle isEqualToData:style]||s.replayContainer!=container||!CGRectEqualToRect(s.replayBounds,l.bounds);
-  BOOL idleChange=preview!=s.replayPreview&&!zoom&&(!s.changed||now-s.changed>.45);
+  BOOL previewChanged=preview!=s.replayPreview;
+#if !NF_ENABLE_INDEPENDENT_COMPARE
+  previewChanged=previewChanged&&!zoom&&(!s.changed||now-s.changed>.45);
+#endif
   s.replayPreview=preview;
-  if (snapshotChanged||idleChange) {
+  if (snapshotChanged||previewChanged) {
     resetReplay(s);
     s.replayToken=token;s.replayPage=payload.storage[0];s.replayStyle=style;s.replayContainer=container;s.replayBounds=l.bounds;
-    ev(77,l,snapshotChanged,idleChange,preview,0);
+    ev(77,l,snapshotChanged,previewChanged,preview,0);
   }
   if (zoom) s.replayStableSince=0;
   else if (!s.replayStableSince) s.replayStableSince=now;

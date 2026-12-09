@@ -53,6 +53,11 @@ executable as well.
   initializer at `0x1008dcb58`. They place the object and its witness in
   the operation separately from the descriptor. The editor can therefore
   submit an operation-specific object independently of the page snapshot.
+- At `0x100a4d5e8–0x100a4d600` and `0x100a4e208–0x100a4e220`, native
+  coordinator methods increment `DrawableTiledLayer.nextLivePagePreviewRevision`
+  when their parent has a live page preview. They also store that revision in
+  the coordinator. The comparison invalidates a recording on this counter
+  even during zoom and rechecks it when the asynchronous comparison returns.
 - The replay adapter calls the `PageDrawable` witness at `0x100a42388`
   for both flags. It receives a page and its snapshots. It has no operation
   descriptor and cannot receive the extra drawable at the call above.
