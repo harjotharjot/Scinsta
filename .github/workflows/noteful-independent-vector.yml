@@ -33,7 +33,7 @@ jobs:
             xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$file" \
               -o "$RUNNER_TEMP/$(basename "$file" .m).o"
           done
-          xcrun clang++ -std=c++17 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+          xcrun clang++ -std=c++17 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -DNF_COVERAGE_AB_TEST=1 \
             -framework Foundation -framework CoreGraphics -framework CoreText -framework Metal -framework QuartzCore \
             noteful-presenter/vector/NFVectorScene.mm noteful-presenter/vector/NFVectorPDF.mm \
             noteful-presenter/vector/NFInkOutline.mm "$RUNNER_TEMP/NFIndependentPage.o" "$RUNNER_TEMP/NFVectorDisplayList.o" \
@@ -43,6 +43,31 @@ jobs:
             -o /tmp/nf-independent-vector
           set -o pipefail
           /tmp/nf-independent-vector 2>&1 | tee out/vector-comparison.txt
+          # Alternate execution order to reduce bias from warmup or host load.
+          for pair in 1 2 3; do
+            if [[ "$pair" == 2 ]]; then variants=(1 0); else variants=(0 1); fi
+            for variant in "${variants[@]}"; do
+              NF_COVERAGE_FAST_PATH="$variant" /tmp/nf-independent-vector 2>&1 | tee "out/coverage-pair-$pair-$variant.txt"
+            done
+          done
+          python3 - <<'PY'
+          import re, statistics
+          from pathlib import Path
+          for workload in ('camera_frames', 'complex_pdf_camera_frames'):
+              pattern = re.compile(r'^' + workload + r'=\d+ offscreen_p50_ms=([\d.]+) offscreen_p95_ms=([\d.]+).*?over_16_7ms=(\d+)', re.M)
+              pairs = []
+              for pair in (1, 2, 3):
+                  values = []
+                  for variant in (0, 1):
+                      match = pattern.search(Path(f'out/coverage-pair-{pair}-{variant}.txt').read_text())
+                      assert match, (pair, variant, workload)
+                      values.append((float(match[1]), float(match[2]), int(match[3])))
+                  pairs.append(values)
+              print(workload, 'paired_baseline_optimized=', pairs,
+                    'median_p95_delta_ms=', statistics.median(b[1]-a[1] for a,b in pairs),
+                    'baseline_misses=', sum(a[2] for a,b in pairs),
+                    'optimized_misses=', sum(b[2] for a,b in pairs))
+          PY
       - name: Compile the independent encoder for iOS arm64
         run: |
           xcrun --sdk iphoneos clang++ -std=c++17 -arch arm64 -miphoneos-version-min=16.4 \

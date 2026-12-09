@@ -228,6 +228,7 @@ fragment float4 vectorFragment(RasterPoint point [[stage_in]],
     low=max(low,float2(0));
     high=min(high,paint.extent);
     if (any(high<=low)) return float4(0);
+#if NF_COVERAGE_FAST_PATH
     uint first=min(paint.binCount-1,uint(low.y/paint.extent.y*paint.binCount));
     uint last=min(paint.binCount-1,uint(high.y/paint.extent.y*paint.binCount));
     float uniformCoverage;
@@ -237,6 +238,7 @@ fragment float4 vectorFragment(RasterPoint point [[stage_in]],
         float alpha=paint.color.a*clamp(uniformCoverage*extent.x*extent.y,0.f,1.f);
         return float4(paint.color.rgb*alpha,alpha);
     }
+#endif
     float covered=0;
     for (uint s=0;s<4;s++) {
         float y=mix(low.y,high.y,(float(s)+.5)*.25);
@@ -285,7 +287,14 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
     @synchronized (cache) {
         NFVectorPipelines *cached=[cache objectForKey:device];
         if (cached) return cached;
-        id<MTLLibrary> library=[device newLibraryWithSource:shader options:nil error:error];
+        BOOL fastPath=YES;
+#if defined(NF_COVERAGE_AB_TEST) && NF_COVERAGE_AB_TEST
+        // Only the standalone test binary reads this option. Each variant
+        // runs in a fresh process so the pipeline cache cannot mix them.
+        fastPath=![[NSProcessInfo.processInfo.environment objectForKey:@"NF_COVERAGE_FAST_PATH"] isEqualToString:@"0"];
+#endif
+        NSString *source=[NSString stringWithFormat:@"#define NF_COVERAGE_FAST_PATH %d\n%@",fastPath?1:0,shader];
+        id<MTLLibrary> library=[device newLibraryWithSource:source options:nil error:error];
         if (!library) return nil;
         NFVectorPipelines *compiled=[NFVectorPipelines new];
         NSMutableArray<id<MTLRenderPipelineState>> *states=[NSMutableArray array];
