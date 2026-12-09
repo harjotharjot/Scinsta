@@ -21,4 +21,12 @@ typedef struct {
 // A caller must still establish complete composition and revision identity.
 FOUNDATION_EXPORT BOOL NFSourceComparePage(NFIndependentPage *page, id<MTLDevice> device,
     NSArray<NFSourcePageSample *> *samples, NFSourceFidelityReport * _Nullable report);
+// Convert the host's complete, ordered native paper and object recordings into
+// the independent renderer. Unsupported operations reject the whole page.
+// This creates a candidate, not an approval to replace native rendering.
+FOUNDATION_EXPORT NFIndependentPage * _Nullable NFSourceBuildPage(
+    id<MTLDevice> device, CGRect bounds, CGColorRef paperColor,
+    NFNativeDisplayList *paper, NFNativeDisplayList *objects,
+    NSString * _Nullable * _Nullable reason);
+
 NS_ASSUME_NONNULL_END
