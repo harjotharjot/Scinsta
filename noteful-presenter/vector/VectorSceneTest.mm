@@ -282,6 +282,31 @@ static void checkPlacedPDF(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTL
     CGPDFDocumentRelease(document);
 }
 
+static void checkBackdropCancellation(NFIndependentPage *page,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
+    CGRect camera=CGRectMake(15,27,120,90);
+    NFIndependentFrameResult result;
+    NSMutableArray<NFPreparedBackdrop *> *prepared=[NSMutableArray array];
+    for (NSUInteger i=0;i<3;i++) {
+        NFPreparedBackdrop *frame=[page rasterizeBackdropForViewport:camera width:texture.width
+                                                               height:texture.height result:&result];
+        assert(frame && result==NFIndependentFrameEncoded);
+        [prepared addObject:frame];
+    }
+    assert(![page rasterizeBackdropForViewport:camera width:texture.width height:texture.height result:&result]);
+    assert(result==NFIndependentFramePDFSlotsBusy);
+    [prepared removeAllObjects];
+    NFPreparedBackdrop *frame=[page rasterizeBackdropForViewport:camera width:texture.width
+                                                           height:texture.height result:&result];
+    assert(frame && result==NFIndependentFrameEncoded);
+    id<MTLCommandBuffer> commands=[queue commandBuffer];
+    assert([page encodePreparedBackdrop:frame texture:texture commandBuffer:commands]==NFIndependentFrameEncoded);
+    assert([page encodePreparedBackdrop:frame texture:texture commandBuffer:commands]==NFIndependentFrameInvalidTarget);
+    [commands commit];
+    [commands waitUntilCompleted];
+    assert(commands.status==MTLCommandBufferStatusCompleted);
+    printf("checked_backdrop_slot_release_after_cancel_and_single_submission\n");
+}
+
 static NSArray<NFVectorPaint *> *pdfPaints(CGPDFDocumentRef *document) {
     *document=makePDF(@"0.4 0.2 0.7 rg\n20 80 90 30 re 50 83 15 10 re f*\n"
                                      @"q 1 0 0 1 5 0 cm 28 25 70 60 re W n\n"
@@ -425,6 +450,7 @@ int main(void) {
                 bounds:CGRectMake(0,0,200,150) paper:paper PDFPage:page ink:sample error:&error];
             BOOL needsSystemPDF=[graphicsState isEqualToString:@"G3"];
             assert(combined && combined.requiresBackdropRasterization==needsSystemPDF);
+            if (needsSystemPDF) checkBackdropCancellation(combined,queue,texture);
             printf("checking_pdf_with_graphics_state=%s system_pdf=%d\n",graphicsState.UTF8String,needsSystemPDF);
             for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
             CGPDFDocumentRelease(composite);

@@ -80,6 +80,21 @@
 }
 @end
 
+@interface NFPreparedBackdrop : NSObject
+@property(nonatomic,strong) NFIndependentPage *page;
+@property(nonatomic,strong) NFPDFBackdrop *backdrop;
+@property(nonatomic,strong) NFPDFFrame *frame;
+@property(nonatomic) CGRect viewport;
+@property(nonatomic) uint64_t reservation;
+@property(nonatomic) BOOL encoded;
+@end
+
+@implementation NFPreparedBackdrop
+- (void)dealloc {
+    [_backdrop releaseFrame:_frame reservation:_reservation];
+}
+@end
+
 @implementation NFIndependentPage {
     id<MTLDevice> _device;
     NFVectorScene *_scene;
@@ -247,30 +262,51 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     if (!_PDFBackdrop) return [_scene encodeViewport:viewport texture:texture commandBuffer:commands]?
         NFIndependentFrameEncoded:NFIndependentFrameInkEncodingFailed;
     if (texture.framebufferOnly) return NFIndependentFrameInvalidTarget;
+    NFIndependentFrameResult result;
+    NFPreparedBackdrop *prepared=[self rasterizeBackdropForViewport:viewport
+        width:texture.width height:texture.height result:&result];
+    return prepared?[self encodePreparedBackdrop:prepared texture:texture commandBuffer:commands]:result;
+}
+
+- (NFPreparedBackdrop *)rasterizeBackdropForViewport:(CGRect)viewport width:(NSUInteger)width
+                                             height:(NSUInteger)height result:(NFIndependentFrameResult *)result {
+    if (!_PDFBackdrop||!validBounds(viewport)||!width||!height) {
+        *result=NFIndependentFrameInvalidTarget;
+        return nil;
+    }
     NFPDFBackdrop *backdrop=_PDFBackdrop;
-    NFIndependentFrameResult result=NFIndependentFrameEncoded;
-    NFPDFFrame *pdfFrame=[backdrop acquireFrameForWidth:texture.width height:texture.height result:&result];
-    if (!pdfFrame) return result;
-    const uint64_t reservation=pdfFrame.reservation;
-    id<MTLSharedEvent> transfer=pdfFrame.transferDone;
+    NFPDFFrame *frame=[backdrop acquireFrameForWidth:width height:height result:result];
+    if (!frame) return nil;
+    NFPreparedBackdrop *prepared=[NFPreparedBackdrop new];
+    prepared.page=self;
+    prepared.backdrop=backdrop;
+    prepared.frame=frame;
+    prepared.reservation=frame.reservation;
+    prepared.viewport=viewport;
     BOOL rendered;
     @synchronized (backdrop.recordings) {
-        rendered=[pdfFrame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
+        rendered=[frame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
     }
-    if (!rendered) result=NFIndependentFramePDFDrawingFailed;
-    else if (![pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands])
-        result=NFIndependentFramePDFTransferFailed;
-    else {
-        // The upload buffers are only read by the blit. Reuse them once the
-        // copy is done even if ink rendering and drawable presentation wait.
-        if (transfer) [commands encodeSignalEvent:transfer value:reservation];
-        if (![_scene encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:YES])
-            result=NFIndependentFrameInkEncodingFailed;
-    }
-    if (result!=NFIndependentFrameEncoded) {
-        [backdrop releaseFrame:pdfFrame reservation:reservation];
-        return result;
-    }
+    *result=rendered?NFIndependentFrameEncoded:NFIndependentFramePDFDrawingFailed;
+    return rendered?prepared:nil;
+}
+
+- (NFIndependentFrameResult)encodePreparedBackdrop:(NFPreparedBackdrop *)prepared
+                                            texture:(id<MTLTexture>)texture
+                                      commandBuffer:(id<MTLCommandBuffer>)commands {
+    if (prepared.page!=self||prepared.encoded||!texture||texture.device!=_device||!commands||commands.device!=_device)
+        return NFIndependentFrameInvalidTarget;
+    NFPDFBackdrop *backdrop=prepared.backdrop;
+    NFPDFFrame *pdfFrame=prepared.frame;
+    const uint64_t reservation=prepared.reservation;
+    if (![pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands])
+        return NFIndependentFramePDFTransferFailed;
+    // The upload buffers are free as soon as the drawable's blit completes.
+    id<MTLSharedEvent> transfer=pdfFrame.transferDone;
+    if (transfer) [commands encodeSignalEvent:transfer value:reservation];
+    if (![_scene encodeViewport:prepared.viewport texture:texture commandBuffer:commands loadBackground:YES])
+        return NFIndependentFrameInkEncodingFailed;
+    prepared.encoded=YES;
     if (transfer) {
         __weak NFPDFBackdrop *weakBackdrop=backdrop;
         __weak NFPDFFrame *weakFrame=pdfFrame;
@@ -281,7 +317,9 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
         }];
     }
     [commands addCompletedHandler:^(__unused id<MTLCommandBuffer> complete) {
-        [backdrop releaseFrame:pdfFrame reservation:reservation];
+        // Keep the reservation alive through completion on devices without
+        // shared events and when a command fails before reaching its signal.
+        [prepared.backdrop releaseFrame:prepared.frame reservation:prepared.reservation];
     }];
     return NFIndependentFrameEncoded;
 }

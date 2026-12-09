@@ -13,6 +13,8 @@ typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
     NFIndependentFrameInkEncodingFailed,
 };
 
+@class NFPreparedBackdrop;
+
 // One immutable document revision, including its paper, PDF and ordered ink.
 // A frame is encoded for one camera; the PDF and ink are submitted together.
 @interface NFIndependentPage : NSObject
@@ -53,6 +55,15 @@ typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
 - (NFIndependentFrameResult)prepareViewport:(CGRect)viewport
                                     texture:(id<MTLTexture>)texture
                               commandBuffer:(id<MTLCommandBuffer>)commands;
+// Prepare the exact camera's CPU backdrop before acquiring a drawable.
+// Releasing an unsubmitted preparation returns its upload slot to the pool.
+- (nullable NFPreparedBackdrop *)rasterizeBackdropForViewport:(CGRect)viewport
+                                                        width:(NSUInteger)width
+                                                       height:(NSUInteger)height
+                                                       result:(NFIndependentFrameResult *)result;
+- (NFIndependentFrameResult)encodePreparedBackdrop:(NFPreparedBackdrop *)prepared
+                                           texture:(id<MTLTexture>)texture
+                                     commandBuffer:(id<MTLCommandBuffer>)commands;
 @end
 
 NS_ASSUME_NONNULL_END

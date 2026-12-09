@@ -16,7 +16,7 @@
     NSMutableArray<NSNumber *> *_submissionAges;
     NSMutableDictionary<NSNumber *,NSNumber *> *_shownByRevision;
     NSUInteger _zeroTimestamps,_completedFrames,_failedCommands,_revisionChanges;
-    NSUInteger _skips[NFVectorFrameSkipWorkingSurfacesBusy+1];
+    NSUInteger _skips[NFVectorFrameSkipExpiredCamera+1];
     NSUInteger _encodingFailures[NFIndependentFrameInkEncodingFailed+1];
     NFIndependentPage *_original,*_edited,*_erased;
     BOOL _staleRevisionRejected;
@@ -159,7 +159,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     };
     _view.didSkipFrame=^(NFVectorFrameSkip reason) {
         NFVectorFixtureApp *s=weakSelf;
-        if (s && reason<=NFVectorFrameSkipWorkingSurfacesBusy) s->_skips[reason]++;
+        if (s && reason<=NFVectorFrameSkipExpiredCamera) s->_skips[reason]++;
     };
     _view.didFailEncoding=^(NFIndependentFrameResult reason) {
         NFVectorFixtureApp *s=weakSelf;
@@ -196,8 +196,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                             @"drawable_unavailable":@(_skips[NFVectorFrameSkipDrawableUnavailable]),
                             @"encoding_failed":@(_skips[NFVectorFrameSkipEncodingFailed]),
                             @"superseded_revision":@(_skips[NFVectorFrameSkipSupersededRevision]),
-                            @"expired_camera":@(_skips[NFVectorFrameSkipExpiredCamera]),
-                            @"working_surfaces_busy":@(_skips[NFVectorFrameSkipWorkingSurfacesBusy])},
+                            @"expired_camera":@(_skips[NFVectorFrameSkipExpiredCamera])},
               @"encoding_failures":@{@"invalid_target":@(_encodingFailures[NFIndependentFrameInvalidTarget]),
                   @"pdf_slots_busy":@(_encodingFailures[NFIndependentFramePDFSlotsBusy]),
                   @"pdf_target_allocation":@(_encodingFailures[NFIndependentFramePDFTargetAllocationFailed]),
