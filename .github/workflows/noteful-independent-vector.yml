@@ -1,7 +1,7 @@
 name: Noteful independent vector engine
 on:
   push:
-    branches: [noteful-native-display-list]
+    branches: [noteful-native-display-list, noteful-camera-settle]
     paths:
       - '.github/workflows/noteful-independent-vector.yml'
       - 'noteful-presenter/vector/**'
@@ -215,6 +215,8 @@ jobs:
               assert r['distinct_submitted_cameras'] <= r['submitted_frames'], r
               assert r['encoding_failures']['pdf_slots_busy'] == 0, r
               assert 0 < r['peak_in_flight_frames'] <= 2, r
+              assert r['final_camera_completed'], r
+              assert 1 <= r['settle_submitted_frames'] <= 2, r
           PY
       - uses: actions/upload-artifact@v4
         if: always()

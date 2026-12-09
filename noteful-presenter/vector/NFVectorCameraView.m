@@ -35,6 +35,9 @@
     CGPoint _modelAnchor;
     CGRect _viewport;
     CFTimeInterval _cameraTime;
+    CFTimeInterval _lastSubmittedCameraTime;
+    CFTimeInterval _lastCompletedCameraTime;
+    uint64_t _submissionGeneration;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame device:(id<MTLDevice>)device {
@@ -58,11 +61,27 @@
 
 - (CGRect)viewport { return _viewport; }
 - (NSUInteger)peakInFlightFrames { return _peakInFlightFrames; }
+- (CFTimeInterval)currentCameraTime { return _cameraTime; }
+- (CFTimeInterval)lastCompletedCameraTime { return _lastCompletedCameraTime; }
+
+- (void)invalidateSubmissionState {
+    ++_submissionGeneration;
+    _lastSubmittedCameraTime=0;
+    _lastCompletedCameraTime=0;
+    _readyFrame=nil;
+    _requestedRevision=0;
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self invalidateSubmissionState];
+}
 
 - (void)setViewport:(CGRect)viewport {
     if (!NSThread.isMainThread||CGRectIsEmpty(viewport)||CGRectIsInfinite(viewport)||
         !isfinite(viewport.origin.x)||!isfinite(viewport.origin.y)||
         !isfinite(viewport.size.width)||!isfinite(viewport.size.height)) return;
+    if (CGRectEqualToRect(_viewport,viewport)) return;
     _viewport=viewport;
     _cameraTime=CACurrentMediaTime();
     [self requestLatestPDF];
@@ -90,14 +109,13 @@
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
     (void)view;
     (void)size;
-    _readyFrame=nil;
-    _requestedRevision=0;
+    [self invalidateSubmissionState];
     _quartzDrawableRejected=NO;
 }
 
 - (BOOL)installPage:(NFIndependentPage *)page revision:(uint64_t)revision {
     if (!NSThread.isMainThread||revision<=_revision) return NO;
-    _readyFrame=nil;
+    [self invalidateSubmissionState];
     _page=page;
     _revision=revision;
     [self requestLatestPDF];
@@ -108,6 +126,8 @@
       revision:(uint64_t)revision cameraTime:(CFTimeInterval)cameraTime {
     // Limit queued drawables so a burst of camera samples cannot build up
     // a long presentation backlog. Release the reservation on every GPU exit.
+    _lastSubmittedCameraTime=cameraTime;
+    uint64_t generation=_submissionGeneration;
     ++_inFlightFrames;
     _peakInFlightFrames=MAX(_peakInFlightFrames,_inFlightFrames);
     void (^completed)(BOOL)=self.didCompleteFrame;
@@ -116,7 +136,16 @@
         BOOL ok=buffer.status==MTLCommandBufferStatusCompleted;
         dispatch_async(dispatch_get_main_queue(),^{
             NFVectorCameraView *strongView=weakView;
-            if (strongView&&strongView->_inFlightFrames) --strongView->_inFlightFrames;
+            if (strongView) {
+                if (strongView->_inFlightFrames) --strongView->_inFlightFrames;
+                if (strongView->_submissionGeneration==generation) {
+                    if (ok) strongView->_lastCompletedCameraTime=MAX(strongView->_lastCompletedCameraTime,cameraTime);
+                    else if (strongView->_lastSubmittedCameraTime==cameraTime) {
+                        strongView->_lastSubmittedCameraTime=0;
+                        strongView->_requestedRevision=0;
+                    }
+                }
+            }
             if (completed) completed(ok);
         });
     }];
@@ -268,6 +297,10 @@
         if (!_deliveringPreparedFrame) [self requestLatestPDF];
         return;
     }
+    // A stationary vector scene is already retained by the compositor.
+    // Never queue duplicate work; document, size and window changes reset
+    // the submission generation. A failed command permits a retry.
+    if (_lastSubmittedCameraTime==_cameraTime) return;
     id<CAMetalDrawable> frame=view.currentDrawable;
     if (!frame) {
         [self skip:NFVectorFrameSkipDrawableUnavailable];

@@ -18,6 +18,8 @@ typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
 - (BOOL)installPage:(nullable NFIndependentPage *)page revision:(uint64_t)revision;
 @property(nonatomic) CGRect viewport;
 @property(nonatomic,readonly) NSUInteger peakInFlightFrames;
+@property(nonatomic,readonly) CFTimeInterval currentCameraTime;
+@property(nonatomic,readonly) CFTimeInterval lastCompletedCameraTime;
 @property(nonatomic,copy,nullable) void (^didPresentFrame)(uint64_t revision,
     CFTimeInterval cameraTime,CFTimeInterval presentedTime);
 @property(nonatomic,copy,nullable) void (^didCompleteFrame)(BOOL successful);

@@ -24,6 +24,10 @@
     BOOL _abruptReversals;
     NSUInteger _cameraUpdates;
     NSMutableSet<NSNumber *> *_submittedCameras;
+    BOOL _settling;
+    CFTimeInterval _activeElapsed;
+    CFTimeInterval _settleStart;
+    NSUInteger _settleSubmissions;
 }
 
 static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
@@ -147,7 +151,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     __weak NFVectorFixtureApp *weakSelf=self;
     _view.didPresentFrame=^(uint64_t revision,CFTimeInterval cameraTime,CFTimeInterval time) {
         NFVectorFixtureApp *s=weakSelf;
-        if (!s || !s->_start || cameraTime<s->_start) return;
+        if (!s || !s->_start || s->_settling || cameraTime<s->_start) return;
         if (time>0) {
             [s->_presentations addObject:@(time)];
             NSNumber *camera=@(cameraTime);
@@ -166,6 +170,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     };
     _view.didSubmitFrame=^(CFTimeInterval cameraTime,CFTimeInterval submittedTime) {
         NFVectorFixtureApp *s=weakSelf;
+        if (s && s->_settling) { ++s->_settleSubmissions; return; }
         if (s && s->_start && cameraTime>=s->_start && submittedTime>=cameraTime) {
             [s->_submissionAges addObject:@((submittedTime-cameraTime)*1000)];
             [s->_submittedCameras addObject:@(cameraTime)];
@@ -189,6 +194,16 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     if (!_start) _start=displayLink.timestamp;
     double elapsed=displayLink.timestamp-_start;
     if (elapsed>4) {
+        if (!_settling) {
+            _settling=YES;
+            _activeElapsed=elapsed;
+            _settleStart=displayLink.timestamp;
+            // A last unpredictable camera change after motion ends must
+            // reach the GPU, even if the preceding preparation was busy.
+            _view.viewport=CGRectMake(211.125,347.375,97.5,121.875);
+            return;
+        }
+        if (displayLink.timestamp-_settleStart<.75) return;
         [_link invalidate];
         _link=nil;
         _view.paused=YES;
@@ -201,7 +216,9 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         NSTimeInterval span=_presentations.lastObject.doubleValue-_presentations.firstObject.doubleValue;
         NSMutableDictionary *report=[@{@"scene":@YES,@"shown":@(_presentations.count),
               @"distinct_displayed_cameras":@(_presentedCameras.count),@"camera_updates":@(_cameraUpdates),
-              @"abrupt_reversals":@(_abruptReversals),@"test_duration_seconds":@(elapsed),
+              @"abrupt_reversals":@(_abruptReversals),@"test_duration_seconds":@(_activeElapsed),
+              @"settle_submitted_frames":@(_settleSubmissions),
+              @"final_camera_completed":@(_view.lastCompletedCameraTime==_view.currentCameraTime),
               @"zero_timestamps":@(_zeroTimestamps),@"completed_gpu_commands":@(_completedFrames),
               @"failed_gpu_commands":@(_failedCommands),@"geometry_bytes":@(_view.page.residentGeometryBytes),
               @"revision_changes":@(_revisionChanges),@"revision":@(_view.revision),
@@ -240,7 +257,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
             report[@"maximum_display_gap_ms"]=@(maximumGap);
             report[@"display_gaps_over_17_7ms"]=@(misses);
             NSUInteger minimum=NSUIntegerMax;
-            for (NSUInteger end=1;end<=(NSUInteger)elapsed;end++) {
+            for (NSUInteger end=1;end<=(NSUInteger)_activeElapsed;end++) {
                 CFTimeInterval lo=_start+end-1, hi=lo+1;
                 NSUInteger unique=0;
                 for (NSNumber *time in _presentedCameras.objectEnumerator) {
