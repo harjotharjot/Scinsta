@@ -24,12 +24,30 @@ enum PresentationStage {
 
     static func livePageFrame(pageSize: CGSize, viewport: CGRect, in bounds: CGSize) -> CGRect {
         guard pageSize.width > 0, pageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
-        let v = viewport.width > 0.001 ? viewport : CGRect(x: 0, y: 0, width: 1, height: 1)
-        let scale = bounds.width / (pageSize.width * min(1, max(0.001, v.width)))
+        let v = validLiveViewport(viewport)
+        let scale = min(bounds.width / (pageSize.width * v.width), bounds.height / (pageSize.height * v.height))
         let size = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
-        let x = min(0, max(bounds.width - size.width, bounds.width/2 - v.midX * size.width))
-        let y = size.height <= bounds.height ? (bounds.height-size.height)/2 : min(0, max(bounds.height-size.height, -v.minY*size.height))
-        return CGRect(origin: CGPoint(x: x, y: y), size: size)
+        return CGRect(x: bounds.width/2 - v.midX * size.width,
+                      y: bounds.height/2 - v.midY * size.height, width: size.width, height: size.height)
+    }
+
+    private static func validLiveViewport(_ viewport: CGRect) -> CGRect {
+        guard !viewport.isNull, !viewport.isInfinite, viewport.width.isFinite, viewport.height.isFinite,
+              viewport.minX.isFinite, viewport.minY.isFinite, viewport.width > 0, viewport.height > 0 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        return viewport
+    }
+
+    /// Fit the exact iPad camera inside 16:9 without revealing page content
+    /// beyond the camera. Any aspect-ratio difference is pure white padding.
+    static func liveCameraFrame(pageSize: CGSize, viewport: CGRect, in stage: CGRect) -> CGRect {
+        guard pageSize.width > 0, pageSize.height > 0, stage.width > 0, stage.height > 0 else { return stage }
+        let v = validLiveViewport(viewport)
+        let source = CGSize(width: pageSize.width * v.width, height: pageSize.height * v.height)
+        let scale = min(stage.width/source.width, stage.height/source.height)
+        let size = CGSize(width: source.width*scale, height: source.height*scale)
+        return CGRect(x: stage.midX-size.width/2, y: stage.midY-size.height/2, width: size.width, height: size.height)
     }
 
     /// How wide to render a page for a screen of `pixels`: twice what fits, for zooming in, within a sensible memory budget.
@@ -209,7 +227,7 @@ final class ExternalDisplaySceneDelegate: NSObject, UIWindowSceneDelegate {
     }
 }
 
-/// What the audience sees: the page on black, and the laser.
+/// What the audience sees: the iPad page viewport on white, and the laser.
 final class PresentationStageController: UIViewController {
     private let pageView = UIImageView()
     private let liveView = LivePageSurface(frame: .zero)
@@ -230,7 +248,7 @@ final class PresentationStageController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = .white
         view.clipsToBounds = true
         view.accessibilityIdentifier = "presentation.stage"
         pageView.contentMode = .scaleToFill
@@ -330,7 +348,7 @@ final class PresentationStageController: UIViewController {
             vectorWet.frame = view.bounds
             if let mask = vectorWet.mask as? CAShapeLayer {
                 mask.frame = vectorWet.bounds
-                mask.path = CGPath(rect: liveView.frame, transform: nil)
+                mask.path = CGPath(rect: f.intersection(liveView.frame).isNull ? .zero : f.intersection(liveView.frame), transform: nil)
             }
             vectorWet.fillColor = p.color.cgColor
             vectorWet.path = path
@@ -360,7 +378,8 @@ final class PresentationStageController: UIViewController {
         CATransaction.setDisableActions(true)
         wetLayer.frame = view.bounds
         wetClip.frame = wetLayer.bounds
-        wetClip.path = CGPath(rect: liveView.frame, transform: nil)
+        let clipped = frame.intersection(liveView.frame)
+        wetClip.path = CGPath(rect: clipped.isNull ? .zero : clipped, transform: nil)
         wetLayer.lineWidth = max(0.5, wetWidth*frame.width)
         wetLayer.path = path
         CATransaction.commit()
@@ -372,7 +391,7 @@ final class PresentationStageController: UIViewController {
         let w = min(b.width, b.height*16/9), h = w*9/16
         let stage = CGRect(x: b.midX-w/2, y: b.midY-h/2, width: w, height: h)
         if live {
-            liveView.frame = stage
+            liveView.frame = PresentationStage.liveCameraFrame(pageSize: pageSize, viewport: viewport, in: stage)
             liveView.viewport = viewport
             draftDirty = true
             wetLayer.masksToBounds = true
@@ -420,7 +439,7 @@ private final class LivePageSurface: UIView {
         super.init(frame: frame)
         isOpaque = true
         clipsToBounds = true
-        backgroundColor = .black
+        backgroundColor = .white
         contentMode = .redraw
         isUserInteractionEnabled = false
     }
@@ -431,7 +450,7 @@ private final class LivePageSurface: UIView {
     }
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        ctx.setFillColor(UIColor.black.cgColor)
+        ctx.setFillColor(UIColor.white.cgColor)
         ctx.fill(bounds)
         guard let content else { return }
         let frame = pageFrame, page = content.page
