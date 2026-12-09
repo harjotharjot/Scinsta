@@ -132,7 +132,10 @@ inline float2 cubic(Curve c,float t) {
     float2 a=mix(c.p0,c.p1,t),b=mix(c.p1,c.p2,t),e=mix(c.p2,c.p3,t);
     return mix(mix(a,b,t),mix(b,e,t),t);
 }
-inline float crossingX(Curve c,float y) {
+inline float crossingX(Curve c,float y,bool straight) {
+    // Exact line segments need no iterative cubic root search. This flag
+    // is assigned in double precision when immutable geometry is compiled.
+    if (straight) return mix(c.p0.x,c.p3.x,clamp((y-c.p0.y)/(c.p3.y-c.p0.y),0.f,1.f));
     bool upward=c.p3.y>c.p0.y;
     float a=0,b=1;
     for (uint i=0;i<22;i++) {
@@ -154,13 +157,15 @@ inline float rowCoverage(float low,float high,float y,bool evenOdd,Bin bin,
     int winding=0,sampleA=0,sampleB=0;
     float a=mix(low,high,.25),b=mix(low,high,.75);
     for (uint i=0;i<bin.count;i++) {
-        Curve c=curves[indices[bin.first+i]];
+        uint encodedIndex=indices[bin.first+i];
+        bool straight=(encodedIndex&0x80000000u)!=0;
+        Curve c=curves[encodedIndex&0x7fffffffu];
         if (y<min(c.p0.y,c.p3.y)||y>=max(c.p0.y,c.p3.y)) continue;
         int direction=c.p3.y>c.p0.y?1:-1;
         float left=min(min(c.p0.x,c.p1.x),min(c.p2.x,c.p3.x));
         float right=max(max(c.p0.x,c.p1.x),max(c.p2.x,c.p3.x));
         if (right<=low) continue;
-        float x=left>=high?high:(left==right?left:crossingX(c,y));
+        float x=left>=high?high:(left==right?left:crossingX(c,y,straight));
         sampleA+=x>a?direction:0;
         sampleB+=x>b?direction:0;
         if (x>=high) {
@@ -318,7 +323,18 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
             curves.push_back({{(float)c.p[0].x,(float)c.p[0].y},{(float)c.p[1].x,(float)c.p[1].y},
                               {(float)c.p[2].x,(float)c.p[2].y},{(float)c.p[3].x,(float)c.p[3].y}});
         for (auto b:local.bins) bins.push_back({b.first+(uint32_t)indices.size(),b.count});
-        for (auto i:local.indices) indices.push_back(firstCurve+i);
+        // Preserve exact classification; nearly straight Béziers must still
+        // take the cubic path. The geometry limit leaves the high index bit free.
+        std::vector<uint32_t> encodedCurves;
+        encodedCurves.reserve(geometry.curves.size());
+        for (size_t i=0;i<geometry.curves.size();i++) {
+            const auto &c=geometry.curves[i];
+            const auto linear=nf::line(c.p[0],c.p[3]);
+            bool straight=c.p[1].x==linear.p[1].x&&c.p[1].y==linear.p[1].y&&
+                          c.p[2].x==linear.p[2].x&&c.p[2].y==linear.p[2].y;
+            encodedCurves.push_back((firstCurve+(uint32_t)i)|(straight?0x80000000u:0u));
+        }
+        for (auto i:local.indices) indices.push_back(encodedCurves[i]);
         primitives.push_back({color,{(float)bounds.size.width,(float)bounds.size.height},
                               firstBin,count,(uint32_t)paint.evenOdd});
         _references.push_back({bounds,clip,paint.blend});

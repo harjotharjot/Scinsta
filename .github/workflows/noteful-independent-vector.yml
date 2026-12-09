@@ -1,7 +1,7 @@
 name: Noteful independent vector engine
 on:
   push:
-    branches: [noteful-native-display-list]
+    branches: [noteful-native-display-list, noteful-vector-line-optimization]
     paths:
       - '.github/workflows/noteful-independent-vector.yml'
       - 'noteful-presenter/vector/**'

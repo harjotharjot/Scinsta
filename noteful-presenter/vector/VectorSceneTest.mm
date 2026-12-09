@@ -507,6 +507,32 @@ static void checkThinInk(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTe
     printf("checked_subpixel_ink_coverage_during_camera_translation\n");
 }
 
+static void checkStraightEdges(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
+    CGMutablePathRef outline=CGPathCreateMutable();
+    CGPathMoveToPoint(outline,NULL,4,5);
+    CGPathAddLineToPoint(outline,NULL,190,133);
+    CGPathAddLineToPoint(outline,NULL,117,10);
+    CGPathAddLineToPoint(outline,NULL,12,140);
+    CGPathCloseSubpath(outline);
+    CGPathMoveToPoint(outline,NULL,30,45);
+    CGPathAddLineToPoint(outline,NULL,170,118);
+    CGPathAddLineToPoint(outline,NULL,154,128);
+    CGPathAddLineToPoint(outline,NULL,23,56);
+    CGPathCloseSubpath(outline);
+    for (BOOL evenOdd:{NO,YES}) {
+        NSArray<NFVectorPaint *> *shapes=@[paint(outline,.12,.38,.7,1,CGRectNull,evenOdd,NFVectorBlendNormal)];
+        CGColorRef paper=color(1,1,1,1);
+        NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:shapes background:paper error:NULL];
+        CGColorRelease(paper);
+        assert(scene);
+        const CGRect cameras[]={CGRectMake(0,0,200,150),CGRectMake(20,30,150,112.5),
+            CGRectMake(73,52,12,9),CGRectMake(119,85,2,.15*10),CGRectMake(63,63,40,30)};
+        for (CGRect camera:cameras) checkViewport(scene,queue,texture,shapes,camera);
+    }
+    CGPathRelease(outline);
+    printf("checked_straight_edge_intersections_across_zoom_and_fill_rules\n");
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
@@ -528,6 +554,7 @@ int main(void) {
         id<MTLTexture> texture=[device newTextureWithDescriptor:desc];
         assert(texture && queue);
         checkThinInk(device,queue,texture);
+        checkStraightEdges(device,queue,texture);
         checkQuartzNativeTile(device,queue);
         checkNativeVectorRecording(device,queue,texture);
         checkNestedForms(device,queue,texture);
