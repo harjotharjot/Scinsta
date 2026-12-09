@@ -16,12 +16,14 @@
 
 @interface NFVectorCameraView () <MTKViewDelegate>
 - (void)requestLatestPDF;
+- (void)scheduleLatestPDF;
 @end
 
 @implementation NFVectorCameraView {
     id<MTLCommandQueue> _queue;
     dispatch_queue_t _preparePDF;
     BOOL _preparing;
+    BOOL _preparationKickScheduled;
     BOOL _deliveringPreparedFrame;
     NSUInteger _inFlightFrames;
     NSUInteger _peakInFlightFrames;
@@ -146,6 +148,8 @@
                 }
             }
             if (completed) completed(ok);
+            // A released GPU reservation may allow a new camera to prepare.
+            [strongView scheduleLatestPDF];
         });
     }];
 #if !TARGET_OS_SIMULATOR
@@ -198,6 +202,23 @@
     _deliveringPreparedFrame=YES;
     [self draw];
     _deliveringPreparedFrame=NO;
+    // After the immediate draw, recheck the newest camera without waiting
+    // for another display tick. Defer to let this preparation's local
+    // reservation go out of scope before acquiring another slot.
+    [self scheduleLatestPDF];
+}
+
+- (void)scheduleLatestPDF {
+    if (_preparationKickScheduled||!self.page.requiresBackdropRasterization||
+        self.paused||!self.window) return;
+    _preparationKickScheduled=YES;
+    __weak NFVectorCameraView *weakView=self;
+    dispatch_async(dispatch_get_main_queue(),^{
+        NFVectorCameraView *strongView=weakView;
+        if (!strongView) return;
+        strongView->_preparationKickScheduled=NO;
+        [strongView requestLatestPDF];
+    });
 }
 
 - (void)requestLatestPDF {
@@ -206,6 +227,7 @@
     // Probe and prepare Quartz surfaces only on the preparation queue.
     // Direct drawable rendering is not validated on physical devices.
     CGRect camera=_viewport;
+    if (_lastSubmittedCameraTime==_cameraTime) return;
     CGSize size=self.drawableSize;
     if (!isfinite(size.width)||!isfinite(size.height)||size.width<1||size.height<1||
         size.width>8192||size.height>8192||size.width*size.height>16*1024*1024) return;
