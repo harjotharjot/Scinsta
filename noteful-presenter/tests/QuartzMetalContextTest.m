@@ -141,11 +141,13 @@ int main(int argc,char **argv) {
                 CGContextSetInterpolationQuality(observed,kCGInterpolationNone);
                 CGContextDrawImage(observed,output,image);
                 CGImageRelease(image);
-                size_t different=mismatched(expected,CGBitmapContextGetData(observed),width,height,NO);
+                const uint8_t *snapshot=CGBitmapContextGetData(observed);
+                size_t different=mismatched(expected,snapshot,width,height,NO);
+                size_t textureSnapshot=mismatched(snapshot,readback.contents,width,height,NO);
                 printf("quartz_metal_fixture=%zu mismatched_pixels=%zu texture_mismatch=%zu flipped_texture_mismatch=%zu "
-                       "total_pixels=%zu synchronize_ms=%.3f draw_readback_and_snapshot_ms=%.3f\n",
-                    i,different,textureDifferent,textureFlipped,width*height,synchronized,milliseconds);
-                if (different>width*height/200) status=1;
+                       "texture_snapshot_mismatch=%zu total_pixels=%zu synchronize_ms=%.3f draw_readback_and_snapshot_ms=%.3f\n",
+                    i,different,textureDifferent,textureFlipped,textureSnapshot,width*height,synchronized,milliseconds);
+                if (different>width*height/200||textureDifferent>width*height/200||textureSnapshot) status=1;
             }
         }
         if (reference) CGContextRelease(reference);
