@@ -12,4 +12,7 @@ NFNativeTileComparison NFCompareNativeTile(NFNativeDisplayList *recording,
                                            CGImageRef image, CGRect frame);
 // Candidate pixels are premultiplied sRGB BGRA in the tile's original grid.
 NFNativeTileComparison NFCompareNativeTilePixels(CGImageRef image, NSData *pixels, size_t bytesPerRow);
+// Same reference grid, including all boundary pixels. Use when a successful
+// comparison will be used to certify adjacent, non-overlapping regions.
+NFNativeTileComparison NFCompareNativeTilePixelsFull(CGImageRef image, NSData *pixels, size_t bytesPerRow);
 NS_ASSUME_NONNULL_END
