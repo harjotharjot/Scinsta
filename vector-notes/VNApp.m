@@ -98,6 +98,8 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     NSMutableArray<NSString *> *_pageOrder;
     NSMutableDictionary<NSString *,NSNumber *> *_pdfPages;
     BOOL _legacyPages;
+    dispatch_queue_t _inkWriteQueue;
+    NSUInteger _saveGeneration;
     UIWindow *_outputWindow;
     NFVectorCameraView *_outputCanvas;
     NFIndependentPage *_outputBase;
@@ -175,6 +177,7 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     _root=[[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"Notebooks" isDirectory:YES];
     [NSFileManager.defaultManager createDirectoryAtURL:_root withIntermediateDirectories:YES attributes:nil error:nil];
     _paintCache=[NSMutableDictionary dictionary];
+    _inkWriteQueue=dispatch_queue_create("com.scinsta.vectornotes.ink-writes",DISPATCH_QUEUE_SERIAL);
     _tools=[[UISegmentedControl alloc] initWithItems:@[@"Pen",@"Marker",@"Erase"]];_tools.selectedSegmentIndex=0;
     [_tools addTarget:self action:@selector(toolChanged) forControlEvents:UIControlEventValueChanged];
     _widths=[[UISegmentedControl alloc] initWithItems:@[@"S",@"M",@"L"]];_widths.selectedSegmentIndex=1;
@@ -220,6 +223,8 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     return data&&[data writeToURL:url options:NSDataWritingAtomic error:error];
 }
 - (BOOL)save {
+    ++_saveGeneration;
+    if(_inkWriteQueue)dispatch_sync(_inkWriteQueue, ^{});
     if (!_folder||!_pages||!_strokes||!self.pageKey) return YES;
     _pages[self.pageKey]=[_strokes copy];
     NSError *error=nil;
@@ -233,6 +238,20 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     if(ok) ok=[self writeJSON:data to:[_folder URLByAppendingPathComponent:@"notes.json"] error:&error];
     if(!ok) {[self alert:error.localizedDescription?:@"Could not save notebook."];return NO;}
     _legacyPages=NO;return YES;
+}
+- (void)scheduleInkSave {
+    if(!_folder||!_strokes||!self.pageKey)return;
+    if(_legacyPages){[self save];return;}
+    NSUInteger generation=++_saveGeneration;
+    NSArray *snapshot=[_strokes copy];NSString *key=self.pageKey;
+    NSURL *url=[self inkURL:key folder:_folder];_pages[key]=snapshot;
+    __weak VNEditor *weak=self;
+    // Persist the latest completed gesture off the drawing/render thread.
+    dispatch_async(_inkWriteQueue,^{
+        VNEditor *e=weak;if(!e)return;
+        NSError *error=nil;BOOL ok=[e writeJSON:snapshot to:url error:&error];
+        if(!ok)dispatch_async(dispatch_get_main_queue(),^{if(generation==e->_saveGeneration)[e alert:error.localizedDescription?:@"Could not save ink."];});
+    });
 }
 - (void)backgrounded:(NSNotification *)note { (void)note;if(!_drawing)[self save]; }
 - (void)newNotebook:(NSURL *)pdfURL {
@@ -299,10 +318,10 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     return _pdf&&index&&index<=CGPDFDocumentGetNumberOfPages(_pdf)?CGPDFDocumentGetPage(_pdf,index):NULL;
 }
 - (void)loadPage {
-    _drawing=NO;_liveInk.path=NULL;_previewRevision=0;
+    _drawing=NO;_liveInk.path=NULL;_outputInk.path=NULL;_previewRevision=0;_previewPending=NO;_inkTick.paused=YES;_base=nil;
     NSArray *ink=[self inkForKey:self.pageKey];
     _strokes=[ink mutableCopy];
-    if(!ink){[self alert:@"Page ink could not be read. It has not been overwritten."];return;}
+    if(!ink){[_canvas installPage:nil revision:++_revision];if(_outputCanvas)[_outputCanvas installPage:nil revision:_revision];[self alert:@"Page ink could not be read. It has not been overwritten."];return;}
     _undo=[NSMutableArray array];_redo=[NSMutableArray array];[_paintCache removeAllObjects];
     CGPDFPageRef pdf=[self currentPDFPage];
     _model=CGRectMake(0,0,840,1080);
@@ -419,7 +438,7 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
             [_strokes addObject:stroke];
             if([self rebuild]) {_previewRevision=_revision;_outputPreviewRevision=_revision;}else {_liveInk.path=NULL;_outputInk.path=NULL;_previewRevision=0;}
         }
-        [self save];
+        [self scheduleInkSave];
     }
 }
 - (void)updatePreview {
@@ -441,8 +460,8 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
     }
     [CATransaction commit];CGPathRelease(screen);CGPathRelease(outline);
 }
-- (void)undo {if(!_undo.count||_drawing)return;[_redo addObject:[_strokes copy]];_strokes=[_undo.lastObject mutableCopy];[_undo removeLastObject];[self rebuild];[self save];}
-- (void)redo {if(!_redo.count||_drawing)return;[_undo addObject:[_strokes copy]];_strokes=[_redo.lastObject mutableCopy];[_redo removeLastObject];[self rebuild];[self save];}
+- (void)undo {if(!_undo.count||_drawing)return;[_redo addObject:[_strokes copy]];_strokes=[_undo.lastObject mutableCopy];[_undo removeLastObject];[self rebuild];[self scheduleInkSave];}
+- (void)redo {if(!_redo.count||_drawing)return;[_undo addObject:[_strokes copy]];_strokes=[_redo.lastObject mutableCopy];[_redo removeLastObject];[self rebuild];[self scheduleInkSave];}
 - (void)goToPage:(NSUInteger)n {
     if(_drawing||n<1||n>_pageCount||n==_pageNumber||![self save])return;
     if(![self inkForKey:_pageOrder[n-1]]){[self alert:@"Could not read destination page."];return;}
@@ -531,27 +550,40 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
 - (void)startOutput {
     UIScreen *screen=[self externalScreen];
     if(!screen){[self alert:@"Connect an external display or AirPlay receiver first."];return;}
+    // HDMI contract: prefer a physical 1920x1080 mode, with system overscan-safe bounds.
+    for(UIScreenMode *mode in screen.availableModes){
+        if(mode.size.width==1920&&mode.size.height==1080){if(screen.currentMode!=mode)screen.currentMode=mode;break;}
+    }
     screen.overscanCompensation=UIScreenOverscanCompensationInsetBounds;
     _outputWindow=[[UIWindow alloc] initWithFrame:screen.bounds];_outputWindow.screen=screen;_outputWindow.frame=screen.bounds;
-    UIViewController *controller=[UIViewController new];controller.view.backgroundColor=UIColor.whiteColor;
+    UIViewController *controller=[UIViewController new];controller.view.backgroundColor=UIColor.blackColor;
     _outputWindow.rootViewController=controller;
     _outputCanvas=[[NFVectorCameraView alloc] initWithFrame:controller.view.bounds device:_canvas.device];
     if(!_outputCanvas){[self stopOutput];[self alert:@"External Metal output unavailable."];return;}
-    _outputCanvas.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+    _outputCanvas.autoresizingMask=UIViewAutoresizingNone;
     _outputCanvas.userInteractionEnabled=NO;_outputCanvas.preferredFramesPerSecond=MIN(60,screen.maximumFramesPerSecond);
     [controller.view addSubview:_outputCanvas];_outputInk=[CAShapeLayer layer];[_outputCanvas.layer addSublayer:_outputInk];
     __weak VNEditor *weak=self;
     _outputCanvas.didPresentFrame=^(uint64_t rev,CFTimeInterval cameraTime,CFTimeInterval presented){
         (void)cameraTime;VNEditor *e=weak;if(e&&presented>0&&e->_outputPreviewRevision&&rev>=e->_outputPreviewRevision&&!e->_drawing){e->_outputInk.path=NULL;e->_outputPreviewRevision=0;}
     };
-    _outputWindow.hidden=NO;[controller.view layoutIfNeeded];
+    _outputWindow.hidden=NO;[controller.view layoutIfNeeded];[self layoutOutput];
     _presenting=YES;[_presentButton setTitle:@"Stop" forState:UIControlStateNormal];
     [self prepareOutputPage];[self rebuild];[self syncOutputCamera];
+}
+- (void)layoutOutput {
+    if(!_outputCanvas||!_outputWindow)return;
+    CGRect b=_outputWindow.rootViewController.view.bounds;
+    CGFloat w=MIN(b.size.width,b.size.height*16.0/9.0),h=w*9.0/16.0;
+    if(w<=0||h<=0)return;
+    // Preserve aspect ratio even when a receiver reports asymmetric overscan insets.
+    _outputCanvas.frame=CGRectMake(CGRectGetMidX(b)-w/2,CGRectGetMidY(b)-h/2,w,h);
+    [self syncOutputCamera];
 }
 - (void)displayChanged:(NSNotification *)note {
     (void)note;if(!_presenting)return;
     if(![self externalScreen]||_outputWindow.screen!=[self externalScreen]){[self stopOutput];return;}
-    _outputWindow.frame=_outputWindow.screen.bounds;[_outputWindow layoutIfNeeded];[self syncOutputCamera];
+    _outputWindow.frame=_outputWindow.screen.bounds;[_outputWindow layoutIfNeeded];[self layoutOutput];
 }
 - (void)togglePresenter {
     if(_drawing)return;if(_presenting)[self stopOutput];else [self startOutput];
