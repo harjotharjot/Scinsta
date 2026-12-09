@@ -7,8 +7,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: owlluna-live
-  cancel-in-progress: true
+  group: owlluna-live-${{ github.sha }}
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: xcode-27
@@ -55,6 +55,8 @@ jobs:
           rm -rf Payload/OwlLuna.app/PlugIns
           cp upstream/LICENSE Payload/OwlLuna.app/OwlLuna-LICENSE.txt
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/OwlLuna.app/Info.plist | grep -Fx com.scinsta.vector-camera-vector
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSItemContentTypes:0' Payload/OwlLuna.app/Info.plist | grep -Fx com.adobe.pdf
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:CFBundleTypeRole' Payload/OwlLuna.app/Info.plist | grep -Fx Editor
           test ! -d Payload/OwlLuna.app/PlugIns
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/OwlLuna.app/Info.plist
           file Payload/OwlLuna.app/OwlLuna

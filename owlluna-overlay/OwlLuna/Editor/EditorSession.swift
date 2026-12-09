@@ -172,7 +172,7 @@ final class EditorSession {
         drawingInput = .pencilOnly
     }
 
-    var liveOutput = false
+    var liveOutput = true
     var pageTouchRevision = 0
     @ObservationIgnored weak var canvas: EditorCanvasControlling?
     /// The titles of the notebooks this one links to. Nil until they've been looked up.
