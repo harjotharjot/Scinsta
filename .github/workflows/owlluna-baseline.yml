@@ -1,0 +1,39 @@
+name: OwlLuna baseline IPA
+on:
+  push:
+    branches: [vector-notes-app]
+    paths: ['.github/workflows/owlluna-baseline.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: owaisazmal/OwlLuna
+          ref: f4a133eceaf9ce98da0dd78efa5d3813a27b1f3a
+          persist-credentials: false
+      - name: Build upstream iOS app
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          git rev-parse HEAD
+          printf 'BUNDLE_ID_PREFIX = com.scinsta\nAPP_ENTITLEMENTS = Config/OwlLuna.entitlements\nMAC_APP_ENTITLEMENTS = Config/OwlLuna-Mac.entitlements\n' > Config/Signing.local.xcconfig
+          xcodebuild -project OwlLuna.xcodeproj -scheme OwlLuna -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/owlluna-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Package for normal personal signing
+        run: |
+          set -euo pipefail
+          mkdir -p Payload out
+          cp -R "$RUNNER_TEMP/owlluna-build/Build/Products/Release-iphoneos/OwlLuna.app" Payload/
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/OwlLuna.app/Info.plist
+          file Payload/OwlLuna.app/OwlLuna
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload out/OwlLuna.ipa
+          unzip -tq out/OwlLuna.ipa
+          git rev-parse HEAD > out/upstream-commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OwlLuna-iPad-IPA
+          path: out/
+          if-no-files-found: error
