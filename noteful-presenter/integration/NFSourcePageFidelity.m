@@ -1,4 +1,5 @@
 #import "NFSourcePageFidelity.h"
+#import "../vector/NFVectorDisplayList.h"
 #import <math.h>
 
 @implementation NFSourcePageSample {
@@ -75,4 +76,24 @@ BOOL NFSourceComparePage(NFIndependentPage *page, id<MTLDevice> device,
     return result.expectedSamples > 0 &&
         result.comparedSamples == result.expectedSamples &&
         result.texturedSamples > 0 && result.rejectedSamples == 0;
+}
+
+NFIndependentPage *NFSourceBuildPage(id<MTLDevice> device, CGRect bounds,
+    CGColorRef paperColor, NFNativeDisplayList *paper, NFNativeDisplayList *objects,
+    NSString **reason) {
+    if (reason) *reason = nil;
+    if (!device || !paperColor || !paper || !objects || CGRectIsEmpty(bounds) ||
+        CGRectIsInfinite(bounds) || !isfinite(bounds.origin.x) ||
+        !isfinite(bounds.origin.y) || !isfinite(bounds.size.width) ||
+        !isfinite(bounds.size.height)) {
+        if (reason) *reason = @"Missing or invalid native page inputs";
+        return nil;
+    }
+    NSArray<NFVectorPaint *> *paints = NFImportVectorDisplayList(objects,bounds,reason);
+    if (!paints) return nil;
+    NSError *error = nil;
+    NFIndependentPage *page = [[NFIndependentPage alloc] initWithDevice:device
+        bounds:bounds paper:paperColor paperRecording:paper ink:paints error:&error];
+    if (!page && reason) *reason = error.localizedDescription ?: @"Independent page creation failed";
+    return page;
 }
