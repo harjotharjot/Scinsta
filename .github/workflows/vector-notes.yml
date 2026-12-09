@@ -1,0 +1,63 @@
+name: VectorNotes iPad IPA
+on:
+  push:
+    branches: [vector-notes-app]
+    paths:
+      - 'vector-notes/**'
+      - 'noteful-presenter/vector/**'
+      - '.github/workflows/vector-notes.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build independent iPad app
+        run: |
+          set -euo pipefail
+          root=noteful-presenter
+          obj="$RUNNER_TEMP/vector-notes-objects"
+          mkdir -p "$obj" Payload/VectorNotes.app out
+          flags=(-arch arm64 -miphoneos-version-min=18.0 -fobjc-arc -fblocks -O2 -Wall -Wextra -Wno-deprecated-declarations)
+          for f in "$root/vector/NFIndependentPage.m" "$root/vector/NFQuartzMetalSurface.m" "$root/vector/NFVectorDisplayList.m" "$root/vector/NFVectorCameraView.m" "$root/NFNativeDisplayList.m" "$root/NFParallelDisplayList.m" vector-notes/VNApp.m; do
+            xcrun --sdk iphoneos clang "${flags[@]}" -c "$f" -o "$obj/$(basename "$f" .m).o"
+          done
+          for f in "$root/vector/NFVectorScene.mm" "$root/vector/NFVectorPDF.mm" "$root/vector/NFInkOutline.mm"; do
+            xcrun --sdk iphoneos clang++ -std=c++17 "${flags[@]}" -c "$f" -o "$obj/$(basename "$f" .mm).o"
+          done
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=18.0 "$obj/"*.o \
+            -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText \
+            -framework Metal -framework MetalKit -framework QuartzCore -framework UniformTypeIdentifiers \
+            -lc++ -o Payload/VectorNotes.app/VectorNotes
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          Path("Payload/VectorNotes.app/Info.plist").write_bytes(plistlib.dumps({
+              "CFBundleIdentifier":"com.scinsta.vectornotes",
+              "CFBundleExecutable":"VectorNotes",
+              "CFBundleName":"VectorNotes",
+              "CFBundleDisplayName":"VectorNotes",
+              "CFBundlePackageType":"APPL",
+              "CFBundleVersion":"1",
+              "CFBundleShortVersionString":"0.1",
+              "CFBundleSupportedPlatforms":["iPhoneOS"],
+              "MinimumOSVersion":"18.0",
+              "UIDeviceFamily":[2],
+              "UILaunchScreen":{},
+              "UIRequiresFullScreen":True,
+              "UIFileSharingEnabled":True,
+              "UISupportedInterfaceOrientations~ipad":["UIInterfaceOrientationPortrait","UIInterfaceOrientationPortraitUpsideDown","UIInterfaceOrientationLandscapeLeft","UIInterfaceOrientationLandscapeRight"]
+          }))
+          PY
+          file Payload/VectorNotes.app/VectorNotes
+          xcrun otool -L Payload/VectorNotes.app/VectorNotes
+          /usr/bin/ditto -c -k --keepParent Payload out/VectorNotes.ipa
+          unzip -tq out/VectorNotes.ipa
+          git rev-parse HEAD > out/commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VectorNotes-iPad-IPA
+          path: out/
+          if-no-files-found: error
