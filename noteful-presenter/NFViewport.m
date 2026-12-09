@@ -387,6 +387,9 @@ static void resetReplay(NFViewportState *s) {
 }
 #endif
 static void clear(NFViewportState *s) {
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+  [s.presenter hide];
+#endif
 #if NF_ENABLE_DRAWABLE_REPLAY && !NF_ENABLE_INDEPENDENT_COMPARE
   if (s.replayToken) resetReplay(s);
 #endif
@@ -1069,7 +1072,12 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     BOOL zoom=zoomFlag(l)||scaleChanged;
     if(zoom)s.changed=now;
 #if NF_ENABLE_DRAWABLE_REPLAY
-    if (capturing) tickReplay(l,s,container,r,sx,sy,zoom,link,l==primary);
+    if (capturing) {
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+      if (s.cover||s.pending) clear(s);
+#endif
+      tickReplay(l,s,container,r,sx,sy,zoom,link,l==primary);
+    }
 #if NF_ENABLE_INDEPENDENT_HANDOFF
     // Keep the stock tile path underneath the independent presenter. Avoid
     // simultaneous legacy viewport covers during the comparison session.
