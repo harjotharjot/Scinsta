@@ -1,0 +1,128 @@
+{
+  "upstream": "owaisazmal/OwlLuna",
+  "ref": "f4a133eceaf9ce98da0dd78efa5d3813a27b1f3a",
+  "edits": {
+    "OwlLuna/Settings/SettingsKeys.swift": [
+      [
+        "    static let drawingInput = \"drawingInput\"",
+        "    static let drawingInput = \"drawingInput\"\n    static let twoFingerPan = \"twoFingerPan\"\n    static let doubleTapFit = \"doubleTapFit\""
+      ]
+    ],
+    "OwlLuna/Settings/OwlLunaSettingsView.swift": [
+      [
+        "    @AppStorage(SettingsKey.drawingInput) private var drawingInput: DrawingInput = .initial",
+        "    @AppStorage(SettingsKey.drawingInput) private var drawingInput: DrawingInput = .initial\n    @AppStorage(SettingsKey.twoFingerPan) private var twoFingerPan = true\n    @AppStorage(SettingsKey.doubleTapFit) private var doubleTapFit = true"
+      ],
+      [
+        "            Toggle(\"Left-Handed\", isOn: $leftHanded)",
+        "            if !Device.isMac {\n                Toggle(\"Two-Finger Panning\", isOn: $twoFingerPan).settingsRow()\n            }\n            Toggle(\"Left-Handed\", isOn: $leftHanded)"
+      ],
+      [
+        "            if hasPencil {\n                SettingsChoiceRow(title: \"Double-Tap\",",
+        "            if hasPencil {\n                Toggle(\"Double-Tap to Fit Page\", isOn: $doubleTapFit).settingsRow()\n                if !doubleTapFit {\n                SettingsChoiceRow(title: \"Double-Tap\","
+      ],
+      [
+        "                .accessibilityIdentifier(\"settings.fingers.doubleTap\")\n            }",
+        "                .accessibilityIdentifier(\"settings.fingers.doubleTap\")\n                }\n            }"
+      ]
+    ],
+    "OwlLuna/Canvas/PageStack.swift": [
+      [
+        "            self?.updateTopTap()\n            self?.updateEvenHighlights()",
+        "            self?.updateTopTap()\n            self?.updateScrollTouches()\n            self?.updateEvenHighlights()"
+      ],
+      [
+        "        scrollView.panGestureRecognizer.minimumNumberOfTouches = fingersDraw ? 2 : 1\n        heldScroll.minimumNumberOfTouches = fingersDraw ? 2 : 1",
+        "        let twoFingerPan = !Device.isMac && UserDefaults.standard.bool(forKey: SettingsKey.twoFingerPan, default: true)\n        scrollView.panGestureRecognizer.minimumNumberOfTouches = fingersDraw || twoFingerPan ? 2 : 1\n        heldScroll.minimumNumberOfTouches = fingersDraw || twoFingerPan ? 2 : 1"
+      ],
+      [
+        "        guard tap.action() != .off, !strokeHold.pencilIsNear() else { return false }",
+        "        let fitTap = tap == .doubleTap && UserDefaults.standard.bool(forKey: SettingsKey.doubleTapFit, default: true)\n        guard (fitTap || tap.action() != .off), !strokeHold.pencilIsNear() else { return false }"
+      ],
+      [
+        "        perform(tap.action(), preferred: .ignore, at: gesture.location(in: view))",
+        "        if tap == .doubleTap && UserDefaults.standard.bool(forKey: SettingsKey.doubleTapFit, default: true) { fit(.page); return }\n        perform(tap.action(), preferred: .ignore, at: gesture.location(in: view))"
+      ],
+      [
+        "        scrollView.contentOffset = clamped(CGPoint(x: (offset.x + inset.left) * ratio - scrollView.contentInset.left,\n                                                   y: (offset.y + inset.top) * ratio - scrollView.contentInset.top))\n        updateWindow(force: true)\n        trackInkDrag()",
+        "        let raw = CGPoint(x: (offset.x + scrollView.bounds.width / 2) * ratio - scrollView.bounds.width / 2,\n                          y: (offset.y + inset.top) * ratio - scrollView.contentInset.top)\n        let target = clamped(raw)\n        let correction = hypot(raw.x - target.x, raw.y - target.y)\n        if correction > 1 && correction < 160 && !UIAccessibility.isReduceMotionEnabled && !scrollView.isTracking {\n            scrollView.contentOffset = raw\n            updateWindow(force: true)\n            UIView.animate(withDuration: 0.24, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {\n                self.scrollView.contentOffset = target\n            }\n        } else { scrollView.contentOffset = target }\n        updateWindow(force: true)\n        trackInkDrag()"
+      ],
+      [
+        "        strokeHold.onTouchDown = { [weak self] in self?.session.onTouchDown?() }",
+        "        strokeHold.onTouchDown = { [weak self] in\n            guard let self else { return }\n            session.dish = nil\n            session.pageTouchRevision &+= 1\n            session.onTouchDown?()\n        }"
+      ],
+      [
+        "        let level = LineSmoothness.current\n        guard level != .standard, let drawn, canvas.tool is PKInkingTool, !canvas.rulerIsOut, !document.isReadOnly,\n              let reshaped = LineSmoothing.reshaped(drawn, level, zoom: canvas.zoomScale) else { return }\n        canvas.hold(reshaped, for: drawn)",
+        "        let level = LineSmoothness.current\n        guard let drawn, canvas.tool is PKInkingTool, !canvas.rulerIsOut, !document.isReadOnly else { return }\n        let smoothed = LineSmoothing.reshaped(drawn, level, zoom: canvas.zoomScale)\n        let tipped = toolbox.pen.flatMap { PenTipProfile.apply(to: smoothed ?? drawn, preset: $0) }\n        if let changed = tipped ?? smoothed { canvas.hold(changed, for: drawn) }"
+      ]
+    ],
+    "OwlLuna/Editor/EditorSession.swift": [
+      [
+        "    var dish: CGPoint?",
+        "    var dish: CGPoint?\n    var pageTouchRevision = 0"
+      ]
+    ],
+    "OwlLuna/Design/PanelPresenter.swift": [
+      [
+        "DragGesture(minimumDistance: 8).onChanged { _ in close(nil) }",
+        "DragGesture(minimumDistance: 0).onChanged { _ in close(nil) }"
+      ]
+    ],
+    "OwlLuna/Editor/ToolTray.swift": [
+      [
+        "    var inBand = false",
+        "    var inBand = false\n    var atTop = false"
+      ],
+      [
+        "        if vertical { column } else if inBand { row } else { tray }",
+        "        Group { if vertical { column } else if inBand { row } else { tray } }\n            .onChange(of: session.pageTouchRevision) { _, _ in\n                editing = nil; editingEraser = false; customising = false\n            }"
+      ],
+      [
+        "        .overlay(alignment: .top) {\n            Group {\n                if toolbox.shape != nil { ShapeStrip(session: session, toolbox: toolbox, button: Self.shapeButton(room: room)).transition(.opacity) }\n            }\n            .alignmentGuide(.top) { $0[.bottom] + Space.x2 }",
+        "        .overlay(alignment: atTop ? .bottom : .top) {\n            Group {\n                if toolbox.shape != nil { ShapeStrip(session: session, toolbox: toolbox, button: Self.shapeButton(room: room)).transition(.opacity) }\n            }\n            .alignmentGuide(.top) { $0[.bottom] + Space.x2 }\n            .alignmentGuide(.bottom) { $0[.top] - Space.x2 }"
+      ]
+    ],
+    "OwlLuna/Editor/EditorView.swift": [
+      [
+        "    private var inStrip: Bool { railBar != nil || bandBar != nil }",
+        "    private var inStrip: Bool { railBar != nil || bandBar != nil }\n    private var usesTopTray: Bool { !Device.isPhone && !inStrip }"
+      ],
+      [
+        "        .onChange(of: inStrip, initial: true) { _, railed in",
+        "        .onChange(of: inStrip || usesTopTray, initial: true) { _, railed in"
+      ],
+      [
+        "                } else if session.showsToolTray, !isCovered, !inStrip {",
+        "                } else if session.showsToolTray, !isCovered, !inStrip, !usesTopTray {"
+      ],
+      [
+        "            .overlay { AnyView(InkCard(session: session)) }",
+        "            .overlay { AnyView(InkCard(session: session)) }\n            .safeAreaInset(edge: .top, spacing: 0) {\n                if usesTopTray && session.showsToolTray && !isCovered {\n                    ToolTray(session: session, room: paneWidth, atTop: true, use: use)\n                        .padding(.vertical, 4).frame(maxWidth: .infinity).background(Color.desk)\n                }\n            }"
+      ]
+    ],
+    "OwlLuna/Models/ToolPreset.swift": [
+      [
+        "    var width: Double\n\n    init(id:",
+        "    var width: Double\n    var tipSharpness: Double? = nil\n    var tipFlatness: Double? = nil\n\n    init(id:"
+      ]
+    ],
+    "OwlLuna/Editor/PenOptions.swift": [
+      [
+        "            if ink == .marker { evenColour }",
+        "            if [.pen, .monoline, .fountainPen].contains(ink) {\n                VStack(alignment: .leading, spacing: 3) {\n                    Text(\"Tip Sharpness\")\n                    Slider(value: Binding(get: { pen.tipSharpness ?? 0 }, set: { value in\n                        toolbox.changePen(id) { $0.tipSharpness = value }\n                    }), in: 0...1)\n                    Text(\"Tip Flatness\")\n                    Slider(value: Binding(get: { pen.tipFlatness ?? 0 }, set: { value in\n                        toolbox.changePen(id) { $0.tipFlatness = value }\n                    }), in: 0...1)\n                }\n            }\n            if ink == .marker { evenColour }"
+      ]
+    ],
+    "OwlLuna.xcodeproj/project.pbxproj": [
+      [
+        "PRODUCT_BUNDLE_IDENTIFIER = \"$(BUNDLE_ID_PREFIX).OwlLuna\";",
+        "PRODUCT_BUNDLE_IDENTIFIER = \"com.scinsta.vector-camera-vector\";"
+      ]
+    ]
+  },
+  "newFiles": {
+    "OwlLuna/Canvas/PenTipProfile.swift": "import PencilKit\nenum PenTipProfile {\n    static func apply(to stroke: PKStroke, preset: ToolPreset) -> PKStroke? {\n        guard stroke.mask == nil, [.pen, .monoline, .fountainPen].contains(stroke.ink.inkType) else { return nil }\n        let sharp = min(1, max(0, preset.tipSharpness ?? 0)), flat = min(1, max(0, preset.tipFlatness ?? 0))\n        guard sharp > 0 || flat > 0 else { return nil }\n        let points = Array(stroke.path)\n        guard points.count > 2 else { return nil }\n        var distances = [CGFloat](repeating: 0, count: points.count)\n        for i in 1..<points.count {\n            let a = points[i - 1].location, b = points[i].location\n            distances[i] = distances[i - 1] + hypot(b.x - a.x, b.y - a.y)\n        }\n        let length = distances.last ?? 0\n        guard length > 0.1 else { return nil }\n        let reach = min(length / 3, max(CGFloat(preset.width) * 2, 2))\n        let updated = points.enumerated().map { i, point -> PKStrokePoint in\n            let t = min(1, min(distances[i], length - distances[i]) / reach)\n            let taper = 1 - CGFloat(sharp) * 0.78 * (1 - t * t * (3 - 2 * t))\n            let size = CGSize(width: max(0.2, point.size.width * taper), height: max(0.2, point.size.height * taper * (1 - CGFloat(flat) * 0.65)))\n            return PKStrokePoint(location: point.location, timeOffset: point.timeOffset, size: size, opacity: point.opacity, force: point.force, azimuth: point.azimuth, altitude: point.altitude)\n        }\n        var changed = stroke\n        changed.path = PKStrokePath(controlPoints: updated, creationDate: stroke.path.creationDate)\n        return changed\n    }\n}\n"
+  },
+  "globalReplacements": [
+    "OwlLuna.xcodeproj/project.pbxproj"
+  ]
+}
