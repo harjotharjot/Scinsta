@@ -29,4 +29,8 @@ FOUNDATION_EXPORT NFIndependentPage * _Nullable NFSourceBuildPage(
     NFNativeDisplayList *paper, NFNativeDisplayList *objects,
     NSString * _Nullable * _Nullable reason);
 
+// Test complete rectangular coverage using the actual union of certified
+// rectangles, not their bounding box. Gaps must never count as verified.
+FOUNDATION_EXPORT BOOL NFSourceRegionsCoverRect(NSArray<NSValue *> *regions, CGRect target);
+
 NS_ASSUME_NONNULL_END
