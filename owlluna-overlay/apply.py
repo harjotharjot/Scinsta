@@ -681,12 +681,16 @@ edit("OwlLuna/Canvas/PageStack.swift", [
         }
         // Ink written in the zoom window'''),
 ('''        canvas.isLoaded = true
-        for canvas in canvas.both { canvas.tileChecks = 2 }''',
+        for canvas in canvas.both { canvas.tileChecks = 2 }
+        setDrawingEnabled(canDraw, canvas)
+        if !firstInkReported''',
  '''        canvas.isLoaded = true
         if let id = canvas.pageID, let slot = slots[id] {
             refreshSharpSurface(in: slot, inkChanged: true)
         }
-        for canvas in canvas.both { canvas.tileChecks = 2 }'''),
+        for canvas in canvas.both { canvas.tileChecks = 2 }
+        setDrawingEnabled(canDraw, canvas)
+        if !firstInkReported'''),
 ('''        if drawn.tileChecks > 0 {''',
  '''        if let id = canvas.pageID, let slot = slots[id], slot.sharpSurface?.isHidden == false {
             drawn.tileChecks = 0
@@ -866,6 +870,336 @@ final class SharpEditorSurface: UIView {
             previewLayer.lineWidth = max(0.1, previewWidth * scale)
             previewLayer.path = path
         }
+    }
+}
+""")
+
+# Apple Pencil is the only drawing input, irrespective of the former setting.
+edit("OwlLuna/Canvas/PageStack.swift", [
+('''    private var effectivePolicy: PKCanvasViewDrawingPolicy {
+        switch drawingPolicy {
+        case .anyInput, .pencilOnly: drawingPolicy
+        default: session.showsToolTray && !UIPencilInteraction.prefersPencilOnlyDrawing ? .anyInput : .pencilOnly
+        }
+    }''',
+ '''    private var effectivePolicy: PKCanvasViewDrawingPolicy { .pencilOnly }''')
+])
+
+# Optional, independently generated fountain pen. Ordinary PKStroke storage
+# keeps existing document, lasso, undo, eraser, and export compatibility.
+edit("OwlLuna/Models/ToolPreset.swift", [
+('    var tipFlatness: Double? = nil',
+ '''    var tipFlatness: Double? = nil
+    var customFountain: Bool? = nil
+    var pressureSensitivity: Double? = nil
+    var strokeStabilization: Double? = nil
+
+    var usesCustomFountain: Bool { inkType == .fountainPen && customFountain == true }'''),
+('    var kindName: String { inkType.map(Self.name(of:)) ?? String(localized: "Pen") }',
+ '    var kindName: String { usesCustomFountain ? "Custom Fountain Pen" : inkType.map(Self.name(of:)) ?? String(localized: "Pen") }'),
+('''        new.opacity = like.opacity
+        guard shelf.add(new)''',
+ '''        new.opacity = like.opacity
+        new.customFountain = like.customFountain
+        new.tipSharpness = like.tipSharpness
+        new.tipFlatness = like.tipFlatness
+        new.pressureSensitivity = like.pressureSensitivity
+        new.strokeStabilization = like.strokeStabilization
+        guard shelf.add(new)''')
+])
+
+edit("OwlLuna/Editor/PenOptions.swift", [
+('            if ink == .marker { evenColour }',
+ '''            if ink == .fountainPen {
+                Toggle("Custom Fountain Engine", isOn: Binding(get: { pen.usesCustomFountain }, set: { value in
+                    toolbox.changePen(id) { $0.customFountain = value }
+                }))
+                if pen.usesCustomFountain {
+                    fountainSlider("Tip Sharpness", value: pen.tipSharpness ?? 0.5) { value in toolbox.changePen(id) { $0.tipSharpness = value } }
+                    fountainSlider("Pressure Sensitivity", value: pen.pressureSensitivity ?? 0.5) { value in toolbox.changePen(id) { $0.pressureSensitivity = value } }
+                    fountainSlider("Tip Flatness", value: pen.tipFlatness ?? 0.3) { value in toolbox.changePen(id) { $0.tipFlatness = value } }
+                    fountainSlider("Stroke Stabilization", value: pen.strokeStabilization ?? 0.2) { value in toolbox.changePen(id) { $0.strokeStabilization = value } }
+                }
+            }
+            if ink == .marker { evenColour }'''),
+('    /// One setting for every highlighter: where highlights cross they keep their strength.',
+ '''    private func fountainSlider(_ title: String, value: Double, change: @escaping (Double) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title).font(.subheadline)
+                Spacer()
+                Text(value.formatted(.percent.precision(.fractionLength(0)))).font(.caption.monospacedDigit())
+            }
+            Slider(value: Binding(get: { value }, set: change), in: 0...1)
+                .accessibilityLabel(Text(title))
+        }
+    }
+
+    /// One setting for every highlighter: where highlights cross they keep their strength.''')
+])
+
+edit("OwlLuna/Canvas/StrokeHold.swift", [
+('    var onPencilSamples: (([CGPoint], UITouch.Phase) -> Void)?',
+ '    var onPencilSamples: (([CGPoint], UITouch.Phase) -> Void)?\n    var onRawPencilTouches: ((Set<UITouch>, UIEvent, UITouch.Phase) -> Void)?'),
+('''        onTouchDown?()
+        let fingersDraw''',
+ '''        onTouchDown?()
+        onRawPencilTouches?(touches, event, .began)
+        let fingersDraw'''),
+('''        for touch in touches {
+            if touch.type == .pencil { onPencilSamples?''',
+ '''        onRawPencilTouches?(touches, event, .moved)
+        for touch in touches {
+            if touch.type == .pencil { onPencilSamples?'''),
+('''        if touches.contains(where: { $0.type == .pencil }) { onPencilSamples?([], .ended) }''',
+ '''        onRawPencilTouches?(touches, event, .ended)
+        if touches.contains(where: { $0.type == .pencil }) { onPencilSamples?([], .ended) }'''),
+('''        if touches.contains(where: { $0.type == .pencil }) { onPencilSamples?([], .cancelled) }''',
+ '''        onRawPencilTouches?(touches, event, .cancelled)
+        if touches.contains(where: { $0.type == .pencil }) { onPencilSamples?([], .cancelled) }''')
+])
+
+edit("OwlLuna/Canvas/PageStack.swift", [
+('    private var wetPage: UUID?',
+ '''    private var wetPage: UUID?
+    private var customStroke: FountainStrokeBuilder?
+    private var customStrokePage: UUID?
+    private var customTouch: ObjectIdentifier?'''),
+('''        strokeHold.onPencilSamples = { [weak self] points, phase in
+            self?.sendWetInk(points, phase: phase)
+            self?.previewSharpInk(points, phase: phase)
+        }''',
+ '''        strokeHold.onPencilSamples = { [weak self] points, phase in
+            guard let self, customStroke == nil else { return }
+            sendWetInk(points, phase: phase)
+            previewSharpInk(points, phase: phase)
+        }
+        strokeHold.onRawPencilTouches = { [weak self] touches, event, phase in
+            self?.customFountainTouches(touches, event: event, phase: phase)
+        }'''),
+('''        for canvas in canvas.both { canvas.drawingGestureRecognizer.isEnabled = enabled }''',
+ '''        let custom = canvas !== zoomCanvas && canvas.pageID.flatMap { slots[$0] }.map { customPenAllowed(on: $0) } == true
+        for layer in canvas.both {
+            let wanted = enabled && !custom
+            if layer.drawingGestureRecognizer.isEnabled != wanted { layer.drawingGestureRecognizer.isEnabled = wanted }
+        }'''),
+('''        for canvas in allCanvases + pool { syncTool(canvas) }
+        updateShapeOverlay()''',
+ '''        cancelCustomStroke()
+        for canvas in allCanvases + pool { syncTool(canvas) }
+        for canvas in canvases.values where canvas.isLoaded { setDrawingEnabled(canDraw, canvas) }
+        updateShapeOverlay()
+        updateWindow()'''),
+('''        let magnification = effectiveScale
+        guard magnification > 1.05 else {
+            slot.sharpSurface?.isHidden = true
+            return
+        }''',
+ '''        // All ordinary pages use one display renderer at every zoom so that
+        // custom fountain geometry stays consistent when switching tools.'''),
+('''        guard phase != .ended, let first = points.first else { return }''',
+ '''        guard phase != .ended, let first = points.first, customStroke == nil else { return }'''),
+('''              let canvas = slot.canvas, let tool = canvas.tool as? PKInkingTool else { return }''',
+ '''              !customPenAllowed(on: slot),
+              let canvas = slot.canvas, let tool = canvas.tool as? PKInkingTool else { return }'''),
+('    // MARK: PKCanvasViewDelegate',
+ '''    private func customPenAllowed(on slot: PageSlotView) -> Bool {
+        toolbox.pen?.usesCustomFountain == true && !slot.page.isBoard && !slot.page.hasItems &&
+        !toolbox.isRulerActive && !toolbox.typesHandwriting && toolbox.shape == nil &&
+        !isSelectingInk && !isPresenting && replay == nil
+    }
+
+    private func cancelCustomStroke() {
+        if let id = customStrokePage { slots[id]?.sharpSurface?.setCustomPreview(nil) }
+        customStroke = nil
+        customStrokePage = nil
+        customTouch = nil
+    }
+
+    private func customFountainTouches(_ touches: Set<UITouch>, event: UIEvent, phase: UITouch.Phase) {
+        // Finger and palm touches are never drawing samples.
+        guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        if phase == .began {
+            guard customStroke == nil, canDraw, !isModalShowing, !isPinching, !scrollView.isZooming,
+                  let pen = toolbox.pen, pen.usesCustomFountain else { return }
+            let p = contentView.convert(touch.location(in: strokeHold.view), from: strokeHold.view)
+            guard let slot = slots.values.first(where: { $0.frame.contains(p) }),
+                  customPenAllowed(on: slot), slot.canvas?.isLoaded == true else { return }
+            refreshSharpSurface(in: slot)
+            guard slot.sharpSurface?.isHidden == false else { return }
+            customStroke = FountainStrokeBuilder(preset: pen, began: touch.timestamp)
+            customTouch = ObjectIdentifier(touch)
+            customStrokePage = slot.page.id
+        }
+        guard let key = customTouch, ObjectIdentifier(touch) == key,
+              let id = customStrokePage, let slot = slots[id], let builder = customStroke else { return }
+        if phase == .cancelled { cancelCustomStroke(); if liveOutput { mirrored = nil; mirrorPresentation() }; return }
+        for sample in event.coalescedTouches(for: touch) ?? [touch] {
+            let p = slot.convert(sample.location(in: strokeHold.view), from: strokeHold.view)
+            let point = CGPoint(x: p.x / bakedScale, y: p.y / bakedScale)
+            let force = sample.maximumPossibleForce > 0 ? sample.force / sample.maximumPossibleForce : 0.45
+            builder.append(point, force: force, timestamp: sample.timestamp, lifting: phase == .ended)
+        }
+        if phase == .ended {
+            guard let stroke = builder.stroke, let canvas = slot.canvas else { cancelCustomStroke(); return }
+            let drawing = PKDrawing(strokes: canvas.ink.strokes + [stroke])
+            customStroke = nil
+            customStrokePage = nil
+            customTouch = nil
+            applyingDrawing { canvas.ink = drawing }
+            canvas.strokeCount = nil
+            document.canvasDidChangeInk(id, to: drawing)
+            mirrorInk(from: canvas, pageID: id)
+            refreshSharpSurface(in: slot, inkChanged: true)
+            slot.sharpSurface?.setCustomPreview(nil)
+            if liveOutput { mirrored = nil; mirrorPresentation() }
+        } else {
+            slot.sharpSurface?.setCustomPreview(builder.stroke)
+            if liveOutput, let stroke = builder.stroke, let canvas = slot.canvas {
+                let drawing = PKDrawing(strokes: canvas.ink.strokes + [stroke])
+                ExternalDisplay.shared.showLive(slot.page, ink: drawing, assets: document.package.assetsDirectory,
+                    links: linkTitles, lifted: session.liftedTapes, by: self)
+            }
+        }
+    }
+
+    // MARK: PKCanvasViewDelegate''')
+])
+
+# The live custom pen is a vector overlay, not a complete page redraw per touch.
+edit("OwlLuna/Canvas/PageStackViews.swift", [
+('    private var previewPoints: [CGPoint] = []',
+ '''    private var previewPoints: [CGPoint] = []
+    private var customPreview: PKStroke?
+    private let customLayer = CAShapeLayer()
+    private var customAppearance: UIUserInterfaceStyle = .light'''),
+('        layer.addSublayer(previewLayer)',
+ '''        layer.addSublayer(previewLayer)
+        customLayer.fillRule = .nonZero
+        layer.addSublayer(customLayer)'''),
+('''    func updateInk(_ drawing: PKDrawing, page: NotebookPage) {''',
+ '''    func setCustomPreview(_ stroke: PKStroke?) {
+        customPreview = stroke
+        positionCustomPreview()
+    }
+
+    private func positionCustomPreview() {
+        guard let stroke = customPreview, !lastRect.isNull else {
+            CATransaction.withoutActions { customLayer.path = nil }
+            return
+        }
+        let transform = CGAffineTransform(translationX: -lastRect.minX, y: -lastRect.minY)
+            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+        let placement = InkVectors.placement(of: stroke, toPage: transform, appearance: customAppearance)
+        let samples = InkVectors.samples(of: stroke, at: placement)
+        let pieces = InkVectors.round(samples, tolerance: placement.tolerance, dot: stroke.path.count == 1)
+        let path = CGMutablePath()
+        for piece in pieces {
+            switch piece {
+            case .dot(let center, let radius):
+                path.addEllipse(in: CGRect(x: center.x-radius, y: center.y-radius, width: radius*2, height: radius*2))
+            case .line(let points, let width):
+                let line = CGMutablePath()
+                line.addLines(between: points)
+                path.addPath(line.copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 1))
+            case .outline: break
+            }
+        }
+        CATransaction.withoutActions {
+            customLayer.frame = bounds
+            customLayer.fillColor = placement.color.cgColor
+            customLayer.path = path
+        }
+    }
+
+    func updateInk(_ drawing: PKDrawing, page: NotebookPage) {'''),
+('''        scale = bakedScale
+        CATransaction.withoutActions {''',
+ '''        scale = bakedScale
+        customAppearance = page.inkAppearance(night: night)
+        CATransaction.withoutActions {'''),
+('''            positionPreview()
+        }
+    }
+
+    func preview(''',
+ '''            positionPreview()
+            positionCustomPreview()
+        }
+    }
+
+    func preview(''')
+])
+
+p = root / "OwlLuna/Canvas/PageStackViews.swift"
+with p.open("a") as f:
+    f.write("""
+/// Causal velocity-adaptive stabilizer and pressure-controlled virtual nib.
+/// No existing sample is changed on lift; saved and preview geometry use the
+/// same round-outline vector engine. The nib's width depends on stroke direction.
+@MainActor
+final class FountainStrokeBuilder {
+    private let preset: ToolPreset
+    private let began: TimeInterval
+    private let creationDate = Date()
+    private var points: [PKStrokePoint] = []
+    private var previousRaw: CGPoint?
+    private var previousTime: TimeInterval?
+    private var filtered: CGPoint?
+    private var pressure: CGFloat = 0.45
+    private var travelled: CGFloat = 0
+    private var previousDiameter: CGFloat?
+
+    init(preset: ToolPreset, began: TimeInterval) {
+        self.preset = preset
+        self.began = began
+    }
+
+    private func unit(_ x: Double) -> CGFloat { CGFloat(min(max(x, 0), 1)) }
+
+    func append(_ raw: CGPoint, force: CGFloat, timestamp: TimeInterval, lifting: Bool) {
+        guard raw.x.isFinite, raw.y.isFinite, timestamp.isFinite else { return }
+        if let previousTime, timestamp <= previousTime { return }
+        let dt = min(max(timestamp - (previousTime ?? timestamp - 1.0/120), 1.0/240), 0.05)
+        let last = previousRaw ?? raw
+        let distance = hypot(raw.x - last.x, raw.y - last.y)
+        if !points.isEmpty && distance < 0.015 { return }
+        let speed = distance / dt
+        let stability = unit(preset.strokeStabilization ?? 0.2)
+        let alpha = 1 - stability * 0.82 / (1 + speed / 110)
+        let old = filtered ?? raw
+        let point = CGPoint(x: old.x + (raw.x - old.x) * alpha, y: old.y + (raw.y - old.y) * alpha)
+        travelled += hypot(point.x - old.x, point.y - old.y)
+        let force = min(max(force.isFinite ? force : 0.45, 0.02), 1)
+        pressure = points.isEmpty ? force : pressure + (force - pressure) * 0.55
+        let sensitivity = unit(preset.pressureSensitivity ?? 0.5)
+        let sharpness = unit(preset.tipSharpness ?? 0.5)
+        let flatness = unit(preset.tipFlatness ?? 0.3)
+        let width = max(CGFloat(preset.width), 0.25)
+        let angle = distance > 0.001 ? atan2(raw.y - last.y, raw.x - last.x) : .pi / 4
+        let cross = abs(sin(angle - .pi / 4))
+        let nibFactor = 1 - flatness * 0.75 * (1 - cross)
+        let pressureFactor = 1 + sensitivity * (pow(pressure, 0.7) - 0.5) * 1.6
+        let start = 1 - sharpness * 0.82 * max(0, 1 - travelled / max(width * 2.2, 0.3))
+        // Preserve a causal taper: pressure release narrows the tip without
+        // revising points already drawn. Ignore stationary lift samples.
+        let end = lifting ? 1 - sharpness * 0.45 : 1
+        let target = max(0.10, width * nibFactor * pressureFactor * start * end)
+        let diameter = previousDiameter.map { $0 + (target - $0) * 0.65 } ?? target
+        let stored = 2 + diameter / 2
+        points.append(PKStrokePoint(location: point, timeOffset: max(0, timestamp-began),
+            size: CGSize(width: stored, height: stored), opacity: 1, force: 1,
+            azimuth: 0, altitude: .pi / 2))
+        previousRaw = raw
+        previousTime = timestamp
+        filtered = point
+        previousDiameter = diameter
+    }
+
+    var stroke: PKStroke? {
+        guard !points.isEmpty else { return nil }
+        return PKStroke(ink: PKInk(.pen, color: preset.uiColor),
+            path: PKStrokePath(controlPoints: points, creationDate: creationDate))
     }
 }
 """)
