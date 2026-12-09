@@ -1,0 +1,20 @@
+name: Source integration compile check
+on:
+  push:
+    branches: [noteful-source-integration]
+    paths:
+      - 'noteful-presenter/integration/**'
+      - '.github/workflows/noteful-source-integration.yml'
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile iOS source adapter (no benchmarks)
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -c noteful-presenter/integration/NFSourceRenderCoordinator.m \
+            -o "$RUNNER_TEMP/NFSourceRenderCoordinator.o"
