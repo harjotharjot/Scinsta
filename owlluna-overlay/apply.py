@@ -308,3 +308,180 @@ edit("OwlLuna/Canvas/StrokeHold.swift", [
 ('        state = hold.isLoneFinger ? .failed : .began',
  '        state = .began')
 ])
+
+# Stable page-relative viewport: retain a padded canvas while the visible area
+# remains inside it. Only the outer scroll view owns finger pan and pinch.
+edit("OwlLuna/Canvas/PageStack.swift", [
+('    private var canvasWindow: ClosedRange<Int>?',
+ '    private var canvasWindow: ClosedRange<Int>?\n    private var updatingViewport = false\n    private var inkViewports: [UUID: (scale: CGFloat, frame: CGRect)] = [:]'),
+('''        guard isViewLoaded, lastBounds != .zero, !isBaking, let visible = visibleRange() else { return }
+        let count = pages.count
+        let window = layout.alone.map { $0...$0 } ?? max(0, visible.lowerBound - 1)...min(count - 1, visible.upperBound + 1)''',
+ '''        guard isViewLoaded, lastBounds != .zero, !isBaking, !updatingViewport, let visible = visibleRange() else { return }
+        updatingViewport = true
+        defer { updatingViewport = false }
+        let count = pages.count
+        let padding = effectiveScale / fitScale >= 3 ? 0 : 1
+        let window = layout.alone.map { $0...$0 } ?? max(0, visible.lowerBound - padding)...min(count - 1, visible.upperBound + padding)'''),
+('        guard let canvas = canvases.removeValue(forKey: id) else { return }',
+ '        inkViewports[id] = nil\n        guard let canvas = canvases.removeValue(forKey: id) else { return }'),
+('''        let width = min(full.width, (viewport.width / pixel).rounded(.up) * pixel)
+        let height = min(full.height, (viewport.height / pixel).rounded(.up) * pixel)
+        let x = min(max((viewport.minX / pixel).rounded(.down) * pixel, 0), full.width - width)
+        let y = min(max((viewport.minY / pixel).rounded(.down) * pixel, 0), full.height - height)
+        let target = CGRect(x: x, y: y, width: width, height: height)
+        let size = CGSize(width: slot.page.size.width * s, height: slot.page.size.height * s)
+        canvas.place(frame: target, content: size, offset: target.origin, scale: s, pinch: nil)''',
+ '''        guard s.isFinite, s > 0, full.width > 0, full.height > 0 else { return }
+        let size = CGSize(width: slot.page.size.width * s, height: slot.page.size.height * s)
+        // The outer scroll view moves paper, items and ink together. Keep the
+        // same page-space origin until the visible window approaches its edge.
+        let visible = viewport.intersection(full)
+        let pad: CGFloat = 96
+        let width = min(full.width, max(pixel, ((viewport.width + pad * 2) / pixel).rounded(.up) * pixel))
+        let height = min(full.height, max(pixel, ((viewport.height + pad * 2) / pixel).rounded(.up) * pixel))
+        let x = min(max(((viewport.midX - width / 2) / pixel).rounded(.down) * pixel, 0), full.width - width)
+        let y = min(max(((viewport.midY - height / 2) / pixel).rounded(.down) * pixel, 0), full.height - height)
+        let proposed = CGRect(x: x, y: y, width: width, height: height)
+        let target: CGRect
+        if let kept = inkViewports[slot.page.id], kept.scale == s,
+           full.contains(kept.frame), !visible.isNull, kept.frame.contains(visible),
+           kept.frame.width <= width + 192, kept.frame.height <= height + 192 {
+            target = kept.frame
+        } else {
+            target = proposed
+            inkViewports[slot.page.id] = (s, target)
+        }
+        canvas.place(frame: target, content: size, offset: target.origin, scale: s, pinch: nil)'''),
+('''            canvas.isScrollEnabled = false
+            canvas.bounces = false''',
+ '''            canvas.isScrollEnabled = false
+            canvas.panGestureRecognizer.isEnabled = false
+            canvas.pinchGestureRecognizer?.isEnabled = false
+            canvas.bounces = false'''),
+('''        let minX = -inset.left, minY = -inset.top
+        let maxX = max(minX, scrollView.contentSize.width + inset.right - scrollView.bounds.width)''',
+ '''        let minY = -inset.top
+        let (minX, maxX) = pageHorizontalLimits()'''),
+('''    private func clamped(_ offset: CGPoint) -> CGPoint {''',
+ '''    // Margins belong to the desk, not the panning bounds of the current sheet.
+    private func pageHorizontalLimits() -> (CGFloat, CGFloat) {
+        let inset = scrollView.contentInset
+        let lower = -inset.left
+        let upper = max(lower, scrollView.contentSize.width + inset.right - scrollView.bounds.width)
+        guard !isSolo, !isPresenting, !pages.isEmpty,
+              layout.frames.indices.contains(currentPage), effectiveScale > 0 else { return (lower, upper) }
+        let frame = layout.frames[currentPage], area = readableArea
+        let left = frame.minX * effectiveScale - area.minX
+        let right = frame.maxX * effectiveScale - area.maxX
+        if right <= left {
+            let middle = min(max((left + right) / 2, lower), upper)
+            return (middle, middle)
+        }
+        let minimum = min(max(left, lower), upper)
+        return (minimum, max(minimum, min(right, upper)))
+    }
+
+    private func settleHorizontalPageOffset() {
+        guard !isPinching, !scrollView.isZooming, !isBaking else { return }
+        let (left, right) = pageHorizontalLimits()
+        let offset = scrollView.contentOffset
+        let x = min(max(offset.x, left), right)
+        if abs(x - offset.x) > 0.5 {
+            scrollView.setContentOffset(CGPoint(x: x, y: offset.y), animated: !UIAccessibility.isReduceMotionEnabled)
+        }
+    }
+
+    private func clamped(_ offset: CGPoint) -> CGPoint {'''),
+('''        endPullLift = (layout.single == nil ? velocity.y : velocity.x) * 1000
+    }''',
+ '''        endPullLift = (layout.single == nil ? velocity.y : velocity.x) * 1000
+        if !isPinching, !scrollView.isZooming, !isSolo, !isPresenting {
+            let (left, right) = pageHorizontalLimits()
+            targetContentOffset.pointee.x = min(max(targetContentOffset.pointee.x, left), right)
+        }
+    }'''),
+('''        if let delta = swipedTurn() { turnPage(by: delta) }
+    }
+
+    func scrollViewWillBeginZooming''',
+ '''        if let delta = swipedTurn() { turnPage(by: delta); return }
+        if !decelerate { settleHorizontalPageOffset() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard scrollView === self.scrollView else { return }
+        settleHorizontalPageOffset()
+    }
+
+    func scrollViewWillBeginZooming'''),
+('''        isPinching = false
+        let before = effectiveScale''',
+ '''        isPinching = false
+        // A gesture that hits the zoom limit without changing scale must not
+        // rebuild every live PencilKit canvas again.
+        if abs(scrollView.zoomScale - 1) < 0.0001 {
+            updateWindow()
+            return
+        }
+        let before = effectiveScale''')
+])
+
+edit("OwlLuna/Canvas/PageStackViews.swift", [
+('''        gestureRecognizer !== panGestureRecognizer && super.gestureRecognizerShouldBegin(gestureRecognizer)''',
+ '''        gestureRecognizer !== panGestureRecognizer && gestureRecognizer !== pinchGestureRecognizer
+            && super.gestureRecognizerShouldBegin(gestureRecognizer)'''),
+('''            if canvas.frame != frame { canvas.frame = frame }
+            if canvas.contentSize != content { canvas.contentSize = content }
+            if canvas.contentOffset != offset { canvas.contentOffset = offset }''',
+ '''            // Do not let PencilKit re-enable its private scrolling after a tool
+            // change. A canvas's offset always equals its page-relative origin.
+            canvas.isScrollEnabled = false
+            if canvas.panGestureRecognizer.isEnabled { canvas.panGestureRecognizer.isEnabled = false }
+            if canvas.pinchGestureRecognizer?.isEnabled == true { canvas.pinchGestureRecognizer?.isEnabled = false }
+            UIView.performWithoutAnimation {
+                let resized = canvas.frame.size != frame.size || canvas.contentSize != content
+                if canvas.frame != frame { canvas.frame = frame }
+                if canvas.contentSize != content { canvas.contentSize = content }
+                if resized { canvas.layoutIfNeeded() }
+                if canvas.contentOffset != offset { canvas.setContentOffset(offset, animated: false) }
+            }''')
+])
+
+# Select an entire stroke when any sampled segment intersects the lasso.
+edit("OwlLuna/Canvas/InkLasso.swift", [
+('    /// The strokes with most of themselves inside the outline. `polygon` is in the page\'s own points.',
+ '    /// Strokes whose paths intersect the outline or enter its interior.'),
+('''            var total = 0, inside = 0
+            for sample in stroke.path.interpolatedPoints(by: .distance(8)) {
+                total += 1
+                if contains(polygon, sample.location.applying(stroke.transform)) { inside += 1 }
+            }
+            return total > 0 && Double(inside) >= 0.6 * Double(total) ? index : nil''',
+ '''            var previous: CGPoint?
+            func crosses(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> Bool {
+                func side(_ p: CGPoint, _ q: CGPoint, _ r: CGPoint) -> CGFloat {
+                    (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+                }
+                guard max(a.x, b.x) >= min(c.x, d.x), max(c.x, d.x) >= min(a.x, b.x),
+                      max(a.y, b.y) >= min(c.y, d.y), max(c.y, d.y) >= min(a.y, b.y) else { return false }
+                let abC = side(a, b, c), abD = side(a, b, d), cdA = side(c, d, a), cdB = side(c, d, b)
+                return abC * abD <= 0 && cdA * cdB <= 0
+            }
+            for sample in stroke.path.interpolatedPoints(by: .distance(2)) {
+                let point = sample.location.applying(stroke.transform)
+                if contains(polygon, point) { return index }
+                if let previous {
+                    for i in polygon.indices where crosses(previous, point, polygon[i], polygon[(i + 1) % polygon.count]) {
+                        return index
+                    }
+                }
+                previous = point
+            }
+            return nil''')
+])
+
+edit("OwlLunaTests/InkLassoTests.swift", [
+('XCTAssertEqual(InkLasso.strokes(in: drawing, inside: half), [], "a stroke only partly inside is left out")',
+ 'XCTAssertEqual(InkLasso.strokes(in: drawing, inside: half), [0, 1], "partially enclosed strokes are selected")')
+])
