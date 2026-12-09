@@ -19,7 +19,7 @@ static unsigned difference(const uint8_t *a,const uint8_t *b) {
     return worst;
 }
 
-NFNativeTileComparison NFCompareNativeTilePixels(CGImageRef image,NSData *pixels,size_t bytesPerRow) {
+static NFNativeTileComparison comparePixels(CGImageRef image,NSData *pixels,size_t bytesPerRow,BOOL full) {
     NFNativeTileComparison result={0};
     if (!image) return result;
     const size_t w=CGImageGetWidth(image), h=CGImageGetHeight(image);
@@ -33,13 +33,14 @@ NFNativeTileComparison NFCompareNativeTilePixels(CGImageRef image,NSData *pixels
         CGContextFlush(ref);
         const uint8_t *a=reference.bytes, *b=pixels.bytes;
         const size_t stride=w*4;
-        for (size_t y=2;y<h-2;y++) {
-            for (size_t x=2;x<w-2;x++) {
+        const size_t inset=full?0:2;
+        for (size_t y=inset;y<h-inset;y++) {
+            for (size_t x=inset;x<w-inset;x++) {
                 const uint8_t *p=a+y*stride+x*4, *q=b+y*bytesPerRow+x*4;
                 result.pixels++;
                 unsigned delta=difference(p,q);
-                BOOL edge=difference(p,p-4)>6 || difference(p,p+4)>6 ||
-                          difference(p,p-stride)>6 || difference(p,p+stride)>6;
+                BOOL edge=(x>0&&difference(p,p-4)>6) || (x+1<w&&difference(p,p+4)>6) ||
+                          (y>0&&difference(p,p-stride)>6) || (y+1<h&&difference(p,p+stride)>6);
                 result.textured+=edge;
                 result.different+=delta>8;
                 result.interior+=delta>24 && !edge;
@@ -48,6 +49,14 @@ NFNativeTileComparison NFCompareNativeTilePixels(CGImageRef image,NSData *pixels
     }
     if (ref) CGContextRelease(ref);
     return result;
+}
+
+NFNativeTileComparison NFCompareNativeTilePixels(CGImageRef image,NSData *pixels,size_t bytesPerRow) {
+    return comparePixels(image,pixels,bytesPerRow,NO);
+}
+
+NFNativeTileComparison NFCompareNativeTilePixelsFull(CGImageRef image,NSData *pixels,size_t bytesPerRow) {
+    return comparePixels(image,pixels,bytesPerRow,YES);
 }
 
 NFNativeTileComparison NFCompareNativeTile(NFNativeDisplayList *recording,
