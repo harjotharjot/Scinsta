@@ -62,6 +62,19 @@ jobs:
           else
             exit "$status"
           fi
+      - name: Compare the Quartz Metal context with bitmap composition
+        run: |
+          xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
+            -framework Foundation -framework CoreGraphics -framework Metal -framework QuartzCore \
+            noteful-presenter/tests/QuartzMetalContextTest.m -o /tmp/nf-quartz-metal-context
+          status=0
+          /tmp/nf-quartz-metal-context > out/quartz-metal-context.txt 2>&1 || status=$?
+          cat out/quartz-metal-context.txt
+          if [[ $status == 77 ]]; then
+            echo 'Hosted system could not create the Quartz Metal context' | tee -a out/quartz-metal-context.txt
+          else
+            exit "$status"
+          fi
       - name: Compile the recording for iOS ARM64
         run: |
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
