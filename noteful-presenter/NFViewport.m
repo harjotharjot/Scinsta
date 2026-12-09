@@ -48,7 +48,7 @@ static uint64_t jobNumber;
 static double renderLatency=.035;
 // Main-thread instrumentation; bounded memory, no I/O in the rendering loop.
 typedef struct { double t,a,b,c,d; uint64_t layer; uint32_t frame; uint16_t event; } NFEvent;
-enum { NF_CAP=100000, NF_EVENT_COUNT=97 };
+enum { NF_CAP=100000, NF_EVENT_COUNT=99 };
 static NFEvent events[NF_CAP];
 static NSUInteger nEvents, dropped;
 static uint32_t diagFrame;
@@ -76,7 +76,8 @@ static NSString *const eventNames[] = {
  @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera",@"drawable_committed",@"drawable_discarded",@"drawable_partial",@"drawable_gpu_completed",@"drawable_behind_native",@"drawable_acquired",
  @"independent_native_source",@"independent_native_pixels",@"native_producer_armed",@"native_producer_pixels",
  @"native_producer_gpu_pixels",@"native_producer_gpu_pixels_on_top",
- @"whole_page_reference",@"whole_page_verdict",@"revision_components",@"handoff_state",@"input_state"
+ @"whole_page_reference",@"whole_page_verdict",@"revision_components",@"handoff_state",@"input_state",
+ @"edit_transition",@"edit_recovery_presented"
 };
 _Static_assert(sizeof(eventNames)/sizeof(eventNames[0])==NF_EVENT_COUNT,"Viewport event table size");
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
@@ -366,6 +367,7 @@ static void cancelMailbox(uint64_t number){
 @property(nonatomic) uintptr_t replayPage;
 #if NF_ENABLE_INDEPENDENT_HANDOFF
 @property(nonatomic) BOOL completePageVerified;
+@property(nonatomic) CFTimeInterval lastEditEnd;
 #endif
 #endif
 @end
@@ -659,6 +661,10 @@ static void invalidateReplayForWindow(UIWindow *window) {
 static void replaySendEvent(UIWindow *window,SEL selector,UIEvent *event) {
   if ([window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
     BOOL edited=event.type==UIEventTypePresses;
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+    BOOL editEnded=edited;
+    BOOL previousPencil=pencilDown, previousSingle=singleTouch;
+#endif
     if (event.type==UIEventTypeTouches) {
       BOOL directSample=NO,pencilSample=NO,pencilActive=NO;
       NSUInteger fingers=0;
@@ -686,6 +692,18 @@ static void replaySendEvent(UIWindow *window,SEL selector,UIEvent *event) {
         }
       }
     }
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+    editEnded|=(previousPencil&&!pencilDown)||(previousSingle&&!singleTouch&&!pinchTouch);
+    if (previousPencil!=pencilDown||previousSingle!=singleTouch||editEnded) {
+      ev(97,window.layer,pencilDown,singleTouch,pinchTouch,editEnded);
+    }
+    if (editEnded) {
+      CFTimeInterval ended=CACurrentMediaTime();
+      for (NFViewportState *state in states.objectEnumerator) {
+        if (state.window==window) state.lastEditEnd=ended;
+      }
+    }
+#endif
     if (edited) {
       editUntil=CACurrentMediaTime()+.20;
       invalidateReplayForWindow(window);
@@ -868,7 +886,7 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           [samples addObject:[[NFSourcePageSample alloc] initWithImage:image viewport:grid.rect]];
         }
         NFSourceFidelityReport report={0};
-        BOOL matched=scene&&samples.count==grids.count&&NFSourceComparePage(scene,device,samples,&report);
+        BOOL matched=scene&&samples.count==grids.count&&NFSourceCompareWholePage(scene,device,samples,&report);
         NFNativeTileComparison result=report.totals;
 #else
         NFNativeTileComparison result=compareIndependentTiles(paints,paper,grids,bounds);
@@ -884,13 +902,22 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           ev(93,live,matched,report.comparedSamples,report.rejectedSamples,report.texturedSamples);
           if (!matched||inputBlocksReplay()) return;
           state.completePageVerified=YES;
+          __weak NFViewportState *weakState=state;
           state.presenter=[[NFDrawablePresenter alloc] initWithIndependentPage:scene device:device
               report:^(NFDrawableResult value,uint64_t frame,CFTimeInterval request,CFTimeInterval presented,double detail) {
                 if (!capturing||request<epoch) return;
                 unsigned event=value>=NFDrawableCommitted?
                     80+(unsigned)(value-NFDrawableCommitted):70+(unsigned)value;
                 ev(event,weakLayer,frame,request,presented,detail);
-                if (value==NFDrawablePresented&&presented>0) successes++;
+                if (value==NFDrawablePresented&&presented>0) {
+                  successes++;
+                  NFViewportState *current=weakState;
+                  if (current&&current.replaySerial==serial&&current.lastEditEnd>0&&
+                      request>=current.lastEditEnd&&presented>=current.lastEditEnd) {
+                    ev(98,weakLayer,(presented-current.lastEditEnd)*1000,frame,serial,detail);
+                    current.lastEditEnd=0;
+                  }
+                }
                 if (value==NFDrawableUnavailable||value==NFDrawableSuperseded) failures++;
               }];
 #endif
