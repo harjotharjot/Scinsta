@@ -138,3 +138,35 @@ BOOL NFSourceRegionsCoverRect(NSArray<NSValue *> *regions, CGRect target) {
     }
     return clipped.count>0;
 }
+
+BOOL NFSourceCompareWholePage(NFIndependentPage *page, id<MTLDevice> device,
+    NSArray<NFSourcePageSample *> *samples, NFSourceFidelityReport *report) {
+    NFSourceFidelityReport failure={0};
+    failure.expectedSamples=samples.count;
+    if (!page || !device || !samples.count || samples.count>64) {
+        if (report) *report=failure;
+        return NO;
+    }
+    NSMutableArray<NSValue *> *regions=[NSMutableArray arrayWithCapacity:samples.count];
+    for (NFSourcePageSample *sample in samples) {
+        if (!sample.image || !NFSourceValidRect(sample.viewport)) {
+            if (report) *report=failure;
+            return NO;
+        }
+        [regions addObject:[NSValue valueWithCGRect:sample.viewport]];
+    }
+    if (!NFSourceRegionsCoverRect(regions,page.bounds)) {
+        if (report) *report=failure;
+        return NO;
+    }
+    NFSourceFidelityReport result={0};
+    BOOL match=NFSourceComparePage(page,device,samples,&result);
+    // A genuinely blank page is legitimate if the complete reference
+    // agrees everywhere to within the ordinary comparison tolerance.
+    BOOL blankMatch=result.expectedSamples>0 &&
+        result.comparedSamples==result.expectedSamples &&
+        result.rejectedSamples==0 && result.totals.pixels>0 &&
+        result.texturedSamples==0 && result.totals.different==0;
+    if (report) *report=result;
+    return match||blankMatch;
+}
