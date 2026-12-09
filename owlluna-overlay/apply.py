@@ -1205,3 +1205,338 @@ final class FountainStrokeBuilder {
 """)
 
 # Retry the same build; no source behavior changes.
+
+# Two-finger double-tap undo (not a single two-finger tap).
+edit("OwlLuna/Canvas/PencilGestures.swift", [
+('    var taps: Int { self == .doubleTap ? 2 : 1 }',
+ '    var taps: Int { self == .doubleTap || self == .twoFingers ? 2 : 1 }'),
+('    func action(_ defaults: UserDefaults = .standard) -> GestureAction { .setting(key, default: initial, defaults: defaults) }',
+ '    func action(_ defaults: UserDefaults = .standard) -> GestureAction { self == .twoFingers ? .undo : .setting(key, default: initial, defaults: defaults) }')
+])
+edit("OwlLuna/Settings/OwlLunaSettingsView.swift", [
+('''            SettingsChoiceRow(title: "Two-Finger Tap", value: twoFingerTap.fingerName, selection: $twoFingerTap) {
+                ForEach(GestureAction.fingerChoices) { Text($0.fingerName).tag($0) }
+            }
+            .accessibilityIdentifier("settings.fingers.twoFingerTap")''',
+ '''            HStack {
+                Text("Two-Finger Double-Tap")
+                Spacer()
+                Text("Undo").foregroundStyle(Color.textSecondary)
+            }
+            .settingsRow()
+            .accessibilityIdentifier("settings.fingers.twoFingerTap")''')
+])
+
+# The custom input path also makes constant-width round markers. Store a
+# marker as a PKStroke so undo, erase, lasso, and persistence keep working.
+edit("OwlLuna/Canvas/PageStack.swift", [
+('''        toolbox.pen?.usesCustomFountain == true && !slot.page.isBoard && !slot.page.hasItems &&''',
+ '''        (toolbox.pen?.usesCustomFountain == true || toolbox.pen?.inkType == .marker) &&
+        !slot.page.isBoard && !slot.page.hasItems &&'''),
+('''                  let pen = toolbox.pen, pen.usesCustomFountain else { return }''',
+ '''                  let pen = toolbox.pen, pen.usesCustomFountain || pen.inkType == .marker else { return }'''),
+('''            slot.sharpSurface?.setCustomPreview(builder.stroke)
+            if liveOutput, let stroke = builder.stroke, let canvas = slot.canvas {
+                let drawing = PKDrawing(strokes: canvas.ink.strokes + [stroke])
+                ExternalDisplay.shared.showLive(slot.page, ink: drawing, assets: document.package.assetsDirectory,
+                    links: linkTitles, lifted: session.liftedTapes, by: self)
+            }''',
+ '''            slot.sharpSurface?.setCustomPreview(builder.stroke)
+            if liveOutput, let stroke = builder.stroke {
+                ExternalDisplay.shared.previewStroke(stroke, by: self)
+            }'''),
+])
+edit("OwlLuna/Canvas/PageStackViews.swift", [
+('''    private var previousDiameter: CGFloat?''',
+ '''    private var previousDiameter: CGFloat?
+    private var markerPoints: [PKStrokePoint] = []
+    private var markerLastMove: TimeInterval = 0
+    private var markerStraight = false
+    private var markerLast: CGPoint?
+    private var markerLastTime: TimeInterval?'''),
+('''        guard raw.x.isFinite, raw.y.isFinite, timestamp.isFinite else { return }
+        if let previousTime''',
+ '''        guard raw.x.isFinite, raw.y.isFinite, timestamp.isFinite else { return }
+        if preset.inkType == .marker {
+            let diameter = max(0.25, CGFloat(preset.width))
+            let distance = markerLast.map { hypot(raw.x-$0.x, raw.y-$0.y) } ?? .infinity
+            if let lastTime = markerLastTime, timestamp <= lastTime { return }
+            markerLastTime = timestamp
+            if distance > 0.1 {
+                markerLastMove = timestamp
+                markerLast = raw
+                markerPoints.append(PKStrokePoint(location: raw, timeOffset: max(0, timestamp-began),
+                    size: CGSize(width: diameter, height: diameter), opacity: 1, force: 1,
+                    azimuth: 0, altitude: .pi/2))
+            } else if lifting, timestamp-markerLastMove >= 0.35, markerPoints.count >= 2 {
+                markerStraight = true
+            }
+            return
+        }
+        if let previousTime'''),
+('''        guard !points.isEmpty else { return nil }
+        return PKStroke(ink: PKInk(.pen, color: preset.uiColor),''',
+ '''        if preset.inkType == .marker {
+            guard let first = markerPoints.first, let last = markerPoints.last else { return nil }
+            let control = markerStraight && markerPoints.count > 1 ? [first, last] : markerPoints
+            // The constant randomSeed distinguishes our circular marker from legacy chisel ink.
+            return PKStroke(ink: PKInk(.marker, color: preset.uiColor), path: PKStrokePath(controlPoints: control, creationDate: creationDate),
+                transform: .identity, mask: nil, randomSeed: 0x4F574C4D)
+        }
+        guard !points.isEmpty else { return nil }
+        return PKStroke(ink: PKInk(.pen, color: preset.uiColor),'''),
+('''        customPreview = stroke
+        positionCustomPreview()''',
+ '''        let wasMarker = customPreview?.ink.inkType == .marker
+        customPreview = stroke
+        if wasMarker || stroke?.ink.inkType == .marker {
+            // Markers must be rendered together with all other markers. An
+            // independent translucent preview would darken existing marks.
+            renderedRevision = -1
+            customLayer.path = nil
+            redrawLastViewport()
+        } else {
+            positionCustomPreview()
+        }'''),
+('''    private func positionCustomPreview() {
+        guard let stroke = customPreview, !lastRect.isNull else {''',
+ '''    private func positionCustomPreview() {
+        guard let stroke = customPreview, stroke.ink.inkType != .marker, !lastRect.isNull else {''')
+])
+
+# Force even-colour blending. Draw round marker strokes as a swept disk, not
+# as the Apple Pencil's rotating chisel; preserve legacy ink outlines.
+edit("OwlLuna/Canvas/EvenHighlights.swift", [
+('    static var isOn: Bool { UserDefaults.standard.bool(forKey: SettingsKey.evenHighlights) }',
+ '    static var isOn: Bool { true }'),
+('''        return strength(alpha: alpha, breadth: breadth(of: stroke))''',
+ '''        if stroke.randomSeed == 0x4F574C4D { return min(max(alpha * 0.35, 0), 1) }
+        return strength(alpha: alpha, breadth: breadth(of: stroke))'''),
+('''            let strength = strength(alpha: alpha, breadth: found.breadth)''',
+ '''            let strength = stroke.randomSeed == 0x4F574C4D ? min(max(alpha * 0.35, 0), 1) : strength(alpha: alpha, breadth: found.breadth)'''),
+('''        let placed = placement.placed, scale = placement.scale, turn = placement.turn, single = stroke.path.count == 1''',
+ '''        if stroke.randomSeed == 0x4F574C4D {
+            let points = Array(stroke.path)
+            guard let first = points.first else { return nil }
+            let diameter = max(first.size.width, 0.25)
+            let centerline = CGMutablePath()
+            centerline.move(to: first.location)
+            for point in points.dropFirst() { centerline.addLine(to: point.location) }
+            let swept: CGPath
+            if points.count == 1 || points.allSatisfy({ $0.location == first.location }) {
+                swept = CGPath(ellipseIn: CGRect(x: first.location.x-diameter/2, y: first.location.y-diameter/2,
+                    width: diameter, height: diameter), transform: nil)
+            } else {
+                swept = centerline.copy(strokingWithWidth: diameter, lineCap: .round, lineJoin: .round, miterLimit: 1)
+            }
+            let clipped = stroke.mask.map { swept.intersection($0.cgPath) } ?? swept
+            var transform = placement.whole
+            return clipped.copy(using: &transform)
+        }
+        let placed = placement.placed, scale = placement.scale, turn = placement.turn, single = stroke.path.count == 1'''),
+('''        for layer in layers(of: marks) {
+            ctx.saveGState()
+            ctx.setAlpha(layer.opacity)
+            ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+            ctx.setBlendMode(.normal)
+            ctx.setAlpha(1)
+            var index = 0
+            while index < layer.marks.count {
+                let color = marks[layer.marks[index]].color
+                ctx.setFillColor(color)
+                while index < layer.marks.count, marks[layer.marks[index]].color == color {
+                    ctx.addPath(marks[layer.marks[index]].outline)
+                    index += 1
+                }
+                ctx.fillPath(using: .winding)
+            }
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        }''',
+ '''        // Build one highlight plane. Each mark replaces the previous mark in
+        // the plane instead of accumulating alpha. Composite the plane once.
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        ctx.setBlendMode(.copy)
+        for mark in marks {
+            ctx.setAlpha(mark.opacity)
+            ctx.setFillColor(mark.color)
+            ctx.addPath(mark.outline)
+            ctx.fillPath(using: .winding)
+        }
+        ctx.setAlpha(1)
+        ctx.endTransparencyLayer()''')
+])
+edit("OwlLuna/Editor/PenOptions.swift", [
+('            if ink == .marker { evenColour }',
+ '            if ink == .marker { Text("Round tip · constant width · non-additive opacity").font(.footnote).foregroundStyle(Color.textSecondary) }')
+])
+
+# Render work is coalesced on a single serial worker per page. The previous
+# image keeps its original page-relative geometry until a new frame completes.
+# No background task may overwrite a more recent committed image.
+edit("OwlLuna/Canvas/PageStackViews.swift", [
+('''    private var lastEven = false
+    private var previewPoints''',
+ '''    private var lastEven = false
+    private var pendingFrame: SharpFrameRequest?
+    private var activeRender = false
+    private var requestID = 0
+    private var committedID = -1
+    private var lastRequest: SharpFrameRequest?
+    private var previewPoints'''),
+('''    func place(viewport: CGRect, bakedScale: CGFloat, outerScale: CGFloat, deviceScale: CGFloat,
+               assets: URL, night: Bool) {''',
+ '''    private struct SharpFrameRequest: @unchecked Sendable {
+        var id: Int
+        var page: NotebookPage
+        var ink: PKDrawing
+        var viewport: CGRect
+        var pageRect: CGRect
+        var bakedScale: CGFloat
+        var outerScale: CGFloat
+        var deviceScale: CGFloat
+        var density: CGFloat
+        var assets: URL
+        var night: Bool
+        var even: Bool
+        var revision: Int
+    }
+
+    private func redrawLastViewport() {
+        guard let r = lastRequest else { return }
+        place(viewport: r.viewport, bakedScale: r.bakedScale, outerScale: r.outerScale,
+              deviceScale: r.deviceScale, assets: r.assets, night: r.night)
+    }
+
+    func place(viewport: CGRect, bakedScale: CGFloat, outerScale: CGFloat, deviceScale: CGFloat,
+               assets: URL, night: Bool) {'''),
+('''        if pageRect == lastRect && screenDensity == lastDensity && inkRevision == renderedRevision &&
+           night == lastNight && even == lastEven && frame == viewport { return }
+        let format = UIGraphicsImageRendererFormat(scale: screenDensity, opaque: true)
+        let renderer = UIGraphicsImageRenderer(size: pageRect.size, format: format)
+        let image = renderer.image { context in
+            let ctx = context.cgContext
+            ctx.translateBy(x: -pageRect.minX, y: -pageRect.minY)
+            PageRenderer.drawBackground(page, assets: assets, in: ctx, size: page.size, items: false, night: night)
+            ctx.saveGState()
+            ctx.translateBy(x: pageRect.minX, y: pageRect.minY)
+            let style = InkVectors.Style(appearance: page.inkAppearance(night: night),
+                                         multipliesHighlighter: !page.isDark(night: night),
+                                         pictureScale: screenDensity, evenHighlights: even)
+            InkVectors.draw(ink, from: pageRect, in: ctx, size: pageRect.size, style: style)
+            ctx.restoreGState()
+        }
+        guard let cgImage = image.cgImage else { return }
+        lastRect = pageRect
+        lastDensity = screenDensity
+        lastNight = night
+        lastEven = even
+        renderedRevision = inkRevision
+        scale = bakedScale
+        customAppearance = page.inkAppearance(night: night)
+        CATransaction.withoutActions {
+            frame = viewport
+            layer.contentsScale = outerScale * deviceScale
+            layer.contents = cgImage
+            positionPreview()
+            positionCustomPreview()
+        }''',
+ '''        let marker = customPreview?.ink.inkType == .marker ? customPreview : nil
+        if marker == nil, let last = lastRequest, last.pageRect == pageRect,
+           last.density == screenDensity, last.revision == inkRevision,
+           last.night == night, last.even == even, renderedRevision != -1 { return }
+
+        requestID &+= 1
+        // Give the frame modest extra coverage, bounded by the actual page.
+        let padded = pageRect.insetBy(dx: -pageRect.width*0.12, dy: -pageRect.height*0.12)
+            .intersection(CGRect(origin: .zero, size: page.size))
+        guard !padded.isEmpty else { return }
+        let drawing = marker.map { PKDrawing(strokes: ink.strokes + [$0]) } ?? ink
+        let r = SharpFrameRequest(id: requestID, page: page, ink: drawing, viewport: viewport,
+            pageRect: pageRect, bakedScale: bakedScale, outerScale: outerScale,
+            deviceScale: deviceScale, density: screenDensity, assets: assets, night: night, even: even, revision: inkRevision)
+        lastRequest = r
+        var work = r
+        work.pageRect = padded
+        work.viewport = CGRect(x: padded.minX*bakedScale, y: padded.minY*bakedScale,
+                               width: padded.width*bakedScale, height: padded.height*bakedScale)
+        pendingFrame = work
+        // Keep previous pixels on the page at their own coordinate origin,
+        // including when the outer scroll view bakes a new scale.
+        if !lastRect.isNull, scale != bakedScale {
+            scale = bakedScale
+            CATransaction.withoutActions {
+                frame = CGRect(x: lastRect.minX*scale, y: lastRect.minY*scale,
+                               width: lastRect.width*scale, height: lastRect.height*scale)
+                positionPreview()
+                positionCustomPreview()
+            }
+        }
+        // The initial frame is synchronous to avoid a blank page.
+        if layer.contents == nil {
+            pendingFrame = nil
+            if let image = Self.render(work) { accept(image, request: work) }
+            return
+        }
+        startRender()
+    }
+
+    private final class RenderedFrame: @unchecked Sendable {
+        let image: CGImage
+        init(_ image: CGImage) { self.image = image }
+    }
+
+    private nonisolated static func render(_ r: SharpFrameRequest) -> RenderedFrame? {
+        let format = UIGraphicsImageRendererFormat(scale: r.density, opaque: true)
+        let renderer = UIGraphicsImageRenderer(size: r.pageRect.size, format: format)
+        let image = renderer.image { context in
+            let ctx = context.cgContext
+            ctx.translateBy(x: -r.pageRect.minX, y: -r.pageRect.minY)
+            PageRenderer.drawBackground(r.page, assets: r.assets, in: ctx, size: r.page.size, items: false, night: r.night)
+            ctx.saveGState()
+            ctx.translateBy(x: r.pageRect.minX, y: r.pageRect.minY)
+            let style = InkVectors.Style(appearance: r.page.inkAppearance(night: r.night),
+                multipliesHighlighter: !r.page.isDark(night: r.night), pictureScale: r.density, evenHighlights: r.even)
+            InkVectors.draw(r.ink, from: r.pageRect, in: ctx, size: r.pageRect.size, style: style)
+            ctx.restoreGState()
+        }
+        return image.cgImage.map(RenderedFrame.init)
+    }
+
+    private func startRender() {
+        guard !activeRender, let r = pendingFrame else { return }
+        activeRender = true
+        pendingFrame = nil
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { Self.render(r) }.value
+            guard let self else { return }
+            activeRender = false
+            if let result { accept(result, request: r) }
+            startRender()
+        }
+    }
+
+    private func accept(_ result: RenderedFrame, request r: SharpFrameRequest) {
+        guard r.id > committedID, pageID == r.page.id else { return }
+        // Never flash an obsolete ink revision back after an erase or undo.
+        guard r.revision == inkRevision else { return }
+        committedID = r.id
+        lastRect = r.pageRect
+        lastDensity = r.density
+        lastNight = r.night
+        lastEven = r.even
+        renderedRevision = r.revision
+        scale = lastRequest?.bakedScale ?? r.bakedScale
+        customAppearance = r.page.inkAppearance(night: r.night)
+        CATransaction.withoutActions {
+            frame = CGRect(x: lastRect.minX*scale, y: lastRect.minY*scale,
+                width: lastRect.width*scale, height: lastRect.height*scale)
+            layer.contentsScale = r.density / max(scale, 0.01)
+            layer.contents = result.image
+            positionPreview()
+            positionCustomPreview()
+        }''')
+])
+
+# Do not expose a misleading Even Colour off switch in marker options. A
+# settings value from older builds is ignored by the renderer.

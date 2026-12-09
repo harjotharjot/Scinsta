@@ -132,6 +132,11 @@ final class ExternalDisplay {
         stage?.wetInk(points, color: color, width: width)
     }
 
+    func previewStroke(_ stroke: PKStroke, by presenter: AnyObject) {
+        guard presenter === self.presenter else { return }
+        stage?.previewStroke(stroke)
+    }
+
     func setViewport(_ viewport: CGRect, by presenter: AnyObject) {
         guard presenter === self.presenter else { return }
         stage?.viewport = viewport
@@ -212,6 +217,9 @@ final class PresentationStageController: UIViewController {
     private var wetPoints: [CGPoint] = []
     private var wetWidth: CGFloat = 0
     private let wetClip = CAShapeLayer()
+    private let vectorWet = CAShapeLayer()
+    private var draftStroke: PKStroke?
+    private var draftDirty = false
     private var live = false
     private var liveLink: CADisplayLink?
     private let trail = LaserTrailView()
@@ -235,6 +243,9 @@ final class PresentationStageController: UIViewController {
         wetLayer.lineJoin = .round
         wetLayer.mask = wetClip
         view.layer.addSublayer(wetLayer)
+        vectorWet.fillRule = .nonZero
+        vectorWet.mask = CAShapeLayer()
+        view.layer.addSublayer(vectorWet)
         trail.frame = view.bounds
         trail.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(trail)
@@ -267,6 +278,9 @@ final class PresentationStageController: UIViewController {
         liveView.isHidden = false
         wetPoints.removeAll(keepingCapacity: true)
         wetLayer.path = nil
+        draftStroke = nil
+        vectorWet.path = nil
+        liveView.draftMarker = nil
         liveView.content = .init(page: page, ink: ink, assets: assets, links: links, lifted: lifted)
         if liveLink == nil {
             let link = CADisplayLink(target: self, selector: #selector(presentFrame))
@@ -277,7 +291,51 @@ final class PresentationStageController: UIViewController {
         place()
     }
 
-    @objc private func presentFrame() { liveView.presentIfDirty() }
+    @objc private func presentFrame() {
+        liveView.presentIfDirty()
+        positionVectorWet()
+    }
+
+    func previewStroke(_ stroke: PKStroke) {
+        draftStroke = stroke
+        draftDirty = true
+        if stroke.ink.inkType == .marker {
+            liveView.draftMarker = stroke
+            vectorWet.path = nil
+        }
+    }
+
+    private func positionVectorWet() {
+        guard draftDirty, live, let stroke = draftStroke, stroke.ink.inkType != .marker,
+              pageSize.width > 0 else { return }
+        draftDirty = false
+        let f = liveView.pageFrame.offsetBy(dx: liveView.frame.minX, dy: liveView.frame.minY)
+        let factor = f.width / pageSize.width
+        let t = CGAffineTransform(scaleX: factor, y: factor).concatenating(CGAffineTransform(translationX: f.minX, y: f.minY))
+        let p = InkVectors.placement(of: stroke, toPage: t, appearance: .light)
+        let pieces = InkVectors.round(InkVectors.samples(of: stroke, at: p), tolerance: p.tolerance, dot: stroke.path.count == 1)
+        let path = CGMutablePath()
+        for piece in pieces {
+            switch piece {
+            case .dot(let center, let radius):
+                path.addEllipse(in: CGRect(x: center.x-radius, y: center.y-radius, width: 2*radius, height: 2*radius))
+            case .line(let points, let width):
+                let line = CGMutablePath()
+                line.addLines(between: points)
+                path.addPath(line.copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 1))
+            case .outline: break
+            }
+        }
+        CATransaction.withoutActions {
+            vectorWet.frame = view.bounds
+            if let mask = vectorWet.mask as? CAShapeLayer {
+                mask.frame = vectorWet.bounds
+                mask.path = CGPath(rect: liveView.frame, transform: nil)
+            }
+            vectorWet.fillColor = p.color.cgColor
+            vectorWet.path = path
+        }
+    }
 
     func stopLive() {
         liveLink?.invalidate()
@@ -316,6 +374,7 @@ final class PresentationStageController: UIViewController {
         if live {
             liveView.frame = stage
             liveView.viewport = viewport
+            draftDirty = true
             wetLayer.masksToBounds = true
             positionWet()
         } else {
@@ -348,6 +407,7 @@ private final class LivePageSurface: UIView {
     }
     private var dirty = true
     var content: Content? { didSet { dirty = true } }
+    var draftMarker: PKStroke? { didSet { dirty = true } }
     func presentIfDirty() { if dirty { dirty = false; setNeedsDisplay() } }
     var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
         didSet { if oldValue != viewport { dirty = true } }
@@ -388,7 +448,8 @@ private final class LivePageSurface: UIView {
         let inkRect = CGRect(x: ir.minX + (visible.minX-frame.minX)*ir.width/frame.width,
                              y: ir.minY + (visible.minY-frame.minY)*ir.height/frame.height,
                              width: visible.width*ir.width/frame.width, height: visible.height*ir.height/frame.height)
-        let ink = PKDrawing(strokes: content.ink.strokes.filter { $0.renderBounds.intersects(inkRect.insetBy(dx: -4, dy: -4)) })
+        let strokes = content.ink.strokes + (draftMarker.map { [$0] } ?? [])
+        let ink = PKDrawing(strokes: strokes.filter { $0.renderBounds.intersects(inkRect.insetBy(dx: -4, dy: -4)) })
         let style = InkVectors.Style(appearance: page.inkAppearance(night: false), multipliesHighlighter: !page.isDark(night: false),
                                      pictureScale: max(1, factor * contentScaleFactor), evenHighlights: EvenHighlights.isOn)
         ctx.saveGState()
