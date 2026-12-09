@@ -50,6 +50,26 @@ jobs:
             -DNF_ENABLE_INDEPENDENT_COMPARE=1 -DNF_ENABLE_INDEPENDENT_LAYER=1 \
             -DNF_ENABLE_INDEPENDENT_HANDOFF=1 \
             -c noteful-presenter/NFViewport.m -o "$RUNNER_TEMP/NFViewportHandoff.o"
+      - name: Link live editor renderer for the existing authorized host
+        run: |
+          set -euo pipefail
+          root=noteful-presenter
+          obj="$RUNNER_TEMP/nf-integration-objects"
+          flags=(-arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations)
+          for file in "$root/NFNativeTileCapture.m" "$root/NFNativeTileProgram.m" "$root/vector/model/NFNativeStrokeModel.m"; do
+            xcrun --sdk iphoneos clang "${flags[@]}" -c "$file" -o "$obj/$(basename "$file" .m).o"
+          done
+          xcrun --sdk iphoneos clang++ -std=c++17 "${flags[@]}" \
+            -c "$root/vector/model/NFNativeInkInput.mm" -o "$obj/NFNativeInkInput.o"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -dynamiclib -install_name @rpath/NFViewport.dylib \
+            -framework Foundation -framework UIKit -framework CoreGraphics \
+            -framework CoreText -framework Metal -framework MetalKit -framework QuartzCore \
+            "$RUNNER_TEMP/NFViewportHandoff.o" "$obj/NFNativeTileCapture.o" \
+            "$obj/NFNativeTileProgram.o" "$obj/NFNativeStrokeModel.o" "$obj/NFNativeInkInput.o" \
+            -Wl,-force_load,out/libNFSourceIntegration.a -lc++ -o out/NFViewport.dylib
+          xcrun otool -L out/NFViewport.dylib
+          shasum -a 256 out/NFViewport.dylib
       - name: Verify telemetry analysis logic
         run: python3 noteful-presenter/tests/live_handoff_audit.py --self-test
       - name: Include compiled diagnostic adapter and source reference
