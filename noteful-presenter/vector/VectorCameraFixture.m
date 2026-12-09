@@ -3,6 +3,10 @@
 #import "NFVectorPDF.h"
 #import <math.h>
 
+#ifndef NF_FIXTURE_DURATION_SECONDS
+#define NF_FIXTURE_DURATION_SECONDS 4.0
+#endif
+
 // Drive camera input and submission from the same scheduled MTKView tick.
 // Only the test harness changes; the renderer and its native pixel grid do not.
 @interface NFVectorCameraView (FixtureDrawing)
@@ -31,6 +35,8 @@
     CFTimeInterval _start;
     CFTimeInterval _warmupStart;
     NSInteger _thermalStateAtStart;
+    NSMutableArray<NSDictionary *> *_thermalSamples;
+    NSUInteger _nextThermalSampleSecond;
     NSMutableArray<NSNumber *> *_presentations;
     NSMutableArray<NSNumber *> *_cameraAges;
     NSMutableArray<NSNumber *> *_submissionAges;
@@ -169,6 +175,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     _presentations=[NSMutableArray array];
     _cameraSampleTimes=[NSMutableArray array];
     _presentationEvents=[NSMutableArray array];
+    _thermalSamples=[NSMutableArray array];
     _cameraAges=[NSMutableArray array];
     _submissionAges=[NSMutableArray array];
     _stageTimings=[NSMutableDictionary dictionary];
@@ -253,7 +260,12 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         for (NSUInteger i=0;i<=NFIndependentFrameInkEncodingFailed;i++) _encodingFailures[i]=0;
     }
     double elapsed=time-_start;
-    if (elapsed>4) {
+    if (!_settling && elapsed>=_nextThermalSampleSecond) {
+        [_thermalSamples addObject:@{@"elapsed_seconds":@(elapsed),
+            @"thermal_state":@(NSProcessInfo.processInfo.thermalState)}];
+        _nextThermalSampleSecond=(NSUInteger)elapsed+1;
+    }
+    if (elapsed>NF_FIXTURE_DURATION_SECONDS) {
         if (!_settling) {
             _settling=YES;
             _activeElapsed=elapsed;
@@ -310,7 +322,10 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                 @"p95_ms":samples[(samples.count-1)*95/100],@"max_ms":samples.lastObject};
         }
         report[@"stage_timings"]=stageReport;
-        report[@"test_version"]=@"v5-reuse-immutable-backdrop";
+        report[@"test_version"]=@"v6-endurance-v5-renderer";
+        report[@"target_duration_seconds"]=@(NF_FIXTURE_DURATION_SECONDS);
+        report[@"expected_revision_changes"]=@((NSUInteger)(NF_FIXTURE_DURATION_SECONDS/4.0)*3);
+        report[@"thermal_samples"]=_thermalSamples;
         report[@"warmup_seconds"]=@(_start-_warmupStart);
         report[@"thermal_state_at_start"]=@(_thermalStateAtStart);
         report[@"thermal_state_at_end"]=@(NSProcessInfo.processInfo.thermalState);
@@ -362,13 +377,20 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         [self writeReport:report];
         return;
     }
-    if (elapsed>2.80 && _view.revision==3) {
-        _staleRevisionRejected=![_view installPage:_edited revision:2];
-        _revisionChanges+=[_view installPage:_original revision:4]; // Undo restores the earlier content.
-    } else if (elapsed>1.65 && _view.revision==2) {
-        _revisionChanges+=[_view installPage:_erased revision:3];
-    } else if (elapsed>.85 && _view.revision==1) {
-        _revisionChanges+=[_view installPage:_edited revision:2];
+    // Repeat the original four-second workload without restarting the view.
+    // Revision IDs always increase; a missed transition remains measurable.
+    NSUInteger cycle=(NSUInteger)(elapsed/4.0);
+    double phase=fmod(elapsed,4.0);
+    NSUInteger editIndex=cycle*3+(phase>2.80?3:phase>1.65?2:phase>.85?1:0);
+    uint64_t targetRevision=(uint64_t)editIndex+1;
+    if (targetRevision>_view.revision) {
+        NSUInteger kind=editIndex%3;
+        NFIndependentPage *next=kind==1?_edited:kind==2?_erased:_original;
+        if (kind==0) {
+            BOOL rejected=![_view installPage:_edited revision:_view.revision];
+            _staleRevisionRejected=editIndex==3?rejected:(_staleRevisionRejected&&rejected);
+        }
+        _revisionChanges+=[_view installPage:next revision:targetRevision];
     }
     // Changes in magnitude and direction approximate rapid multi-gesture input.
     double zoom=fmax(.9,1.4+2.3*pow(fabs(sin(elapsed*4.2)),3)+6.0*pow(fabs(sin(elapsed*1.7)),14));
@@ -380,9 +402,9 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         const double scales[]={1,12,1.1,9.4,2.1,10.5,1.25,9,1,4.7,1.15,11.4,
                                2.3,9.4,1.15,12,1.25,6.8,1.4,12,1,5,1.2,9};
         NSUInteger segment=0;
-        while (elapsed>=stops[segment]) segment++;
+        while (phase>=stops[segment]) segment++;
         double start=segment?stops[segment-1]:0;
-        double fraction=(elapsed-start)/(stops[segment]-start);
+        double fraction=(phase-start)/(stops[segment]-start);
         zoom=exp(log(scales[segment])*(1-fraction)+log(scales[segment+1])*fraction);
     }
     double w=840/zoom,h=1050/zoom;
