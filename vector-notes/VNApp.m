@@ -550,11 +550,11 @@ static CGPathRef VNOutline(NSArray *samples) CF_RETURNS_RETAINED {
 - (void)startOutput {
     UIScreen *screen=[self externalScreen];
     if(!screen){[self alert:@"Connect an external display or AirPlay receiver first."];return;}
-    // HDMI contract: prefer a physical 1920x1080 mode, with system overscan-safe bounds.
+    // HDMI contract: prefer a physical 1920x1080 mode, with full display bounds, matching the existing Noteful presenter.
     for(UIScreenMode *mode in screen.availableModes){
         if(mode.size.width==1920&&mode.size.height==1080){if(screen.currentMode!=mode)screen.currentMode=mode;break;}
     }
-    screen.overscanCompensation=UIScreenOverscanCompensationInsetBounds;
+    screen.overscanCompensation=UIScreenOverscanCompensationNone;
     _outputWindow=[[UIWindow alloc] initWithFrame:screen.bounds];_outputWindow.screen=screen;_outputWindow.frame=screen.bounds;
     UIViewController *controller=[UIViewController new];controller.view.backgroundColor=UIColor.blackColor;
     _outputWindow.rootViewController=controller;
