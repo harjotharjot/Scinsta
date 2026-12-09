@@ -728,6 +728,7 @@ static void replaySendEvent(UIWindow *window,SEL selector,UIEvent *event) {
 @implementation NFReplayGrid
 @end
 
+#if !NF_ENABLE_INDEPENDENT_HANDOFF
 static NSArray<NFReplayGrid *> *tileGrids(CALayer *container,CGRect visible,CGFloat sx,CGFloat sy) {
   NSMutableArray<NFReplayGrid *> *samples=[NSMutableArray array];
   if (container.mask||container.opacity<.999||!CATransform3DIsIdentity(container.transform)) return samples;
@@ -804,6 +805,41 @@ static NSArray<NFReplayGrid *> *tileGrids(CALayer *container,CGRect visible,CGFl
   }
   return samples;
 }
+#endif
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+// Draw the complete committed page directly into a bounded reference image.
+// This runs on the native drawing queue only during page preparation. The
+// reference is never used as the independent renderer\'s presentation texture.
+static NFReplayGrid *directPageReference(DrawPayload payload, CGRect bounds, CGFloat scale) {
+  if (!validRect(bounds) || !isfinite(scale) || scale<=0) return nil;
+  const CGFloat area=bounds.size.width*bounds.size.height;
+  CGFloat sampleScale=MIN(2.0,MIN(scale,MIN(1600.0/MAX(bounds.size.width,bounds.size.height),sqrt(1500000.0/area))));
+  size_t w=(size_t)ceil(bounds.size.width*sampleScale),h=(size_t)ceil(bounds.size.height*sampleScale);
+  if (w<5||h<5||w>2048||h>2048||w*h>2000000) return nil;
+  CGFloat sx=w/bounds.size.width,sy=h/bounds.size.height;
+  CGAffineTransform transform=CGAffineTransformMake(sx,0,0,sy,-bounds.origin.x*sx,-bounds.origin.y*sy);
+  UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat new];
+  format.scale=1;format.opaque=NO;format.preferredRange=UIGraphicsImageRendererFormatRangeStandard;
+  UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w,h) format:format];
+  DrawPayload *request=&payload;
+  request->rect=bounds;
+  __block BOOL complete=YES;
+  NativeContext make=(NativeContext)NFADDR(0x100a45190);
+  UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx){
+    const uint64_t passes[]={1,14};
+    for (size_t i=0;i<sizeof(passes)/sizeof(*passes);i++) {
+      request->drawOptions=passes[i];request->called=NO;
+      CGContextSaveGState(ctx.CGContext);
+      make((__bridge void *)ctx,0,&transform,NFDrawThunk,request,MAX(sx,sy));
+      CGContextRestoreGState(ctx.CGContext);
+      if (!request->called) {complete=NO;break;}
+    }
+  }];
+  if (!complete||!opaqueImage(image.CGImage)) return nil;
+  NFReplayGrid *grid=[NFReplayGrid new];grid.image=image;grid.rect=bounds;
+  return grid;
+}
+#endif
 static BOOL replayRevisionMatches(CALayer *page,NFViewportState *state) {
   DrawPayload live={0};
   return page&&page.superlayer&&state.replayContainer.superlayer==page&&
@@ -878,17 +914,11 @@ static NFNativeTileComparison compareIndependentTiles(NSArray<NFVectorPaint *> *
 static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPayload payload,
     NFContentToken *token,NSArray<NFReplayGrid *> *grids,CGFloat scale) {
   dispatch_queue_t renderQueue=nativeQueue(layer);
-  if (!renderQueue||replayBuildPending||!grids.count) return;
+  if (!renderQueue||replayBuildPending) return;
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-  NSMutableArray<NSValue *> *referenceRegions=[NSMutableArray arrayWithCapacity:grids.count];
-  for (NFReplayGrid *grid in grids) [referenceRegions addObject:[NSValue valueWithCGRect:grid.rect]];
-  BOOL completeCoverage=NFSourceRegionsCoverRect(referenceRegions,state.replayBounds);
-  ev(92,layer,grids.count,completeCoverage,state.replayBounds.size.width,state.replayBounds.size.height);
-  if (!completeCoverage) {
-    // A viewport-only reference cannot approve the entire page.
-    state.replayRetry=CACurrentMediaTime()+.5;
-    return;
-  }
+  (void)grids; // Live integration no longer depends on resident native tiles.
+#else
+  if (!grids.count) return;
 #endif
   replayBuildPending=YES;
   // Verify once per retained snapshot, away from active gestures.
@@ -907,6 +937,14 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
         recordPagePasses(payload,bounds,scale,NFPagePassObjects):nil;
       NSArray<NFVectorPaint *> *paints=objects?NFImportVectorDisplayList(objects,bounds,&reason):nil;
       NFNativeDisplayList *paper=paints?recordPagePasses(payload,bounds,scale,NFPagePassPaper):nil;
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+      // Independently draw both native passes, not a replay of the converted
+      // vector scene. A changed snapshot invalidates the entire preparation.
+      NFReplayGrid *reference=paper&&sameReplayToken(contentToken(&livePayload,YES),token)?
+          directPageReference(payload,bounds,scale):nil;
+      BOOL referenceCurrent=reference&&sameReplayToken(contentToken(&livePayload,YES),token);
+      NSArray<NFReplayGrid *> *referenceGrids=referenceCurrent?@[reference]:@[];
+#endif
       ((void(*)(void *))NFADDR(0x10138e240))(page);
       double decodeMs=(CACurrentMediaTime()-started)*1000;
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -919,13 +957,13 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           [[NFIndependentPage alloc] initWithDevice:device bounds:bounds paper:white paperRecording:paper ink:paints error:NULL]:nil;
         if (white) CGColorRelease(white);
         NSMutableArray<NFSourcePageSample *> *samples=[NSMutableArray array];
-        for (NFReplayGrid *grid in grids) {
+        for (NFReplayGrid *grid in referenceGrids) {
           CGImageRef image=grid.image.CGImage;
           if (!image) continue;
           [samples addObject:[[NFSourcePageSample alloc] initWithImage:image viewport:grid.rect]];
         }
         NFSourceFidelityReport report={0};
-        BOOL matched=scene&&samples.count==grids.count&&NFSourceCompareWholePage(scene,device,samples,&report);
+        BOOL matched=scene&&samples.count==referenceGrids.count&&NFSourceCompareWholePage(scene,device,samples,&report);
         NFNativeTileComparison result=report.totals;
 #else
         NFNativeTileComparison result=compareIndependentTiles(paints,paper,grids,bounds);
@@ -933,7 +971,11 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
         dispatch_async(dispatch_get_main_queue(),^{
           replayBuildPending=NO;
           CALayer *live=weakLayer;
-          if (!replayEnabled()||serial!=state.replaySerial||!replayRevisionMatches(live,state)) return;
+          if (!replayEnabled()||serial!=state.replaySerial) return;
+          if (!replayRevisionMatches(live,state)) {state.replayRetry=CACurrentMediaTime()+.5;return;}
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+          ev(92,live,referenceGrids.count,referenceCurrent,bounds.size.width,bounds.size.height);
+#endif
           ev(86,live,paints!=nil,paints.count,paper.entryCount,decodeMs);
           ev(87,live,result.pixels,result.different,result.interior,result.textured);
           if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
@@ -1077,11 +1119,10 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     if (!zoom&&now-s.replayStableSince>.15&&now>=s.replayRetry&&
         !replayBuildPending) {
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-      NSArray<NFReplayGrid *> *grids=tileGrids(container,l.bounds,sx,sy);
       (void)visible;
+      compareIndependentPage(l,s,payload,token,@[],MAX(sx,sy));
 #else
       NSArray<NFReplayGrid *> *grids=tileGrids(container,visible,sx,sy);
-#endif
       if (grids.count) {
 #if NF_ENABLE_INDEPENDENT_COMPARE
         compareIndependentPage(l,s,payload,token,grids,MAX(sx,sy));
@@ -1090,6 +1131,7 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
 #endif
       }
       else {s.replayRetry=now+.5;ev(78,l,6,0,0,0);}
+#endif
     }
     return;
   }
