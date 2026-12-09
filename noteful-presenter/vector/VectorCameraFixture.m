@@ -23,6 +23,7 @@
     BOOL _staleRevisionRejected;
     BOOL _abruptReversals;
     NSUInteger _cameraUpdates;
+    NSMutableSet<NSNumber *> *_submittedCameras;
 }
 
 static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
@@ -140,6 +141,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     _presentations=[NSMutableArray array];
     _cameraAges=[NSMutableArray array];
     _submissionAges=[NSMutableArray array];
+    _submittedCameras=[NSMutableSet set];
     _presentedCameras=[NSMutableDictionary dictionary];
     _shownByRevision=[NSMutableDictionary dictionary];
     __weak NFVectorFixtureApp *weakSelf=self;
@@ -164,7 +166,10 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     };
     _view.didSubmitFrame=^(CFTimeInterval cameraTime,CFTimeInterval submittedTime) {
         NFVectorFixtureApp *s=weakSelf;
-        if (s && submittedTime>=cameraTime) [s->_submissionAges addObject:@((submittedTime-cameraTime)*1000)];
+        if (s && s->_start && cameraTime>=s->_start && submittedTime>=cameraTime) {
+            [s->_submissionAges addObject:@((submittedTime-cameraTime)*1000)];
+            [s->_submittedCameras addObject:@(cameraTime)];
+        }
     };
     _view.didSkipFrame=^(NFVectorFrameSkip reason) {
         NFVectorFixtureApp *s=weakSelf;
@@ -204,6 +209,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
               @"quartz_metal_backdrop_preparations":@(_view.page.quartzMetalBackdropPreparations),
               @"display_timestamps_available":@(_presentations.count>0),
               @"submitted_frames":@(_submissionAges.count),
+              @"distinct_submitted_cameras":@(_submittedCameras.count),
               @"peak_in_flight_frames":@(_view.peakInFlightFrames),
               @"skipped":@{@"pdf_busy":@(_skips[NFVectorFrameSkipPDFBusy]),
                             @"drawable_unavailable":@(_skips[NFVectorFrameSkipDrawableUnavailable]),

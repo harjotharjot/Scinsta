@@ -158,6 +158,9 @@
         [self skip:NFVectorFrameSkipSupersededRevision];
         return;
     }
+    // Exactly one unpublished preparation may exist. The GPU can own at
+    // most two submitted frames, leaving one slot for this mailbox.
+    NSAssert(!_readyFrame,@"PDF preparation mailbox already occupied");
     _readyFrame=frame;
     if (self.paused || !self.window) return;
     // MTKView services an explicit draw synchronously. This gives a ready
@@ -176,6 +179,15 @@
     CGSize size=self.drawableSize;
     if (!isfinite(size.width)||!isfinite(size.height)||size.width<1||size.height<1||
         size.width>8192||size.height>8192||size.width*size.height>16*1024*1024) return;
+    // Do not acquire a fourth slot while two commands and a ready PDF own
+    // the three-slot pool. Keep the newest camera in _viewport; no FIFO.
+    if (_readyFrame) {
+        if (_readyFrame.revision==self.revision&&CGSizeEqualToSize(size,_readyFrame.size)&&
+            (CGRectEqualToRect(camera,_readyFrame.camera)||
+             _cameraTime-_readyFrame.cameraTime<=2./self.preferredFramesPerSecond)) return;
+        _readyFrame=nil;
+        [self skip:NFVectorFrameSkipExpiredCamera];
+    }
     if (_requestedRevision==self.revision&&CGSizeEqualToSize(size,_requestedSize)&&
         CGRectEqualToRect(camera,_requestedCamera)) return;
     CFTimeInterval now=CACurrentMediaTime();
@@ -245,6 +257,9 @@
     if (!page || CGRectIsEmpty(camera)) return;
     if (_inFlightFrames>=2) {
         [self skip:NFVectorFrameSkipGPUBackpressure];
+        // Preparation can overlap GPU execution, but requestLatestPDF
+        // enforces a one-frame mailbox and never queues multiple jobs.
+        if (!_deliveringPreparedFrame) [self requestLatestPDF];
         return;
     }
     BOOL quartz=page.supportsDirectQuartzBackdrop&&!_quartzDrawableRejected;
