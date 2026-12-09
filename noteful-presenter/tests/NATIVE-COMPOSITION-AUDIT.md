@@ -106,3 +106,27 @@ pixel count, exact match flag, presence of the separate on-top object and
 number of recorded operations. When the first tile has no on-top object,
 it waits for a second full operation that includes one. The native tile
 continues to supply the visible pixels.
+
+For a successful producer recording, the comparator also draws the full
+program into a Quartz Metal texture and compares the original tile grid. It
+records the sampled, different, interior and textured pixel counts. An on-top
+operation has a separate event so its result can be identified after deferred
+readback.
+
+## Quartz Metal backdrop
+
+The hosted Quartz probe reads the texture through a separate Metal command
+queue before requesting Quartz's image snapshot. On the Mac runner, all five
+camera poses produced identical discrepancy counts for the texture and image
+snapshot against the bitmap reference. At 2048 × 2752, 824 to 1905 pixels out
+of 5,636,096 differed by more than eight channel levels or in alpha. The
+measured synchronized drawing calls took 1.63 to 1.81 ms after the first pose.
+Texture readback and image creation together added enough work to exceed
+16.7 ms in this probe. See the `QuartzMetalContextTest` workflow output.
+
+The independent page's complex background path uses that Quartz backend
+when the writable texture passes a two-frame, device-specific probe. The
+probe checks Metal command completion, pixel values, orientation and whether
+the second Quartz drawing is visible to a consumer command queue. The page
+retains the native CPU path when the system rejects this backend. The iPad
+camera fixture reports how often a Quartz Metal background was prepared.
