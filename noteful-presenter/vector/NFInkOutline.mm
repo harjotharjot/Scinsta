@@ -48,7 +48,7 @@ static void connect(CGMutablePathRef path,NFInkSample a,NFInkSample b) {
 }
 }
 
-CGPathRef NFCreateInkOutline(const NFInkSample *samples,size_t count,CGPathRef eraserFootprint) {
+static CGPathRef createInkOutline(const NFInkSample *samples,size_t count,CGPathRef eraserFootprint,bool normalize) {
     if (!samples || !count || count>2048) return NULL;
     for (size_t i=0;i<count;i++) {
         NFInkSample p=samples[i];
@@ -71,6 +71,7 @@ CGPathRef NFCreateInkOutline(const NFInkSample *samples,size_t count,CGPathRef e
             previous=next;
         }
     }
+    if (!normalize) return path;
     CGPathRef outline=NULL;
     if (!CGPathIsEmpty(path)) {
         outline=eraserFootprint?CGPathCreateCopyBySubtractingPath(path,eraserFootprint,false)
@@ -78,4 +79,11 @@ CGPathRef NFCreateInkOutline(const NFInkSample *samples,size_t count,CGPathRef e
     }
     CGPathRelease(path);
     return outline;
+}
+
+CGPathRef NFCreateInkOutline(const NFInkSample *samples,size_t count,CGPathRef eraserFootprint) {
+    return createInkOutline(samples,count,eraserFootprint,true);
+}
+CGPathRef NFCreateWetInkOutline(const NFInkSample *samples,size_t count) {
+    return createInkOutline(samples,count,NULL,false);
 }
