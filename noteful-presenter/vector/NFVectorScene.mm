@@ -145,6 +145,26 @@ inline float crossingX(Curve c,float y) {
 inline bool inside(int winding,bool evenOdd) {
     return evenOdd?((abs(winding)&1)!=0):winding!=0;
 }
+// Certify constant winding over the entire clipped pixel, not just its
+// center. Any uncertain boundary or partial-height crossing takes the
+// existing four-row coverage path unchanged.
+inline bool constantCoverage(float2 low,float2 high,bool evenOdd,Bin bin,
+                             device const Curve *curves,device const uint *indices,
+                             thread float &coverage) {
+    int winding=0;
+    for (uint i=0;i<bin.count;i++) {
+        Curve c=curves[indices[bin.first+i]];
+        float minY=min(c.p0.y,c.p3.y),maxY=max(c.p0.y,c.p3.y);
+        if (maxY<=low.y||minY>=high.y) continue;
+        float left=min(min(c.p0.x,c.p1.x),min(c.p2.x,c.p3.x));
+        float right=max(max(c.p0.x,c.p1.x),max(c.p2.x,c.p3.x));
+        if (right<=low.x) continue;
+        if (left<high.x||minY>low.y||maxY<high.y) return false;
+        winding+=c.p3.y>c.p0.y?1:-1;
+    }
+    coverage=inside(winding,evenOdd)?1.f:0.f;
+    return true;
+}
 inline float rowCoverage(float low,float high,float y,bool evenOdd,Bin bin,
                          device const Curve *curves,device const uint *indices) {
     constexpr uint limit=12;
@@ -208,6 +228,15 @@ fragment float4 vectorFragment(RasterPoint point [[stage_in]],
     low=max(low,float2(0));
     high=min(high,paint.extent);
     if (any(high<=low)) return float4(0);
+    uint first=min(paint.binCount-1,uint(low.y/paint.extent.y*paint.binCount));
+    uint last=min(paint.binCount-1,uint(high.y/paint.extent.y*paint.binCount));
+    float constant;
+    if (first==last&&constantCoverage(low,high,paint.evenOdd!=0,bins[paint.firstBin+first],
+                                      curves,indices,constant)) {
+        float2 extent=(high-low)/camera.inverseScale;
+        float alpha=paint.color.a*clamp(constant*extent.x*extent.y,0.f,1.f);
+        return float4(paint.color.rgb*alpha,alpha);
+    }
     float covered=0;
     for (uint s=0;s<4;s++) {
         float y=mix(low.y,high.y,(float(s)+.5)*.25);

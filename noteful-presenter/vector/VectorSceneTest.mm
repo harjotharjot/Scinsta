@@ -507,6 +507,36 @@ static void checkThinInk(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTe
     printf("checked_subpixel_ink_coverage_during_camera_translation\n");
 }
 
+static void checkLargeInteriorCoverage(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
+    CGMutablePathRef path=CGPathCreateMutable();
+    // Include holes, concavities, overlapping contours, horizontal edges,
+    // and high magnification. The fast path must preserve both fill rules.
+    CGPathMoveToPoint(path,NULL,5,5);
+    CGPathAddLineToPoint(path,NULL,195,5);
+    CGPathAddLineToPoint(path,NULL,195,145);
+    CGPathAddLineToPoint(path,NULL,125,145);
+    CGPathAddLineToPoint(path,NULL,125,70);
+    CGPathAddLineToPoint(path,NULL,75,70);
+    CGPathAddLineToPoint(path,NULL,75,145);
+    CGPathAddLineToPoint(path,NULL,5,145);
+    CGPathCloseSubpath(path);
+    CGPathAddEllipseInRect(path,NULL,CGRectMake(15,15,60,45));
+    CGPathAddEllipseInRect(path,NULL,CGRectMake(125,15,60,45));
+    for (BOOL evenOdd:{NO,YES}) {
+        NSArray<NFVectorPaint *> *shapes=@[paint(path,.12,.48,.73,.65,CGRectMake(8,8,184,134),evenOdd,NFVectorBlendNormal)];
+        CGColorRef paper=color(1,1,1,1);
+        NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:shapes background:paper error:NULL];
+        CGColorRelease(paper);
+        assert(scene);
+        const CGRect cameras[]={CGRectMake(0,0,200,150),CGRectMake(15,12,80,60),
+            CGRectMake(75,69,8,6),CGRectMake(120,65,20,15),CGRectMake(30,30,2,1.5),
+            CGRectMake(5,5,32,24),CGRectMake(143,33,8,6)};
+        for (CGRect camera:cameras) checkViewport(scene,queue,texture,shapes,camera);
+    }
+    CGPathRelease(path);
+    printf("checked_constant_coverage_against_reference_across_holes_and_zoom\n");
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device=MTLCreateSystemDefaultDevice();
@@ -528,6 +558,7 @@ int main(void) {
         id<MTLTexture> texture=[device newTextureWithDescriptor:desc];
         assert(texture && queue);
         checkThinInk(device,queue,texture);
+        checkLargeInteriorCoverage(device,queue,texture);
         checkQuartzNativeTile(device,queue);
         checkNativeVectorRecording(device,queue,texture);
         checkNestedForms(device,queue,texture);
