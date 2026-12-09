@@ -1,6 +1,12 @@
 #import "NFParallelDisplayList.h"
 #import <QuartzCore/CAMetalLayer.h>
 
+#ifndef NF_ENABLE_INDEPENDENT_LAYER
+#define NF_ENABLE_INDEPENDENT_LAYER 0
+#endif
+
+@class NFIndependentPage;
+
 NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSUInteger, NFDrawableResult) {
@@ -26,6 +32,13 @@ typedef void (^NFDrawableReport)(NFDrawableResult result, uint64_t frame,
 - (nullable instancetype)initWithRecordings:(NSArray<NFNativeDisplayList *> *)recordings
                                  pageBounds:(CGRect)bounds
                                      report:(NFDrawableReport)report;
+#if NF_ENABLE_INDEPENDENT_LAYER
+// Host must supply a complete, fidelity-certified immutable revision.
+// The same Metal device used to construct the page is required.
+- (nullable instancetype)initWithIndependentPage:(NFIndependentPage *)page
+                                           device:(id<MTLDevice>)device
+                                           report:(NFDrawableReport)report;
+#endif
 // Only the main thread configures the layer or calls these methods.
 - (void)preparePixelWidth:(NSUInteger)width pixelHeight:(NSUInteger)height;
 - (void)showInPage:(CALayer *)page
