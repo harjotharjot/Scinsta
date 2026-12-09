@@ -1347,7 +1347,7 @@ static NSString *statusText(void){
     captureRequested=YES;
 #endif
     ev(48,nil,initStatus,states.count,successes,failures);
-#if NF_ENABLE_INDEPENDENT_COMPARE && !NF_ENABLE_INDEPENDENT_HANDOFF
+#if NF_ENABLE_INDEPENDENT_COMPARE
     armNativeProducerCheck(epoch,NO);
 #endif
     [sender setTitle:@"Stop + export" forState:UIControlStateNormal];
