@@ -143,6 +143,7 @@ final class ExternalDisplay {
     }
 
     private func close() {
+        stage?.stopLive()
         window?.isHidden = true
         window = nil
         stage = nil
@@ -172,6 +173,7 @@ final class PresentationStageController: UIViewController {
     private var wetWidth: CGFloat = 0
     private let wetClip = CAShapeLayer()
     private var live = false
+    private var liveLink: CADisplayLink?
     private let trail = LaserTrailView()
     private var pageSize = CGSize.zero
     var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
@@ -208,6 +210,7 @@ final class PresentationStageController: UIViewController {
     func show(_ image: UIImage, pageSize: CGSize) {
         loadViewIfNeeded()
         self.pageSize = pageSize
+        stopLive()
         live = false
         liveView.isHidden = true
         pageView.isHidden = false
@@ -225,7 +228,20 @@ final class PresentationStageController: UIViewController {
         wetPoints.removeAll(keepingCapacity: true)
         wetLayer.path = nil
         liveView.content = .init(page: page, ink: ink, assets: assets, links: links, lifted: lifted)
+        if liveLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(presentFrame))
+            link.preferredFramesPerSecond = 60
+            link.add(to: .main, forMode: .common)
+            liveLink = link
+        }
         place()
+    }
+
+    @objc private func presentFrame() { liveView.presentIfDirty() }
+
+    func stopLive() {
+        liveLink?.invalidate()
+        liveLink = nil
     }
 
     func wetInk(_ points: [CGPoint], color: UIColor, width: CGFloat) {
@@ -260,6 +276,7 @@ final class PresentationStageController: UIViewController {
         if live {
             liveView.frame = stage
             liveView.viewport = viewport
+            wetLayer.masksToBounds = true
             positionWet()
         } else {
             pageView.frame = PresentationStage.pageFrame(pageSize: pageSize, viewport: viewport, in: stage.size).offsetBy(dx: stage.minX, dy: stage.minY)
@@ -289,9 +306,11 @@ private final class LivePageSurface: UIView {
         let links: LinkTitles?
         let lifted: Set<UUID>
     }
-    var content: Content? { didSet { setNeedsDisplay() } }
+    private var dirty = true
+    var content: Content? { didSet { dirty = true } }
+    func presentIfDirty() { if dirty { dirty = false; setNeedsDisplay() } }
     var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
-        didSet { if oldValue != viewport { setNeedsDisplay() } }
+        didSet { if oldValue != viewport { dirty = true } }
     }
     var pageFrame: CGRect {
         guard let content else { return .zero }
