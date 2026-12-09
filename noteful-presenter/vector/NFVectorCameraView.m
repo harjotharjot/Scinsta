@@ -22,6 +22,7 @@
     dispatch_queue_t _preparePDF;
     BOOL _preparing;
     BOOL _deliveringPreparedFrame;
+    BOOL _quartzDrawableRejected;
     NFPreparedCameraFrame *_readyFrame;
     uint64_t _nextSequence;
     uint64_t _requestedRevision;
@@ -88,6 +89,7 @@
     (void)size;
     _readyFrame=nil;
     _requestedRevision=0;
+    _quartzDrawableRejected=NO;
 }
 
 - (BOOL)installPage:(NFIndependentPage *)page revision:(uint64_t)revision {
@@ -159,6 +161,7 @@
 - (void)requestLatestPDF {
     NFIndependentPage *page=self.page;
     if (!page.requiresBackdropRasterization||self.paused||!self.window) return;
+    if (page.supportsDirectQuartzBackdrop&&!_quartzDrawableRejected) return;
     CGRect camera=_viewport;
     CGSize size=self.drawableSize;
     if (!isfinite(size.width)||!isfinite(size.height)||size.width<1||size.height<1||
@@ -230,7 +233,8 @@
     NFIndependentPage *page=self.page;
     CGRect camera=self.viewport;
     if (!page || CGRectIsEmpty(camera)) return;
-    if (page.requiresBackdropRasterization) {
+    BOOL quartz=page.supportsDirectQuartzBackdrop&&!_quartzDrawableRejected;
+    if (page.requiresBackdropRasterization&&!quartz) {
         [self presentPreparedFrameInView:view];
         if (!_deliveringPreparedFrame) [self requestLatestPDF];
         return;
@@ -241,7 +245,13 @@
         return;
     }
     id<MTLCommandBuffer> commands=[_queue commandBuffer];
-    NFIndependentFrameResult result=[page prepareViewport:camera texture:frame.texture commandBuffer:commands];
+    NFIndependentFrameResult result=quartz?
+        [page drawQuartzBackdropForViewport:camera texture:frame.texture commandBuffer:commands]:
+        [page prepareViewport:camera texture:frame.texture commandBuffer:commands];
+    if (result==NFIndependentFrameQuartzTargetUnsupported) {
+        _quartzDrawableRejected=YES;
+        [self requestLatestPDF];
+    }
     if (result==NFIndependentFrameEncoded)
         [self submit:commands drawable:frame revision:self.revision cameraTime:_cameraTime];
     else [self encodingFailed:result];

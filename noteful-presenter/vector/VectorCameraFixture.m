@@ -214,6 +214,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                   @"pdf_target_allocation":@(_encodingFailures[NFIndependentFramePDFTargetAllocationFailed]),
                   @"pdf_drawing":@(_encodingFailures[NFIndependentFramePDFDrawingFailed]),
                   @"pdf_transfer":@(_encodingFailures[NFIndependentFramePDFTransferFailed]),
+                  @"quartz_target_unsupported":@(_encodingFailures[NFIndependentFrameQuartzTargetUnsupported]),
                   @"ink_encoding":@(_encodingFailures[NFIndependentFrameInkEncodingFailed])}} mutableCopy];
         if (_submissionAges.count) {
             [_submissionAges sortUsingSelector:@selector(compare:)];

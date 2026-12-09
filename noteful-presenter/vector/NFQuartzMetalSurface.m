@@ -103,11 +103,22 @@ static BOOL canUseQuartzMetal(id<MTLDevice> device) {
     CGContextRef _context;
 }
 
++ (BOOL)supportsDevice:(id<MTLDevice>)device {
+    return device&&canUseQuartzMetal(device);
+}
+
 - (instancetype)initWithDevice:(id<MTLDevice>)device width:(NSUInteger)width height:(NSUInteger)height
                        recording:(NFNativeDisplayList *)recording {
-    if (!(self=[super init])||!device||!recording||!width||!height||width>8192||height>8192||
+    if (!device||!recording||!width||!height||width>8192||height>8192||
         width*height>16*1024*1024||!canUseQuartzMetal(device)) return nil;
-    _texture=makeTexture(device,width,height);
+    return [self initWithTexture:makeTexture(device,width,height) recording:recording];
+}
+
+- (instancetype)initWithTexture:(id<MTLTexture>)texture recording:(NFNativeDisplayList *)recording {
+    if (!(self=[super init])||!recording||!texture||texture.framebufferOnly||texture.sampleCount!=1||
+        texture.textureType!=MTLTextureType2D||texture.pixelFormat!=MTLPixelFormatBGRA8Unorm||
+        !(texture.usage&MTLTextureUsageRenderTarget)||!canUseQuartzMetal(texture.device)) return nil;
+    _texture=texture;
     _context=createQuartzContext(_texture);
     if (!_context) return nil;
     _recording=recording;

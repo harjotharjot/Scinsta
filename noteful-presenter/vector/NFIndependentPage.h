@@ -10,6 +10,7 @@ typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
     NFIndependentFramePDFTargetAllocationFailed,
     NFIndependentFramePDFDrawingFailed,
     NFIndependentFramePDFTransferFailed,
+    NFIndependentFrameQuartzTargetUnsupported,
     NFIndependentFrameInkEncodingFailed,
 };
 
@@ -46,6 +47,7 @@ typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
 - (nullable NFIndependentPage *)pageByReplacingInk:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error;
 @property(nonatomic,readonly) CGRect bounds;
 @property(nonatomic,readonly) BOOL requiresBackdropRasterization;
+@property(nonatomic,readonly) BOOL supportsDirectQuartzBackdrop;
 @property(nonatomic,readonly) NSUInteger quartzMetalBackdropPreparations;
 @property(nonatomic,readonly) NSUInteger residentGeometryBytes;
 // Return NO if the frame cannot be completed. Commit commands only after a
@@ -56,6 +58,9 @@ typedef NS_ENUM(NSUInteger,NFIndependentFrameResult) {
 - (NFIndependentFrameResult)prepareViewport:(CGRect)viewport
                                     texture:(id<MTLTexture>)texture
                               commandBuffer:(id<MTLCommandBuffer>)commands;
+- (NFIndependentFrameResult)drawQuartzBackdropForViewport:(CGRect)viewport
+                                                   texture:(id<MTLTexture>)texture
+                                             commandBuffer:(id<MTLCommandBuffer>)commands;
 // Prepare the exact camera's CPU backdrop before acquiring a drawable.
 // Releasing an unsubmitted preparation returns its upload slot to the pool.
 - (nullable NFPreparedBackdrop *)rasterizeBackdropForViewport:(CGRect)viewport
