@@ -1,5 +1,6 @@
 #import "NFVectorCameraView.h"
 #import "NFVectorDisplayList.h"
+#import "NFVectorPDF.h"
 #import <math.h>
 
 @interface NFVectorFixtureApp : UIResponder <UIApplicationDelegate>
@@ -28,17 +29,17 @@ static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
     return result;
 }
 
-static CGPDFDocumentRef fixturePDF(void) {
+static CGPDFDocumentRef fixturePDF(BOOL complex) {
     NSMutableData *contents=[NSMutableData data];
     CGDataConsumerRef consumer=CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)contents);
     CGRect box=CGRectMake(0,0,840,1050);
     CGContextRef context=CGPDFContextCreate(consumer,&box,NULL);
     CGPDFContextBeginPage(context,NULL);
-    // Screen blending requires the system PDF renderer. Keep this case
-    // exercising the exact raster backdrop alongside native vector ink.
+    // Screen blending exercises the exact raster backdrop. The multiply
+    // variant exercises the native vector route with the same geometry.
     CGContextSetRGBFillColor(context,.7,.87,.90,1);
     CGContextFillRect(context,CGRectMake(16,80,780,310));
-    CGContextSetBlendMode(context,kCGBlendModeScreen);
+    CGContextSetBlendMode(context,complex?kCGBlendModeScreen:kCGBlendModeMultiply);
     CGContextSetRGBFillColor(context,.9,.55,.67,.61);
     CGContextFillEllipseInRect(context,CGRectMake(175,104,510,180));
     CGPDFContextEndPage(context);
@@ -84,7 +85,8 @@ static CGPDFDocumentRef fixturePDF(void) {
     }
     CGColorRef background=fixtureColor(.99,.97,.92,1);
     NSError *error=nil;
-    CGPDFDocumentRef document=fixturePDF();
+    BOOL complexPDF=![NSProcessInfo.processInfo.arguments containsObject:@"--vector-pdf"];
+    CGPDFDocumentRef document=fixturePDF(complexPDF);
     CGPDFPageRef pdf=CGPDFDocumentGetPage(document,1);
     CGRect modelBounds=CGRectMake(0,0,840,1050);
     NFNativeDisplayList *inkRecording=[NFNativeDisplayList recordBounds:modelBounds draw:^BOOL(CGContextRef context) {
@@ -106,6 +108,14 @@ static CGPDFDocumentRef fixturePDF(void) {
     }
     _original=[[NFIndependentPage alloc] initWithDevice:_view.device bounds:modelBounds
                                                  paper:background PDFPage:pdf ink:nativeInk error:&error];
+    if (!complexPDF && _original.requiresBackdropRasterization) {
+        NSString *reason=nil;
+        NFReadVectorPDFPage(pdf,NULL,&reason);
+        CGPDFDocumentRelease(document);
+        CGColorRelease(background);
+        [self writeReport:@{@"scene":@NO,@"reason":reason?:@"The vector PDF unexpectedly required rasterization"}];
+        return YES;
+    }
     _erased=[_original pageByReplacingInk:[nativeInk subarrayWithRange:NSMakeRange(120,nativeInk.count-120)]
                                   error:&error];
     CGPathRef newInk=CGPathCreateWithEllipseInRect(CGRectMake(384,494,34,20),NULL);

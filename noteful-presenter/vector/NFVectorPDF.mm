@@ -24,7 +24,11 @@ struct TextStyle {
     CGFloat size=0,characterSpace=0,wordSpace=0,scale=1,leading=0,rise=0;
     NSUInteger mode=0;
 };
-struct PaintColor { CGFloat red=0,green=0,blue=0,alpha=1; };
+struct PaintColor {
+    CGFloat red=0,green=0,blue=0,alpha=1;
+    size_t componentCount=1;
+    CGColorSpaceRef profile=NULL;
+};
 struct GraphicsState {
     CGAffineTransform transform=CGAffineTransformIdentity;
     CGRect clip=CGRectNull;
@@ -44,6 +48,7 @@ struct ImportState {
     NSMutableArray<NFVectorPaint *> *__strong paints=[NSMutableArray array];
     NSString *__strong error=nil;
     NSMutableDictionary<NSString *,NFVectorPDFFont *> *__strong fonts=[NSMutableDictionary dictionary];
+    NSMutableDictionary<NSValue *,id> *__strong profiles=[NSMutableDictionary dictionary];
     CGMutablePathRef path=CGPathCreateMutable();
     CGRect singleRectangle=CGRectNull;
     CGAffineTransform textMatrix=CGAffineTransformIdentity,lineMatrix=CGAffineTransformIdentity;
@@ -167,10 +172,11 @@ static void matrix(CGPDFScannerRef scanner,void *info) {
 static void stage(ImportState &s,CGPathRef path,PaintColor c,BOOL evenOdd) {
     if (s.error || !path || CGPathIsEmpty(path) || CGRectIsEmpty(s.state.clip)) return;
     if (s.paints.count>=16000) { s.setError(@"PDF page object budget exceeded");return; }
-    CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGColorSpaceRef space=c.profile?CGColorSpaceRetain(c.profile):CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!space) { s.setError(@"PDF color space unavailable");return; }
     CGFloat components[]={c.red,c.green,c.blue,c.alpha};
-    CGColorRef color=CGColorCreate(space,components);
+    CGFloat gray[]={c.red,c.alpha};
+    CGColorRef color=CGColorCreate(space,c.profile&&c.componentCount==1?gray:components);
     CGColorSpaceRelease(space);
     NFVectorPaint *paint=[[NFVectorPaint alloc] initWithOutline:path color:color clip:s.state.clip
                                                        evenOdd:evenOdd blend:s.state.blend];
@@ -211,13 +217,96 @@ static void finish(CGPDFScannerRef,void *info) {
 template<bool stroke,bool gray>
 static void rgb(CGPDFScannerRef scanner,void *info) {
     auto &s=*static_cast<ImportState *>(info);
+    CGPDFContentStreamRef stream=CGPDFScannerGetContentStream(scanner);
+    if (CGPDFContentStreamGetResource(stream,"ColorSpace",gray?"DefaultGray":"DefaultRGB")) {
+        s.setError(@"PDF overrides the default device color space");
+        return;
+    }
     CGFloat components[3];
     if (!numbers(scanner,s,components,gray?1:3)) return;
     if (gray) components[1]=components[2]=components[0];
     auto &c=stroke?s.state.stroke:s.state.fill;
+    c.componentCount=gray?1:3;
+    c.profile=NULL;
     c.red=std::clamp(components[0],0.,1.);
     c.green=std::clamp(components[1],0.,1.);
     c.blue=std::clamp(components[2],0.,1.);
+}
+
+static CGColorSpaceRef embeddedColorProfile(ImportState &s,CGPDFObjectRef object) {
+    CGPDFArrayRef profile;
+    const char *kind;
+    CGPDFStreamRef bytes;
+    if (!object||!CGPDFObjectGetValue(object,kCGPDFObjectTypeArray,&profile)||CGPDFArrayGetCount(profile)!=2||
+        !CGPDFArrayGetName(profile,0,&kind)||strcmp(kind,"ICCBased")||!CGPDFArrayGetStream(profile,1,&bytes)) return NULL;
+    NSValue *key=[NSValue valueWithPointer:bytes];
+    id cached=s.profiles[key];
+    if (cached) return (__bridge CGColorSpaceRef)cached;
+    CGPDFDictionaryRef metadata=CGPDFStreamGetDictionary(bytes);
+    CGPDFInteger count;
+    if (s.profiles.count>=64||!CGPDFDictionaryGetInteger(metadata,"N",&count)||(count!=1&&count!=3)) return NULL;
+    CGPDFObjectRef rangeObject;
+    if (CGPDFDictionaryGetObject(metadata,"Range",&rangeObject)) {
+        CGPDFArrayRef range;
+        if (!CGPDFObjectGetValue(rangeObject,kCGPDFObjectTypeArray,&range)||CGPDFArrayGetCount(range)!=(size_t)count*2)
+            return NULL;
+        for (size_t i=0;i<(size_t)count*2;i++) {
+            CGPDFReal component;
+            if (!CGPDFArrayGetNumber(range,i,&component)||component!=(i%2)) return NULL;
+        }
+    }
+    CGPDFDataFormat format;
+    CFDataRef data=CGPDFStreamCopyData(bytes,&format);
+    if (!data) return NULL;
+    CGColorSpaceRef space=CFDataGetLength(data)<=2*1024*1024?CGColorSpaceCreateWithICCData(data):NULL;
+    CFRelease(data);
+    if (!space) return NULL;
+    if (CGColorSpaceGetNumberOfComponents(space)!=(size_t)count||
+        CGColorSpaceGetModel(space)!=(count==1?kCGColorSpaceModelMonochrome:kCGColorSpaceModelRGB)) {
+        CGColorSpaceRelease(space);
+        return NULL;
+    }
+    s.profiles[key]=CFBridgingRelease(space);
+    return space;
+}
+
+template<bool stroke>
+static void colorSpace(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    if (s.error) return;
+    const char *name;
+    if (!CGPDFScannerPopName(scanner,&name)) { s.setError(@"Invalid PDF color space");return; }
+    CGPDFContentStreamRef stream=CGPDFScannerGetContentStream(scanner);
+    CGPDFObjectRef resource=CGPDFContentStreamGetResource(stream,"ColorSpace",name);
+    const char *alias;
+    if (resource&&CGPDFObjectGetValue(resource,kCGPDFObjectTypeName,&alias)) name=alias;
+    auto &current=stroke?s.state.stroke:s.state.fill;
+    PaintColor next;
+    next.alpha=current.alpha;
+    BOOL gray=!strcmp(name,"DeviceGray"),rgb=!strcmp(name,"DeviceRGB");
+    if (gray||rgb) {
+        if (CGPDFContentStreamGetResource(stream,"ColorSpace",gray?"DefaultGray":"DefaultRGB")) {
+            s.setError(@"PDF overrides the default device color space");
+            return;
+        }
+        next.componentCount=gray?1:3;
+    } else {
+        next.profile=embeddedColorProfile(s,resource);
+        if (!next.profile) {s.setError(@"PDF color space needs the system renderer");return;}
+        next.componentCount=CGColorSpaceGetNumberOfComponents(next.profile);
+    }
+    current=next;
+}
+
+template<bool stroke>
+static void colorComponents(CGPDFScannerRef scanner,void *info) {
+    auto &s=*static_cast<ImportState *>(info);
+    auto &c=stroke?s.state.stroke:s.state.fill;
+    CGFloat components[3];
+    if (!numbers(scanner,s,components,c.componentCount)) return;
+    c.red=std::clamp(components[0],0.,1.);
+    c.green=c.componentCount==1?c.red:std::clamp(components[1],0.,1.);
+    c.blue=c.componentCount==1?c.red:std::clamp(components[2],0.,1.);
 }
 
 template<char kind>
@@ -242,7 +331,13 @@ static void readGraphicsState(const char *key,CGPDFObjectRef value,void *info) {
     if (s.error) return;
     if (!strcmp(key,"ca")||!strcmp(key,"CA")) {
         CGPDFReal alpha;
-        if (CGPDFObjectGetValue(value,kCGPDFObjectTypeReal,&alpha)&&std::isfinite(alpha)&&alpha>=0&&alpha<=1) {
+        CGPDFInteger integer;
+        BOOL numeric=CGPDFObjectGetValue(value,kCGPDFObjectTypeReal,&alpha);
+        if (!numeric&&CGPDFObjectGetValue(value,kCGPDFObjectTypeInteger,&integer)) {
+            alpha=(CGPDFReal)integer;
+            numeric=YES;
+        }
+        if (numeric&&std::isfinite(alpha)&&alpha>=0&&alpha<=1) {
             (key[0]=='c'?s.state.fill:s.state.stroke).alpha=alpha;
             return;
         }
@@ -612,6 +707,8 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
         {"B*",finish<true,true,true,false>},{"b",finish<true,true,false,true>},
         {"b*",finish<true,true,true,true>},{"n",finish<false,false,false,false>},
         {"rg",rgb<false,false>},{"RG",rgb<true,false>},{"g",rgb<false,true>},{"G",rgb<true,true>},
+        {"cs",colorSpace<false>},{"CS",colorSpace<true>},{"sc",colorComponents<false>},{"SC",colorComponents<true>},
+        {"scn",colorComponents<false>},{"SCN",colorComponents<true>},
         {"w",strokeStyle<'w'>},{"J",strokeStyle<'J'>},{"j",strokeStyle<'j'>},{"M",strokeStyle<'M'>},
         {"BT",textBegin},{"ET",textEnd},{"Tf",selectFont},{"Tm",setTextMatrix},
         {"Td",moveText<false>},{"TD",moveText<true>},{"T*",nextTextLine},
@@ -620,7 +717,7 @@ NSArray<NFVectorPaint *> *NFReadVectorPDFPage(CGPDFPageRef page,CGRect *bounds,N
         {"Tj",showText},{"TJ",showSpacedText},{"'",showNextLine},
     };
     for (auto op:supported) CGPDFOperatorTableSetCallback(table,op.name,op.callback);
-    for (const char *op:{"sh","SC","SCN","sc","scn","cs","CS","k","K","d","BI","ID","EI","BDC","\""})
+    for (const char *op:{"sh","k","K","d","BI","ID","EI","BDC","\""})
         CGPDFOperatorTableSetCallback(table,op,unsupported);
     CGPDFContentStreamRef stream=CGPDFContentStreamCreateWithPage(page);
     bool parsed=scanContent(stream,state);

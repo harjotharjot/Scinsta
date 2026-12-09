@@ -132,9 +132,9 @@ static NSArray<NFNativeDisplayList *> *independentRecordings(NFNativeDisplayList
     return [copies copy];
 }
 
-static NFNativeDisplayList *recordPDF(CGPDFPageRef pdf,CGRect bounds,CGAffineTransform placement) {
+static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,CGAffineTransform placement) {
     CGRect crop=CGPDFPageGetBoxRect(pdf,kCGPDFCropBox);
-    return [NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
+    NFNativeDisplayList *list=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
         CGContextSaveGState(context);
         CGContextClipToRect(context,bounds);
         CGContextConcatCTM(context,placement);
@@ -143,6 +143,7 @@ static NFNativeDisplayList *recordPDF(CGPDFPageRef pdf,CGRect bounds,CGAffineTra
         CGContextRestoreGState(context);
         return YES;
     }];
+    return independentRecordings(list);
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device bounds:(CGRect)bounds
@@ -159,6 +160,7 @@ static NFNativeDisplayList *recordPDF(CGPDFPageRef pdf,CGRect bounds,CGAffineTra
                                ink:(NSArray<NFVectorPaint *> *)ink error:(NSError **)error {
     if (!device || !validBounds(bounds) || !paper || CGColorGetAlpha(paper)!=1) return nil;
     NSArray<NFVectorPaint *> *pdfPaint=nil;
+    NFPDFBackdrop *backdrop=nil;
     if (pdf) {
         if (!validTransform(placement)) {
             if (error) *error=[NSError errorWithDomain:@"NFIndependentPage" code:2
@@ -175,20 +177,17 @@ static NFNativeDisplayList *recordPDF(CGPDFPageRef pdf,CGRect bounds,CGAffineTra
             }
         }
         if (!pdfPaint) {
-            NFNativeDisplayList *recorded=recordPDF(pdf,bounds,placement);
-            if (!recorded) {
+            NSArray<NFNativeDisplayList *> *copies=recordPDF(pdf,bounds,placement);
+            if (!copies) {
                 if (error) *error=[NSError errorWithDomain:@"NFIndependentPage" code:1
                    userInfo:@{NSLocalizedDescriptionKey:@"The PDF page could not be prepared."}];
                 return nil;
             }
-            // Quartz resolves PDF operators and color spaces once. Its
-            // supported fill commands can use the independent geometry path.
-            return [self initWithDevice:device bounds:bounds paper:paper paperRecording:recorded
-                                    ink:ink error:error];
+            backdrop=[[NFPDFBackdrop alloc] initWithDevice:device recordings:copies];
         }
     }
     return [self initWithDevice:device bounds:bounds paper:paper PDFPaints:pdfPaint
-                       backdrop:nil ink:ink error:error];
+                       backdrop:backdrop ink:ink error:error];
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device bounds:(CGRect)bounds paper:(CGColorRef)paper

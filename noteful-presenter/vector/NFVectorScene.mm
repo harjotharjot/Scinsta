@@ -195,8 +195,16 @@ fragment float4 vectorFragment(RasterPoint point [[stage_in]],
                                device const uint *indices [[buffer(5)]]) {
     VisiblePaint instance=visible[point.index];
     Primitive paint=paints[instance.primitive];
-    float2 low=(max(point.position.xy-.5,instance.clip.xy)-instance.origin)*camera.inverseScale;
-    float2 high=(min(point.position.xy+.5,instance.clip.zw)-instance.origin)*camera.inverseScale;
+    float2 sampleLow=max(point.position.xy-.5,instance.clip.xy);
+    float2 sampleHigh=min(point.position.xy+.5,instance.clip.zw);
+    if (paint.binCount==0) {
+        // A rectangular fill covers exactly the overlap with this pixel.
+        float2 extent=max(float2(0),sampleHigh-sampleLow);
+        float alpha=paint.color.a*extent.x*extent.y;
+        return float4(paint.color.rgb*alpha,alpha);
+    }
+    float2 low=(sampleLow-instance.origin)*camera.inverseScale;
+    float2 high=(sampleHigh-instance.origin)*camera.inverseScale;
     low=max(low,float2(0));
     high=min(high,paint.extent);
     if (any(high<=low)) return float4(0);
@@ -284,6 +292,11 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
         if (CGRectIsEmpty(clip)) continue;
         simd_float4 color;
         if (!convertColor(paint.color,&color)) return nil;
+        if (CGPathIsRect(paint.outline,NULL)) {
+            primitives.push_back({color,{(float)bounds.size.width,(float)bounds.size.height},0,0,0});
+            _references.push_back({bounds,clip,paint.blend});
+            continue;
+        }
         Contours geometry;
         geometry.origin={bounds.origin.x,bounds.origin.y};
         CGPathApply(paint.outline,&geometry,visitElement);
@@ -306,7 +319,14 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
         _references.push_back({bounds,clip,paint.blend});
     }
     if (primitives.empty()) return self;
-    if (indices.empty()) return nil;
+    if (indices.empty()) {
+        if (!curves.empty()) return nil;
+        // Metal still requires bound buffers for the fragment arguments of
+        // the curve branch when every primitive is a rectangle.
+        curves.emplace_back();
+        bins.emplace_back();
+        indices.push_back(0);
+    }
     _primitives=[device newBufferWithBytes:primitives.data() length:primitives.size()*sizeof(Primitive) options:MTLResourceStorageModeShared];
     _curves=[device newBufferWithBytes:curves.data() length:curves.size()*sizeof(Curve) options:MTLResourceStorageModeShared];
     _bins=[device newBufferWithBytes:bins.data() length:bins.size()*sizeof(nf::Bin) options:MTLResourceStorageModeShared];

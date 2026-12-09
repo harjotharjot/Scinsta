@@ -429,16 +429,18 @@ int main(void) {
             for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
             CGPDFDocumentRelease(composite);
         }
-        CGPDFDocumentRef resolvedPDF=makePDF(@"/DeviceRGB cs 0.78 0.66 0.35 sc 12 17 159 108 re f "
-                                            @"q /G1 gs 0.18 0.62 0.74 sc 55 31 65 56 re f Q");
+        CGPDFDocumentRef resolvedPDF=makePDF(@"/RGB cs 0.78 0.66 0.35 sc 12 17 159 108 re f "
+                                            @"q /G1 gs 0.18 0.62 0.74 sc 55 31 65 56 re f Q "
+                                            @"/DeviceGray CS 0.6 SC 2 w 32 39 73 54 re S",@"",
+                                            @"/ColorSpace << /RGB /DeviceRGB >>");
         CGPDFPageRef resolved=CGPDFDocumentGetPage(resolvedPDF,1);
-        assert(!NFReadVectorPDFPage(resolved,NULL,NULL));
+        assert(NFReadVectorPDFPage(resolved,NULL,NULL).count==3);
         NFIndependentPage *resolvedPage=[[NFIndependentPage alloc] initWithDevice:device
             bounds:CGRectMake(0,0,200,150) paper:paper PDFPage:resolved ink:sample error:&error];
         assert(resolvedPage&&!resolvedPage.requiresBackdropRasterization);
         for (CGRect rect:cameras) checkViewport(resolvedPage,queue,texture,sample,rect,resolved);
         CGPDFDocumentRelease(resolvedPDF);
-        printf("checked_pdf_color_operators_resolved_to_native_vector_fills\n");
+        printf("checked_pdf_color_space_and_component_operators\n");
         CGColorRelease(paper);
         printf("checking_rotated_and_cropped_pdf_placement\n");
         checkPlacedPDF(device,queue,texture,sample);
