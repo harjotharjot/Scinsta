@@ -39,5 +39,8 @@ typedef NS_ENUM(NSUInteger,NFVectorBlend) {
                 texture:(id<MTLTexture>)texture
           commandBuffer:(id<MTLCommandBuffer>)commands
         loadBackground:(BOOL)loadBackground;
+// Read the exact matching backdrop pixels in the same render pass as ink.
+- (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
+          commandBuffer:(id<MTLCommandBuffer>)commands backdrop:(id<MTLTexture>)backdrop;
 @end
 NS_ASSUME_NONNULL_END

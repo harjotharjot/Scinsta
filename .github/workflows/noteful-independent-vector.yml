@@ -1,7 +1,7 @@
 name: Noteful independent vector engine
 on:
   push:
-    branches: [noteful-native-display-list, noteful-camera-settle]
+    branches: [noteful-native-display-list, noteful-camera-settle, noteful-fused-backdrop]
     paths:
       - '.github/workflows/noteful-independent-vector.yml'
       - 'noteful-presenter/vector/**'

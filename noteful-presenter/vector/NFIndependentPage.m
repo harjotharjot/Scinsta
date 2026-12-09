@@ -361,13 +361,20 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
         return NFIndependentFrameInvalidTarget;
     NFPDFFrame *pdfFrame=prepared.frame;
     const uint64_t reservation=prepared.reservation;
-    if (![pdfFrame encodeBlitToTexture:texture commandBuffer:commands])
-        return NFIndependentFramePDFTransferFailed;
-    // The upload buffers are free as soon as the drawable's blit completes.
     id<MTLSharedEvent> transfer=pdfFrame.transferDone;
-    if (transfer) [commands encodeSignalEvent:transfer value:reservation];
-    if (![_scene encodeViewport:prepared.viewport texture:texture commandBuffer:commands loadBackground:YES])
-        return NFIndependentFrameInkEncodingFailed;
+    if (pdfFrame.quartz) {
+        // Avoid a full target copy followed by an attachment load. The
+        // backdrop stays reserved until the render pass has finished reading.
+        if (![_scene encodeViewport:prepared.viewport texture:texture commandBuffer:commands
+                           backdrop:pdfFrame.quartz.texture]) return NFIndependentFrameInkEncodingFailed;
+        if (transfer) [commands encodeSignalEvent:transfer value:reservation];
+    } else {
+        if (![pdfFrame encodeBlitToTexture:texture commandBuffer:commands])
+            return NFIndependentFramePDFTransferFailed;
+        if (transfer) [commands encodeSignalEvent:transfer value:reservation];
+        if (![_scene encodeViewport:prepared.viewport texture:texture commandBuffer:commands loadBackground:YES])
+            return NFIndependentFrameInkEncodingFailed;
+    }
     prepared.encoded=YES;
     [commands addCompletedHandler:^(__unused id<MTLCommandBuffer> complete) {
         // Keep the reservation alive through completion on devices without

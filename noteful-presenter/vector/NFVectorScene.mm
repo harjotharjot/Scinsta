@@ -219,6 +219,14 @@ fragment float4 vectorFragment(RasterPoint point [[stage_in]],
     float alpha=paint.color.a*clamp(covered*.25*height/camera.inverseScale.x,0.,1.);
     return float4(paint.color.rgb*alpha,alpha);
 }
+vertex float4 backdropVertex(uint i [[vertex_id]]) {
+    constexpr float2 points[]={{-1,-1},{3,-1},{-1,3}};
+    return float4(points[i],0,1);
+}
+fragment float4 backdropFragment(float4 position [[position]],
+                                  texture2d<float,access::read> source [[texture(0)]]) {
+    return source.read(uint2(position.xy));
+}
 )metal";
 
 static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrary> library,
@@ -242,6 +250,7 @@ static id<MTLRenderPipelineState> makePipeline(id<MTLDevice> device,id<MTLLibrar
 
 @interface NFVectorPipelines : NSObject
 @property(nonatomic,copy) NSArray<id<MTLRenderPipelineState>> *states;
+@property(nonatomic,strong) id<MTLRenderPipelineState> backdropState;
 @end
 @implementation NFVectorPipelines
 @end
@@ -266,10 +275,22 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
             [states addObject:state];
         }
         compiled.states=states;
+        MTLRenderPipelineDescriptor *background=[MTLRenderPipelineDescriptor new];
+        background.vertexFunction=[library newFunctionWithName:@"backdropVertex"];
+        background.fragmentFunction=[library newFunctionWithName:@"backdropFragment"];
+        background.colorAttachments[0].pixelFormat=MTLPixelFormatBGRA8Unorm;
+        compiled.backdropState=[device newRenderPipelineStateWithDescriptor:background error:error];
+        if (!compiled.backdropState) return nil;
         [cache setObject:compiled forKey:device];
         return compiled;
     }
 }
+
+@interface NFVectorScene ()
+- (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
+          commandBuffer:(id<MTLCommandBuffer>)commands loadBackground:(BOOL)loadBackground
+               backdrop:(nullable id<MTLTexture>)backdrop;
+@end
 
 @implementation NFVectorScene {
     id<MTLDevice> _device;
@@ -323,7 +344,10 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
                               firstBin,count,(uint32_t)paint.evenOdd});
         _references.push_back({bounds,clip,paint.blend});
     }
-    if (primitives.empty()) return self;
+    if (primitives.empty()) {
+        _pipelines=devicePipelines(device,error);
+        return _pipelines?self:nil;
+    }
     if (indices.empty()) {
         if (!curves.empty()) return nil;
         // Metal still requires bound buffers for the fragment arguments of
@@ -352,6 +376,21 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
 
 - (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
           commandBuffer:(id<MTLCommandBuffer>)commands loadBackground:(BOOL)loadBackground {
+    return [self encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:loadBackground backdrop:nil];
+}
+
+- (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
+          commandBuffer:(id<MTLCommandBuffer>)commands backdrop:(id<MTLTexture>)backdrop {
+    if (!backdrop || backdrop==texture || backdrop.device!=texture.device ||
+        backdrop.width!=texture.width || backdrop.height!=texture.height || backdrop.sampleCount!=1 ||
+        backdrop.textureType!=MTLTextureType2D || backdrop.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
+        !(backdrop.usage&MTLTextureUsageShaderRead) || backdrop.framebufferOnly) return NO;
+    return [self encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:NO backdrop:backdrop];
+}
+
+- (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
+          commandBuffer:(id<MTLCommandBuffer>)commands loadBackground:(BOOL)loadBackground
+               backdrop:(id<MTLTexture>)backdrop {
     if (!finiteRect(viewport) || !texture || !commands || texture.device!=_device ||
         commands.device!=_device || texture.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
         texture.sampleCount!=1 || !(texture.usage&MTLTextureUsageRenderTarget)) return NO;
@@ -385,11 +424,17 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
     }
     MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture=texture;
-    pass.colorAttachments[0].loadAction=loadBackground?MTLLoadActionLoad:MTLLoadActionClear;
+    pass.colorAttachments[0].loadAction=backdrop?MTLLoadActionDontCare:
+        (loadBackground?MTLLoadActionLoad:MTLLoadActionClear);
     pass.colorAttachments[0].storeAction=MTLStoreActionStore;
     pass.colorAttachments[0].clearColor=_background;
     id<MTLRenderCommandEncoder> encoder=[commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return NO;
+    if (backdrop) {
+        [encoder setRenderPipelineState:_pipelines.backdropState];
+        [encoder setFragmentTexture:backdrop atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
     if (encoded) {
         [encoder setVertexBuffer:encoded offset:0 atIndex:0];
         [encoder setVertexBytes:&camera length:sizeof(camera) atIndex:1];
