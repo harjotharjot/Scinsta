@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 static CGColorRef color(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
@@ -57,14 +58,31 @@ static void checkViewport(id scene,id<MTLCommandQueue> queue,id<MTLTexture> text
     NSUInteger width=texture.width,height=texture.height;
     id<MTLCommandBuffer> commands=[queue commandBuffer];
     assert([scene encodeViewport:viewport texture:texture commandBuffer:commands]);
+    const size_t stride=width*4;
+    // A drawable can have private GPU storage. Read back its completed pixels
+    // through a blit rather than testing only CPU-readable render targets.
+    const size_t readbackStride=(stride+255)&~size_t(255);
+    id<MTLBuffer> readback=nil;
+    if (texture.storageMode==MTLStorageModePrivate) {
+        readback=[texture.device newBufferWithLength:readbackStride*height options:MTLResourceStorageModeShared];
+        assert(readback);
+        id<MTLBlitCommandEncoder> blit=[commands blitCommandEncoder];
+        assert(blit);
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                   sourceSize:MTLSizeMake(width,height,1) toBuffer:readback destinationOffset:0
+           destinationBytesPerRow:readbackStride destinationBytesPerImage:readbackStride*height];
+        [blit endEncoding];
+    }
     [commands commit];
     [commands waitUntilCompleted];
     assert(commands.status==MTLCommandBufferStatusCompleted);
 
-    const size_t stride=width*4;
     std::vector<uint8_t> actual(stride*height),expected(stride*height);
-    [texture getBytes:actual.data() bytesPerRow:stride
-           fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
+    if (readback) {
+        const uint8_t *source=static_cast<const uint8_t *>(readback.contents);
+        for (NSUInteger y=0;y<height;y++) std::memcpy(actual.data()+y*stride,source+y*readbackStride,stride);
+    } else [texture getBytes:actual.data() bytesPerRow:stride
+                  fromRegion:MTLRegionMake2D(0,0,width,height) mipmapLevel:0];
     CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef context=CGBitmapContextCreate(expected.data(),width,height,8,stride,space,
                                   kCGBitmapByteOrder32Little|kCGImageAlphaPremultipliedFirst);
@@ -398,8 +416,15 @@ static void benchmarkCamera(id<MTLDevice> device,id<MTLCommandQueue> queue) {
     NSError *error=nil;
     NFVectorScene *scene=[[NFVectorScene alloc] initWithDevice:device paints:paints
                                                        background:background error:&error];
-    CGColorRelease(background);
     assert(scene);
+    CGPDFDocumentRef complexDocument=makePDF(@"0.4 0.65 0.8 rg 0 0 200 150 re f "
+        "q /G3 gs 0.9 0.13 0.4 rg 32 32 130 56 re f Q");
+    NFIndependentPage *complexPage=[[NFIndependentPage alloc] initWithDevice:device
+        bounds:CGRectMake(0,0,840,1050) paper:background PDFPage:CGPDFDocumentGetPage(complexDocument,1)
+        ink:paints error:&error];
+    CGPDFDocumentRelease(complexDocument);
+    CGColorRelease(background);
+    assert(complexPage&&complexPage.requiresBackdropRasterization);
     MTLTextureDescriptor *descriptor=[MTLTextureDescriptor
         texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:2732 height:2048 mipmapped:NO];
     descriptor.storageMode=MTLStorageModePrivate;
@@ -427,6 +452,30 @@ static void benchmarkCamera(id<MTLDevice> device,id<MTLCommandQueue> queue) {
     printf("camera_frames=%zu offscreen_p50_ms=%.3f offscreen_p95_ms=%.3f over_16_7ms=%lu "
            "persistent_bytes=%lu\n",timings.size(),timings[timings.size()/2],
            timings[(timings.size()*95)/100],(unsigned long)over,(unsigned long)scene.residentGeometryBytes);
+    // Complex PDF compositing is a separate workload: measure its complete
+    // rendering path on a full-size private target with abrupt zoom reversals.
+    timings.clear();
+    const CGFloat zooms[]={1,12,1.1,9.4,2.1,10.5,1.25,9,1,4.7,1.15,11.4,2.3,9.4,1.15,12};
+    for (NSUInteger frame=0;frame<32;frame++) {
+        @autoreleasepool {
+            CGFloat zoom=zooms[frame%(sizeof(zooms)/sizeof(zooms[0]))];
+            CGFloat w=840/zoom,h=1050/zoom;
+            CGRect camera=CGRectMake((840-w)*(.5+.3*cos(frame*1.7)),
+                                     (1050-h)*(.5+.27*sin(frame*2.1)),w,h);
+            CFTimeInterval start=CACurrentMediaTime();
+            id<MTLCommandBuffer> commands=[queue commandBuffer];
+            assert([complexPage encodeViewport:camera texture:texture commandBuffer:commands]);
+            [commands commit];
+            [commands waitUntilCompleted];
+            assert(commands.status==MTLCommandBufferStatusCompleted);
+            if (frame>=2) timings.push_back((CACurrentMediaTime()-start)*1000);
+        }
+    }
+    std::sort(timings.begin(),timings.end());
+    over=std::count_if(timings.begin(),timings.end(),[](double ms){return ms>16.667;});
+    printf("complex_pdf_camera_frames=%zu offscreen_p50_ms=%.3f offscreen_p95_ms=%.3f max_ms=%.3f over_16_7ms=%lu quartz_preparations=%zu\n",
+           timings.size(),timings[timings.size()/2],timings[(timings.size()*95)/100],timings.back(),
+           (unsigned long)over,complexPage.quartzMetalBackdropPreparations);
 }
 
 static void checkThinInk(id<MTLDevice> device,id<MTLCommandQueue> queue,id<MTLTexture> texture) {
@@ -513,7 +562,18 @@ int main(void) {
             if (needsSystemPDF) checkBackdropCancellation(combined,queue,texture);
             printf("checking_pdf_with_graphics_state=%s system_pdf=%d\n",graphicsState.UTF8String,needsSystemPDF);
             for (CGRect rect:cameras) checkViewport(combined,queue,texture,sample,rect,page);
-            if (needsSystemPDF) printf("quartz_metal_backdrop_preparations=%zu\n",combined.quartzMetalBackdropPreparations);
+            if (needsSystemPDF) {
+                MTLTextureDescriptor *privateDesc=[MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                    width:texture.width height:texture.height mipmapped:NO];
+                privateDesc.storageMode=MTLStorageModePrivate;
+                privateDesc.usage=MTLTextureUsageRenderTarget;
+                id<MTLTexture> privateTexture=[device newTextureWithDescriptor:privateDesc];
+                assert(privateTexture);
+                for (CGRect rect:cameras) checkViewport(combined,queue,privateTexture,sample,rect,page);
+                printf("checked_complex_pdf_private_target_pixel_parity\n");
+                printf("quartz_metal_backdrop_preparations=%zu\n",combined.quartzMetalBackdropPreparations);
+            }
             CGPDFDocumentRelease(composite);
         }
         CGPDFDocumentRef resolvedPDF=makePDF(@"/RGB cs 0.78 0.66 0.35 sc 12 17 159 108 re f "
