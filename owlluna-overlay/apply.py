@@ -253,3 +253,58 @@ edit("OwlLuna/Canvas/PageStack.swift", [
         guard !isBaking else { return }
         isPinching = false''')
 ])
+
+# Keep outer scrolling and PencilKit's inner UIScrollViews separate. At high zoom
+# a canvas placement must not recursively trigger page-stack layout or re-baking.
+edit("OwlLuna/Canvas/PageStack.swift", [
+('    func viewForZooming(in scrollView: UIScrollView) -> UIView? { contentView }',
+ '    func viewForZooming(in scrollView: UIScrollView) -> UIView? { scrollView === self.scrollView ? contentView : nil }'),
+('''    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isBaking else { return }''','''    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === self.scrollView, !isBaking else { return }'''),
+('''    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        pendingPage = nil''','''    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        guard scrollView === self.scrollView, !isBaking else { return }
+        pendingPage = nil'''),
+('''    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        session.pageTouchRevision''','''    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        guard scrollView === self.scrollView, !isBaking else { return }
+        session.pageTouchRevision'''),
+('''    func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+        endPullLift''','''    func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>) {
+        guard scrollView === self.scrollView, !isBaking else { return }
+        endPullLift'''),
+('''    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if finishEndPull()''','''    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard scrollView === self.scrollView, !isBaking else { return }
+        if finishEndPull()'''),
+('''    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        guard !isBaking else { return }''','''    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        guard scrollView === self.scrollView, !isBaking else { return }'''),
+('''    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        guard !isBaking else { return }''','''    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        guard scrollView === self.scrollView, !isBaking else { return }'''),
+('''    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        guard !isBaking else { return }''','''    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        guard scrollView === self.scrollView, !isBaking else { return }'''),
+('        scrollView.bouncesZoom = true','        scrollView.bouncesZoom = false'),
+('''        let width = area.width / ((frame.width + margin * 2) * fitScale)
+        return fit == .width ? width : min(width, area.height / ((frame.height + margin * 2) * fitScale))''',
+ '''        let width = area.width / (frame.width * fitScale)
+        return fit == .width ? width : min(area.width / ((frame.width + margin * 2) * fitScale), area.height / ((frame.height + margin * 2) * fitScale))'''),
+('let height = min(area.height / ((frame.height + PageStackLayout.margin * 2) * fitScale), maximumZoom)',
+ 'let height = min(area.height / (frame.height * fitScale), maximumZoom)'),
+('canvas.place(frame: target, content: size, offset: target.origin, scale: s, pinch: isPinching ? scrollView.zoomScale : nil)',
+ 'canvas.place(frame: target, content: size, offset: target.origin, scale: s, pinch: nil)')
+])
+
+# Disable only the native handwriting long-press menu. OwlLuna's explicit lasso
+# overlay remains intact, as do the normal Pencil drawing and eraser gestures.
+edit("OwlLuna/Canvas/StrokeHold.swift", [
+('            recognizer.require(toFail: self)\n            found += 1',
+ '            recognizer.require(toFail: self)\n            recognizer.isEnabled = false\n            found += 1'),
+('            recognizer.isEnabled = false\n            recognizer.isEnabled = true',
+ '            recognizer.isEnabled = false'),
+('        state = hold.isLoneFinger ? .failed : .began',
+ '        state = .began')
+])
