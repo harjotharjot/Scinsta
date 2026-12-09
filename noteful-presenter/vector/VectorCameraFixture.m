@@ -29,7 +29,7 @@ static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
     return result;
 }
 
-static CGPDFDocumentRef fixturePDF(BOOL complex) {
+static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     NSMutableData *contents=[NSMutableData data];
     CGDataConsumerRef consumer=CGDataConsumerCreateWithCFData((__bridge CFMutableDataRef)contents);
     CGRect box=CGRectMake(0,0,840,1050);
@@ -39,7 +39,7 @@ static CGPDFDocumentRef fixturePDF(BOOL complex) {
     // variant exercises the native vector route with the same geometry.
     CGContextSetRGBFillColor(context,.7,.87,.90,1);
     CGContextFillRect(context,CGRectMake(16,80,780,310));
-    CGContextSetBlendMode(context,complex?kCGBlendModeScreen:kCGBlendModeMultiply);
+    CGContextSetBlendMode(context,needsRasterization?kCGBlendModeScreen:kCGBlendModeMultiply);
     CGContextSetRGBFillColor(context,.9,.55,.67,.61);
     CGContextFillEllipseInRect(context,CGRectMake(175,104,510,180));
     CGPDFContextEndPage(context);
