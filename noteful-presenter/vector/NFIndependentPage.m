@@ -311,7 +311,7 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     BOOL rendered;
     @synchronized (backdrop.recordings) {
         if (frame.quartz) {
-            [frame.quartz renderViewport:viewport clip:_bounds background:_paper];
+            [frame.quartz renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
             backdrop.quartzMetalPreparations++;
             rendered=YES;
         } else rendered=[frame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];

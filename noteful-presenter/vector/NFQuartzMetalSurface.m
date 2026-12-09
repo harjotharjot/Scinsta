@@ -118,15 +118,19 @@ static BOOL canUseQuartzMetal(id<MTLDevice> device) {
     if (_context) CGContextRelease(_context);
 }
 
-- (void)renderViewport:(CGRect)viewport clip:(CGRect)clip background:(CGColorRef)background {
+- (void)renderViewport:(CGRect)viewport modelYDown:(BOOL)yDown
+                  clip:(CGRect)clip background:(CGColorRef)background {
     const CGRect output=CGRectMake(0,0,_texture.width,_texture.height);
     CGContextSaveGState(_context);
-    CGContextSetBlendMode(_context,kCGBlendModeCopy);
-    CGContextSetFillColorWithColor(_context,background);
-    CGContextFillRect(_context,output);
+    if (background) {
+        CGContextSetBlendMode(_context,kCGBlendModeCopy);
+        CGContextSetFillColorWithColor(_context,background);
+        CGContextFillRect(_context,output);
+    } else CGContextClearRect(_context,output);
     CGContextSetBlendMode(_context,kCGBlendModeNormal);
-    CGContextTranslateCTM(_context,0,output.size.height);
-    CGContextScaleCTM(_context,output.size.width/viewport.size.width,-output.size.height/viewport.size.height);
+    if (yDown) CGContextTranslateCTM(_context,0,output.size.height);
+    CGFloat sy=output.size.height/viewport.size.height;
+    CGContextScaleCTM(_context,output.size.width/viewport.size.width,yDown?-sy:sy);
     CGContextTranslateCTM(_context,-viewport.origin.x,-viewport.origin.y);
     CGContextClipToRect(_context,clip);
     [_recording drawInContext:_context];

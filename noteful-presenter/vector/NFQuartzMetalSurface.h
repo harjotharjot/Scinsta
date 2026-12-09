@@ -11,7 +11,8 @@ NS_ASSUME_NONNULL_BEGIN
                                recording:(NFNativeDisplayList *)recording;
 - (instancetype)init NS_UNAVAILABLE;
 @property(nonatomic,readonly) id<MTLTexture> texture;
-- (void)renderViewport:(CGRect)viewport clip:(CGRect)clip background:(CGColorRef)background;
+- (void)renderViewport:(CGRect)viewport modelYDown:(BOOL)yDown
+                  clip:(CGRect)clip background:(nullable CGColorRef)background;
 @end
 
 NS_ASSUME_NONNULL_END

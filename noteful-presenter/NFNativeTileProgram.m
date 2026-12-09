@@ -56,6 +56,11 @@ static BOOL isSupportedBitmap(CGContextRef bitmap) {
     if (_color) CGColorSpaceRelease(_color);
 }
 
+- (BOOL)opaqueTarget {
+    CGImageAlphaInfo alpha=_bitmapInfo&kCGBitmapAlphaInfoMask;
+    return alpha==kCGImageAlphaNoneSkipFirst||alpha==kCGImageAlphaNoneSkipLast;
+}
+
 - (void)replayInContext:(CGContextRef)context tileRect:(CGRect)tileRect {
     if (!context||CGRectIsEmpty(tileRect)||CGRectIsInfinite(tileRect)) return;
     CGContextSaveGState(context);
@@ -78,8 +83,7 @@ static BOOL isSupportedBitmap(CGContextRef bitmap) {
         CGContextSetBlendMode(reference,kCGBlendModeCopy);
         CGContextSetInterpolationQuality(reference,kCGInterpolationNone);
         CGContextDrawImage(reference,tile,image);
-        CGImageAlphaInfo alpha=_bitmapInfo&kCGBitmapAlphaInfoMask;
-        if (alpha==kCGImageAlphaNoneSkipFirst || alpha==kCGImageAlphaNoneSkipLast) {
+        if (self.opaqueTarget) {
             CGContextSetRGBFillColor(candidate,0,0,0,1);
             CGContextFillRect(candidate,tile);
         }

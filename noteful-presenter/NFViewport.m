@@ -19,6 +19,7 @@
 #if NF_ENABLE_INDEPENDENT_COMPARE
 #import "NFNativeTileCapture.h"
 #import "vector/NFIndependentPage.h"
+#import "vector/NFQuartzMetalSurface.h"
 #import "vector/NFVectorDisplayList.h"
 #endif
 #endif
@@ -38,7 +39,7 @@ static uint64_t jobNumber;
 static double renderLatency=.035;
 // Main-thread instrumentation; bounded memory, no I/O in the rendering loop.
 typedef struct { double t,a,b,c,d; uint64_t layer; uint32_t frame; uint16_t event; } NFEvent;
-enum { NF_CAP=100000, NF_EVENT_COUNT=90 };
+enum { NF_CAP=100000, NF_EVENT_COUNT=92 };
 static NFEvent events[NF_CAP];
 static NSUInteger nEvents, dropped;
 static uint32_t diagFrame;
@@ -64,7 +65,8 @@ static NSString *const eventNames[] = {
  @"drawable_submitted",@"drawable_busy",@"drawable_unavailable",
  @"drawable_superseded",@"drawable_presented",@"drawable_hidden",
  @"native_grid_checked",@"native_revision_reset",@"drawable_fallback",@"drawable_camera",@"drawable_committed",@"drawable_discarded",@"drawable_partial",@"drawable_gpu_completed",@"drawable_behind_native",@"drawable_acquired",
- @"independent_native_source",@"independent_native_pixels",@"native_producer_armed",@"native_producer_pixels"
+ @"independent_native_source",@"independent_native_pixels",@"native_producer_armed",@"native_producer_pixels",
+ @"native_producer_gpu_pixels",@"native_producer_gpu_pixels_on_top"
 };
 _Static_assert(sizeof(eventNames)/sizeof(eventNames[0])==NF_EVENT_COUNT,"Viewport event table size");
 static void ev(unsigned code, CALayer *layer,double a,double b,double c,double d){
@@ -1091,12 +1093,51 @@ static UILabel *diagLabel;
 static NSUInteger startSuccess, startFailure;
 static uint64_t initialCounts[NF_EVENT_COUNT];
 #if NF_ENABLE_INDEPENDENT_COMPARE
+static NFNativeTileComparison compareQuartzProducer(NFNativeTileProgram *program,CGImageRef image) {
+  NFNativeTileComparison none={0};
+  size_t width=program.width,height=program.height;
+  if (!image||width<5||height<5||width*height>2000000) return none;
+  id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+  NFQuartzMetalSurface *surface=[[NFQuartzMetalSurface alloc] initWithDevice:device width:width height:height
+                                                                  recording:program.commands];
+  id<MTLCommandQueue> queue=[device newCommandQueue];
+  if (!surface||!queue) return none;
+  size_t stride=(width*4+255)&~(size_t)255;
+  __attribute__((objc_precise_lifetime)) id<MTLBuffer> pixels=
+      [device newBufferWithLength:stride*height options:MTLResourceStorageModeShared];
+  if (!pixels) return none;
+  CGRect grid=CGRectMake(0,0,width,height);
+  CGColorRef background=program.opaqueTarget?CGColorGetConstantColor(kCGColorBlack):NULL;
+  [surface renderViewport:grid modelYDown:NO clip:grid background:background];
+  id<MTLCommandBuffer> command=[queue commandBuffer];
+  id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
+  if (!blit) return none;
+  [blit copyFromTexture:surface.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+             sourceSize:MTLSizeMake(width,height,1) toBuffer:pixels destinationOffset:0
+     destinationBytesPerRow:stride destinationBytesPerImage:stride*height];
+  [blit endEncoding];
+  [command commit];
+  [command waitUntilCompleted];
+  if (command.status!=MTLCommandBufferStatusCompleted) return none;
+  NSData *data=[NSData dataWithBytesNoCopy:pixels.contents length:stride*height freeWhenDone:NO];
+  return NFCompareNativeTilePixels(image,data,stride);
+}
+
 static void armNativeProducerCheck(CFTimeInterval session,BOOL requireObjectOnTop) {
   BOOL armed=initStatus==5&&NFRequestNativeTileComparison(requireObjectOnTop,
       ^(CGImageRef image,NFNativeTileProgram *program,BOOL exact,BOOL hasOnTop) {
         if (!capturing||epoch!=session) return;
         double pixels=image?(double)CGImageGetWidth(image)*CGImageGetHeight(image):0;
         ev(89,nil,pixels,exact,hasOnTop,program.commands.entryCount);
+        if (exact && image && program) {
+          UIImage *source=[UIImage imageWithCGImage:image];
+          dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+            NFNativeTileComparison gpu=compareQuartzProducer(program,source.CGImage);
+            dispatch_async(dispatch_get_main_queue(),^{
+              if (capturing&&epoch==session) ev(hasOnTop?91:90,nil,gpu.pixels,gpu.different,gpu.interior,gpu.textured);
+            });
+          });
+        }
         if (!hasOnTop&&!requireObjectOnTop) armNativeProducerCheck(session,YES);
       });
   ev(88,nil,armed,requireObjectOnTop,0,0);

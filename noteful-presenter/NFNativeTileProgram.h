@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface NFNativeTileProgram : NSObject
 @property(nonatomic,readonly) size_t width, height;
 @property(nonatomic,readonly) float density;
+@property(nonatomic,readonly) BOOL opaqueTarget;
 @property(nonatomic,readonly) NFNativeDisplayList *commands;
 
 + (nullable instancetype)recordInBitmap:(CGContextRef)bitmap
