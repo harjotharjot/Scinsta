@@ -4,6 +4,7 @@ on:
     branches: [noteful-source-integration]
     paths:
       - 'noteful-presenter/integration/**'
+      - 'noteful-presenter/NFDrawablePresenter.*'
       - '.github/workflows/noteful-source-integration.yml'
 permissions:
   contents: read
@@ -18,8 +19,8 @@ jobs:
           root=noteful-presenter
           mkdir -p "$RUNNER_TEMP/nf-integration-objects" out/include/vector out/include/integration
           obj="$RUNNER_TEMP/nf-integration-objects"
-          flags=(-arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror)
-          for file in "$root/integration/NFSourceRenderCoordinator.m" "$root/integration/NFSourcePageFidelity.m" "$root/NFNativeTileCheck.m" "$root/vector/NFVectorCameraView.m" "$root/vector/NFIndependentPage.m" "$root/vector/NFQuartzMetalSurface.m" "$root/vector/NFVectorDisplayList.m" "$root/NFNativeDisplayList.m" "$root/NFParallelDisplayList.m"; do
+          flags=(-arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -DNF_ENABLE_INDEPENDENT_LAYER=1)
+          for file in "$root/integration/NFSourceRenderCoordinator.m" "$root/integration/NFSourcePageFidelity.m" "$root/NFNativeTileCheck.m" "$root/NFDrawablePresenter.m" "$root/vector/NFVectorCameraView.m" "$root/vector/NFIndependentPage.m" "$root/vector/NFQuartzMetalSurface.m" "$root/vector/NFVectorDisplayList.m" "$root/NFNativeDisplayList.m" "$root/NFParallelDisplayList.m"; do
             xcrun --sdk iphoneos clang "${flags[@]}" -c "$file" -o "$obj/$(basename "$file" .m).o"
           done
           for file in "$root/vector/NFVectorScene.mm" "$root/vector/NFVectorPDF.mm" "$root/vector/NFInkOutline.mm"; do
