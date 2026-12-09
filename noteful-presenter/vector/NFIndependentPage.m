@@ -4,20 +4,40 @@
 #import "NFQuartzMetalSurface.h"
 #import "../NFParallelDisplayList.h"
 #import <math.h>
+#import <TargetConditionals.h>
 
 @interface NFPDFFrame : NSObject
 @property(nonatomic,strong) NFParallelDisplayList *target;
+@property(nonatomic,strong) NFQuartzMetalSurface *quartz;
 @property(nonatomic,strong) id<MTLSharedEvent> transferDone;
 @property(nonatomic) uint64_t reservation;
 @property(nonatomic) BOOL inFlight;
+- (BOOL)matchesWidth:(NSUInteger)width height:(NSUInteger)height;
+- (BOOL)encodeBlitToTexture:(id<MTLTexture>)texture commandBuffer:(id<MTLCommandBuffer>)commands;
 @end
 @implementation NFPDFFrame
+- (BOOL)matchesWidth:(NSUInteger)width height:(NSUInteger)height {
+    return _quartz ? _quartz.texture.width==width&&_quartz.texture.height==height :
+        _target.width==width&&_target.height==height;
+}
+
+- (BOOL)encodeBlitToTexture:(id<MTLTexture>)texture commandBuffer:(id<MTLCommandBuffer>)commands {
+    if (!_quartz) return [_target encodeBlitToTexture:texture commandBuffer:commands];
+    if (texture.framebufferOnly||texture.pixelFormat!=MTLPixelFormatBGRA8Unorm||texture.sampleCount!=1||
+        texture.textureType!=MTLTextureType2D||![self matchesWidth:texture.width height:texture.height]) return NO;
+    id<MTLBlitCommandEncoder> blit=[commands blitCommandEncoder];
+    if (!blit) return NO;
+    [blit copyFromTexture:_quartz.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+               sourceSize:MTLSizeMake(texture.width,texture.height,1) toTexture:texture
+         destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+    [blit endEncoding];
+    return YES;
+}
 @end
 
 @interface NFPDFBackdrop : NSObject
 @property(nonatomic,readonly) id<MTLDevice> device;
 @property(nonatomic,readonly) NSArray<NFNativeDisplayList *> *recordings;
-@property(nonatomic,readonly) BOOL supportsDirectQuartz;
 @property(atomic) NSUInteger quartzMetalPreparations;
 - (instancetype)initWithDevice:(id<MTLDevice>)device recordings:(NSArray<NFNativeDisplayList *> *)recordings;
 - (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height
@@ -33,7 +53,6 @@
     if (!(self=[super init])) return nil;
     _device=device;
     _recordings=recordings;
-    _supportsDirectQuartz=[NFQuartzMetalSurface supportsDevice:device];
     _frames=[NSMutableArray arrayWithCapacity:3];
     return self;
 }
@@ -45,7 +64,7 @@
             // Reuse a completed upload even if its completion callback is
             // delayed. Only the command for this reservation can signal it.
             if (frame.inFlight&&frame.transferDone.signaledValue>=frame.reservation) frame.inFlight=NO;
-            if (!frame.inFlight && frame.target.width==width && frame.target.height==height) {
+            if (!frame.inFlight && [frame matchesWidth:width height:height]) {
                 frame.inFlight=YES;
                 frame.reservation++;
                 return frame;
@@ -63,9 +82,11 @@
             return nil;
         }
         NFPDFFrame *frame=[NFPDFFrame new];
-        frame.target=[[NFParallelDisplayList alloc] initWithWidth:width height:height
-                                                         recordings:_recordings metalDevice:_device];
-        if (!frame.target) {
+        frame.quartz=[[NFQuartzMetalSurface alloc] initWithDevice:_device width:width height:height
+                                                        recording:_recordings.firstObject];
+        if (!frame.quartz) frame.target=[[NFParallelDisplayList alloc] initWithWidth:width height:height
+                                                                         recordings:_recordings metalDevice:_device];
+        if (!frame.quartz&&!frame.target) {
             *result=NFIndependentFramePDFTargetAllocationFailed;
             return nil;
         }
@@ -247,7 +268,15 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
 }
 
 - (BOOL)requiresBackdropRasterization { return _PDFBackdrop!=nil; }
-- (BOOL)supportsDirectQuartzBackdrop { return _PDFBackdrop.supportsDirectQuartz; }
+// The simulator has not validated Quartz against a CAMetalDrawable. Keep its
+// asynchronous, pixel-tested staging path rather than probing on the UI thread.
+- (BOOL)supportsDirectQuartzBackdrop {
+#if TARGET_OS_SIMULATOR
+    return NO;
+#else
+    return _PDFBackdrop && [NFQuartzMetalSurface supportsDevice:_device];
+#endif
+}
 - (NSUInteger)quartzMetalBackdropPreparations { return _PDFBackdrop.quartzMetalPreparations; }
 - (NSUInteger)residentGeometryBytes { return _scene.residentGeometryBytes; }
 
@@ -282,6 +311,9 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
                                              commandBuffer:(id<MTLCommandBuffer>)commands {
     if (!self.supportsDirectQuartzBackdrop||!validBounds(viewport)||!texture||texture.device!=_device||
         !commands||commands.device!=_device) return NFIndependentFrameInvalidTarget;
+    // The device probe exercises shared, renderable textures only. A private
+    // drawable is not equivalent; reject it before invoking Quartz.
+    if (texture.storageMode!=MTLStorageModeShared) return NFIndependentFrameQuartzTargetUnsupported;
     NFPDFBackdrop *backdrop=_PDFBackdrop;
     NFQuartzMetalSurface *surface=[[NFQuartzMetalSurface alloc] initWithTexture:texture recording:backdrop.recordings.firstObject];
     if (!surface) return NFIndependentFrameQuartzTargetUnsupported;
@@ -312,7 +344,11 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     prepared.viewport=viewport;
     BOOL rendered;
     @synchronized (backdrop.recordings) {
-        rendered=[frame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
+        if (frame.quartz) {
+            [frame.quartz renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
+            backdrop.quartzMetalPreparations++;
+            rendered=YES;
+        } else rendered=[frame.target renderViewport:viewport modelYDown:YES clip:_bounds background:_paper];
     }
     *result=rendered?NFIndependentFrameEncoded:NFIndependentFramePDFDrawingFailed;
     return rendered?prepared:nil;
@@ -325,7 +361,7 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
         return NFIndependentFrameInvalidTarget;
     NFPDFFrame *pdfFrame=prepared.frame;
     const uint64_t reservation=prepared.reservation;
-    if (![pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands])
+    if (![pdfFrame encodeBlitToTexture:texture commandBuffer:commands])
         return NFIndependentFramePDFTransferFailed;
     // The upload buffers are free as soon as the drawable's blit completes.
     id<MTLSharedEvent> transfer=pdfFrame.transferDone;
