@@ -19,6 +19,12 @@ The host must own the document model and all editing interactions. Supply a dedi
 
 `NFSourceComparePage` now implements the read-only native reference comparison. It rejects missing samples, failed encodes, untextured-only evidence, major interior differences and per-tile differences above 0.5%. It does not certify complete composition, and must run serially before the page is submitted for display. No full host fidelity certification is implemented here. Do not approve snapshots based solely on stroke geometry or approximate colors. PDF placement, all native compositing operations, erasure, opacity, blending, images, text, and live edit overlays must be represented or explicitly rejected.
 
+## Whole-page architecture (V4 experiment)
+
+The independent renderer owns the immutable complete page in model coordinates. Its output is a newly encoded viewport at the device's pixel resolution, not a set of scaled native tile images. Once the page is approved, pan and zoom change the camera only. The V4 experimental handoff now requires complete reference coverage at initial page preparation, compares all reference pixels including edges, and retains the approved page across camera movements; it no longer gates each camera by a sampled tile region or intentionally hides at gesture end. Native reference images are verification inputs only, never independent presentation inputs.
+
+This is not a complete application release. The V4 producer may supply operation-specific drawing elements absent from a page recording, so pixel agreement on an initial reference is not proof of all document semantics. The V4 preview revision counter can also advance for non-edit preview work. Its conservative invalidation remains enabled until a reliable document-only revision signal is established. Rejecting incomplete or changed content is required for fidelity, but any native fallback during a pinch is a failure of the final performance/visual acceptance gate.
+
 ## Integration release gate
 
 - Compile this source against the iOS SDK.
