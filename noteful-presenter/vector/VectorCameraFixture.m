@@ -14,12 +14,15 @@
     NSMutableArray<NSNumber *> *_presentations;
     NSMutableArray<NSNumber *> *_cameraAges;
     NSMutableArray<NSNumber *> *_submissionAges;
+    NSMutableDictionary<NSNumber *,NSNumber *> *_presentedCameras;
     NSMutableDictionary<NSNumber *,NSNumber *> *_shownByRevision;
     NSUInteger _zeroTimestamps,_completedFrames,_failedCommands,_revisionChanges;
     NSUInteger _skips[NFVectorFrameSkipExpiredCamera+1];
     NSUInteger _encodingFailures[NFIndependentFrameInkEncodingFailed+1];
     NFIndependentPage *_original,*_edited,*_erased;
     BOOL _staleRevisionRejected;
+    BOOL _abruptReversals;
+    NSUInteger _cameraUpdates;
 }
 
 static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
@@ -85,7 +88,9 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     }
     CGColorRef background=fixtureColor(.99,.97,.92,1);
     NSError *error=nil;
-    BOOL complexPDF=![NSProcessInfo.processInfo.arguments containsObject:@"--vector-pdf"];
+    NSArray<NSString *> *arguments=NSProcessInfo.processInfo.arguments;
+    BOOL complexPDF=![arguments containsObject:@"--vector-pdf"];
+    _abruptReversals=[arguments containsObject:@"--abrupt-reversals"];
     CGPDFDocumentRef document=fixturePDF(complexPDF);
     CGPDFPageRef pdf=CGPDFDocumentGetPage(document,1);
     CGRect modelBounds=CGRectMake(0,0,840,1050);
@@ -135,13 +140,17 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     _presentations=[NSMutableArray array];
     _cameraAges=[NSMutableArray array];
     _submissionAges=[NSMutableArray array];
+    _presentedCameras=[NSMutableDictionary dictionary];
     _shownByRevision=[NSMutableDictionary dictionary];
     __weak NFVectorFixtureApp *weakSelf=self;
     _view.didPresentFrame=^(uint64_t revision,CFTimeInterval cameraTime,CFTimeInterval time) {
         NFVectorFixtureApp *s=weakSelf;
-        if (!s) return;
+        if (!s || !s->_start || cameraTime<s->_start) return;
         if (time>0) {
             [s->_presentations addObject:@(time)];
+            NSNumber *camera=@(cameraTime);
+            NSNumber *previous=s->_presentedCameras[camera];
+            if (!previous || time<previous.doubleValue) s->_presentedCameras[camera]=@(time);
             if (time>=cameraTime) [s->_cameraAges addObject:@((time-cameraTime)*1000)];
             NSNumber *key=@(revision);
             s->_shownByRevision[key]=@(s->_shownByRevision[key].unsignedIntegerValue+1);
@@ -186,6 +195,8 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         [_presentations sortUsingSelector:@selector(compare:)];
         NSTimeInterval span=_presentations.lastObject.doubleValue-_presentations.firstObject.doubleValue;
         NSMutableDictionary *report=[@{@"scene":@YES,@"shown":@(_presentations.count),
+              @"distinct_displayed_cameras":@(_presentedCameras.count),@"camera_updates":@(_cameraUpdates),
+              @"abrupt_reversals":@(_abruptReversals),@"test_duration_seconds":@(elapsed),
               @"zero_timestamps":@(_zeroTimestamps),@"completed_gpu_commands":@(_completedFrames),
               @"failed_gpu_commands":@(_failedCommands),@"geometry_bytes":@(_view.page.residentGeometryBytes),
               @"revision_changes":@(_revisionChanges),@"revision":@(_view.revision),
@@ -218,6 +229,16 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
             report[@"presented_fps"]=@((_presentations.count-1)/span);
             report[@"maximum_display_gap_ms"]=@(maximumGap);
             report[@"display_gaps_over_17_7ms"]=@(misses);
+            NSUInteger minimum=NSUIntegerMax;
+            for (NSUInteger end=1;end<=(NSUInteger)elapsed;end++) {
+                CFTimeInterval lo=_start+end-1, hi=lo+1;
+                NSUInteger unique=0;
+                for (NSNumber *time in _presentedCameras.objectEnumerator) {
+                    if (time.doubleValue>=lo&&time.doubleValue<hi) unique++;
+                }
+                minimum=MIN(minimum,unique);
+            }
+            if (minimum!=NSUIntegerMax) report[@"minimum_distinct_displayed_cameras_per_second"]=@(minimum);
         }
         if (_cameraAges.count) {
             [_cameraAges sortUsingSelector:@selector(compare:)];
@@ -238,9 +259,22 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         _revisionChanges+=[_view installPage:_edited revision:2];
     }
     // Changes in magnitude and direction approximate rapid multi-gesture input.
-    double zoom=fmax(.9,1.4+2.3*pow(fabs(sin(elapsed*4.2)),3)+
-                           6.0*pow(fabs(sin(elapsed*1.7)),14));
+    double zoom=fmax(.9,1.4+2.3*pow(fabs(sin(elapsed*4.2)),3)+6.0*pow(fabs(sin(elapsed*1.7)),14));
+    if (_abruptReversals) {
+        // Vary the length, direction, and anchor of each segment without
+        // letting the renderer infer where the next segment will begin.
+        const double stops[]={.12,.31,.43,.69,.76,.94,1.18,1.33,1.53,1.75,1.94,2.18,
+                             2.26,2.46,2.65,2.71,2.98,3.12,3.36,3.56,3.67,3.94,4.1};
+        const double scales[]={1,12,1.1,9.4,2.1,10.5,1.25,9,1,4.7,1.15,11.4,
+                               2.3,9.4,1.15,12,1.25,6.8,1.4,12,1,5,1.2,9};
+        NSUInteger segment=0;
+        while (elapsed>=stops[segment]) segment++;
+        double start=segment?stops[segment-1]:0;
+        double fraction=(elapsed-start)/(stops[segment]-start);
+        zoom=exp(log(scales[segment])*(1-fraction)+log(scales[segment+1])*fraction);
+    }
     double w=840/zoom,h=1050/zoom;
+    _cameraUpdates++;
     _view.viewport=CGRectMake((840-w)*(.50+.30*sin(elapsed*3)),
                               (1050-h)*(.50+.27*cos(elapsed*4)),w,h);
 }

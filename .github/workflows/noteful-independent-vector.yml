@@ -147,10 +147,11 @@ jobs:
           xcrun simctl install "$device" "$RUNNER_TEMP/NFVectorCamera.app"
           data=$(xcrun simctl get_app_container "$device" com.scinsta.vector-camera-test data)
           report="$data/Documents/VectorCameraResults.json"
-          for trial in 1 2 3 vector; do
+          for trial in 1 2 3 vector abrupt; do
             rm -f "$report"
             fixture_args=()
-            if [[ "$trial" == vector ]]; then fixture_args+=(--vector-pdf); fi
+            if [[ "$trial" == vector || "$trial" == abrupt ]]; then fixture_args+=(--vector-pdf); fi
+            if [[ "$trial" == abrupt ]]; then fixture_args+=(--abrupt-reversals); fi
             xcrun simctl launch --terminate-running-process "$device" com.scinsta.vector-camera-test "${fixture_args[@]}"
             for ((i=0;i<25;i++)); do
               if [[ -s "$report" ]]; then
@@ -169,7 +170,9 @@ jobs:
               print(trial.name, json.dumps(r, sort_keys=True))
               assert r['scene'] and r['completed_gpu_commands'] > 0 and r['failed_gpu_commands'] == 0, r
               assert r['revision'] == 4 and r['revision_changes'] == 3 and r['stale_revision_rejected'], r
-              assert r['raster_pdf'] == (trial.stem.split('-')[-1] != 'vector'), r
+              mode = trial.stem.split('-')[-1]
+              assert r['raster_pdf'] == (mode not in {'vector', 'abrupt'}), r
+              assert r['abrupt_reversals'] == (mode == 'abrupt') and r['camera_updates'] > 0, r
               assert r['encoding_failures']['pdf_slots_busy'] == 0, r
           PY
       - uses: actions/upload-artifact@v4
