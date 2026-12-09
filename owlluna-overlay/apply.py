@@ -650,3 +650,222 @@ edit("OwlLuna/App/OwlLunaApp.swift", [
             configuration.delegateClass = ExternalDisplaySceneDelegate.self
         }''')
 ])
+
+# Native-resolution viewport rendering for ordinary sheets. PencilKit continues
+# to own editing and storage; the visible page is rendered from the same ink
+# vectors used by the independently verified HDMI presenter.
+edit("OwlLuna/Canvas/PageStackViews.swift", [
+('    var paper: PagePaperView?',
+ '    var paper: PagePaperView?\n    var sharpSurface: SharpEditorSurface?')
+])
+
+edit("OwlLuna/Canvas/PageStack.swift", [
+('''            if slot.card == nil { updatePaper(in: slot, density: density) }
+        }''',
+ '''            if slot.card == nil { updatePaper(in: slot, density: density) }
+            refreshSharpSurface(in: slot)
+        }'''),
+('''        strokeHold.onPencilSamples = { [weak self] points, phase in self?.sendWetInk(points, phase: phase) }''',
+ '''        strokeHold.onPencilSamples = { [weak self] points, phase in
+            self?.sendWetInk(points, phase: phase)
+            self?.previewSharpInk(points, phase: phase)
+        }'''),
+('''        canvas.strokeCount = nil
+        // Ink written in the zoom window''',
+ '''        canvas.strokeCount = nil
+        defer {
+            if let slot = slots[id] {
+                slot.sharpSurface?.clearPreview()
+                refreshSharpSurface(in: slot, inkChanged: true)
+            }
+        }
+        // Ink written in the zoom window'''),
+('''        canvas.isLoaded = true
+        for canvas in canvas.both { canvas.tileChecks = 2 }''',
+ '''        canvas.isLoaded = true
+        if let id = canvas.pageID, let slot = slots[id] {
+            refreshSharpSurface(in: slot, inkChanged: true)
+        }
+        for canvas in canvas.both { canvas.tileChecks = 2 }'''),
+('''        if drawn.tileChecks > 0 {''',
+ '''        if let id = canvas.pageID, let slot = slots[id], slot.sharpSurface?.isHidden == false {
+            drawn.tileChecks = 0
+            drawn.awaitsRedraw = false
+        }
+        if drawn.tileChecks > 0 {'''),
+('''    // MARK: PKCanvasViewDelegate''',
+ '''    // The renderer is clipped to the visible page, never a full-page bitmap
+    // at maximum zoom. UIKit's shared parent transform remains authoritative.
+    private func refreshSharpSurface(in slot: PageSlotView, inkChanged: Bool = false) {
+        guard !slot.page.isBoard, !slot.page.hasItems, let canvas = slot.canvas, canvas.isLoaded,
+              !isPresenting, replay == nil, bakedScale > 0, scrollView.zoomScale > 0 else {
+            slot.sharpSurface?.isHidden = true
+            return
+        }
+        // At native or smaller scale the original canvas is already adequate.
+        let magnification = effectiveScale
+        guard magnification > 1.05 else {
+            slot.sharpSurface?.isHidden = true
+            return
+        }
+        let viewport = slot.convert(scrollView.bounds, from: scrollView).intersection(slot.bounds)
+        guard !viewport.isNull, viewport.width > 0.5, viewport.height > 0.5 else {
+            slot.sharpSurface?.isHidden = true
+            return
+        }
+        let surface: SharpEditorSurface
+        if let existing = slot.sharpSurface {
+            surface = existing
+        } else {
+            surface = SharpEditorSurface(frame: .zero)
+            slot.insertSubview(surface, aboveSubview: canvas)
+            slot.sharpSurface = surface
+            slot.raiseTape()
+        }
+        if inkChanged || surface.pageID != slot.page.id || surface.isHidden {
+            surface.updateInk(canvas.ink, page: slot.page)
+        }
+        surface.isHidden = false
+        surface.place(viewport: viewport, bakedScale: bakedScale, outerScale: scrollView.zoomScale,
+                      deviceScale: max(traitCollection.displayScale, 1), assets: document.package.assetsDirectory,
+                      night: slot.night)
+    }
+
+    private func previewSharpInk(_ points: [CGPoint], phase: UITouch.Phase) {
+        if phase == .cancelled {
+            for slot in slots.values { slot.sharpSurface?.clearPreview() }
+            return
+        }
+        guard phase != .ended, let first = points.first else { return }
+        let local = contentView.convert(first, from: strokeHold.view)
+        guard let slot = slots.values.first(where: { $0.frame.contains(local) }),
+              let surface = slot.sharpSurface, !surface.isHidden,
+              let canvas = slot.canvas, let tool = canvas.tool as? PKInkingTool else { return }
+        let mapped = points.map { point -> CGPoint in
+            let p = slot.convert(point, from: strokeHold.view)
+            return CGPoint(x: p.x / bakedScale, y: p.y / bakedScale)
+        }
+        surface.preview(mapped, color: tool.color, width: tool.width, starts: phase == .began)
+    }
+
+    // MARK: PKCanvasViewDelegate''')
+])
+
+# A standalone renderer living beside the canvas, not inside PencilKit.
+p = root / "OwlLuna/Canvas/PageStackViews.swift"
+with p.open("a") as f:
+    f.write("""
+/// A device-pixel-resolution image of the visible page, including committed ink.
+/// The backing size is proportional to the viewport, not the document zoom.
+/// Frame and image are committed together so no independently moving ink tiles
+/// can be exposed. Touches pass directly through to the original editor.
+@MainActor
+final class SharpEditorSurface: UIView {
+    private(set) var pageID: UUID?
+    private var page: NotebookPage?
+    private var ink = PKDrawing()
+    private var inkRevision = 0
+    private var renderedRevision = -1
+    private var lastRect = CGRect.null
+    private var lastDensity: CGFloat = 0
+    private var lastNight = false
+    private var lastEven = false
+    private var previewPoints: [CGPoint] = []
+    private var previewWidth: CGFloat = 0
+    private var previewColor = UIColor.black
+    private let previewLayer = CAShapeLayer()
+    private var scale: CGFloat = 1
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        clipsToBounds = true
+        isOpaque = true
+        layer.contentsGravity = .resize
+        previewLayer.fillColor = nil
+        previewLayer.lineCap = .round
+        previewLayer.lineJoin = .round
+        layer.addSublayer(previewLayer)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func updateInk(_ drawing: PKDrawing, page: NotebookPage) {
+        self.page = page
+        pageID = page.id
+        ink = drawing
+        inkRevision &+= 1
+    }
+
+    func place(viewport: CGRect, bakedScale: CGFloat, outerScale: CGFloat, deviceScale: CGFloat,
+               assets: URL, night: Bool) {
+        guard let page, bakedScale > 0, outerScale > 0 else { return }
+        let screenDensity = bakedScale * outerScale * deviceScale
+        let pageRect = CGRect(x: viewport.minX / bakedScale, y: viewport.minY / bakedScale,
+                              width: viewport.width / bakedScale, height: viewport.height / bakedScale)
+        guard pageRect.width > 0, pageRect.height > 0, screenDensity.isFinite else { return }
+        let even = EvenHighlights.isOn
+        if pageRect == lastRect && screenDensity == lastDensity && inkRevision == renderedRevision &&
+           night == lastNight && even == lastEven && frame == viewport { return }
+        let format = UIGraphicsImageRendererFormat(scale: screenDensity, opaque: true)
+        let renderer = UIGraphicsImageRenderer(size: pageRect.size, format: format)
+        let image = renderer.image { context in
+            let ctx = context.cgContext
+            ctx.translateBy(x: -pageRect.minX, y: -pageRect.minY)
+            PageRenderer.drawBackground(page, assets: assets, in: ctx, size: page.size, items: false, night: night)
+            ctx.saveGState()
+            ctx.translateBy(x: pageRect.minX, y: pageRect.minY)
+            let style = InkVectors.Style(appearance: page.inkAppearance(night: night),
+                                         multipliesHighlighter: !page.isDark(night: night),
+                                         pictureScale: screenDensity, evenHighlights: even)
+            InkVectors.draw(ink, from: pageRect, in: ctx, size: pageRect.size, style: style)
+            ctx.restoreGState()
+        }
+        guard let cgImage = image.cgImage else { return }
+        lastRect = pageRect
+        lastDensity = screenDensity
+        lastNight = night
+        lastEven = even
+        renderedRevision = inkRevision
+        scale = bakedScale
+        CATransaction.withoutActions {
+            frame = viewport
+            layer.contentsScale = outerScale * deviceScale
+            layer.contents = cgImage
+            positionPreview()
+        }
+    }
+
+    func preview(_ points: [CGPoint], color: UIColor, width: CGFloat, starts: Bool) {
+        if starts { previewPoints.removeAll(keepingCapacity: true) }
+        previewPoints.append(contentsOf: points)
+        previewColor = color
+        previewWidth = width
+        positionPreview()
+    }
+
+    func clearPreview() {
+        previewPoints.removeAll(keepingCapacity: true)
+        CATransaction.withoutActions { previewLayer.path = nil }
+    }
+
+    private func positionPreview() {
+        guard let first = previewPoints.first, !lastRect.isNull else {
+            previewLayer.path = nil
+            return
+        }
+        let path = CGMutablePath()
+        func local(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: (point.x - lastRect.minX) * scale, y: (point.y - lastRect.minY) * scale)
+        }
+        path.move(to: local(first))
+        for point in previewPoints.dropFirst() { path.addLine(to: local(point)) }
+        CATransaction.withoutActions {
+            previewLayer.frame = bounds
+            previewLayer.strokeColor = previewColor.cgColor
+            previewLayer.lineWidth = max(0.1, previewWidth * scale)
+            previewLayer.path = path
+        }
+    }
+}
+""")
