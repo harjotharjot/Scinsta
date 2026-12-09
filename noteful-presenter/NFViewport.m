@@ -747,19 +747,40 @@ static NSArray<NFReplayGrid *> *tileGrids(CALayer *container,CGRect visible,CGFl
     if (CFGetTypeID(image)!=CGImageGetTypeID()) continue;
     size_t w=CGImageGetWidth(image),h=CGImageGetHeight(image);
     CGFloat xScale=w/frame.size.width,yScale=h/frame.size.height;
+    // For a reference comparison, the actual native pixel grid is the
+    // reference; it need not already match the current display density.
+#if !NF_ENABLE_INDEPENDENT_HANDOFF
     if (xScale<sx*.98||yScale<sy*.98) continue;
+#else
+    (void)sx; (void)sy;
+#endif
 #if NF_ENABLE_INDEPENDENT_HANDOFF
     // One-time full-page reference capture. Compare the actual native image,
     // including its boundary pixels; never use cropped tile interiors as a
     // proxy for whole-page coverage. These images are not presentation inputs.
-    if (w<32||h<32||w>2048||h>2048||w*h>2000000) continue;
-    CGImageAlphaInfo alpha=CGImageGetAlphaInfo(image);
-    if (alpha!=kCGImageAlphaNone&&alpha!=kCGImageAlphaNoneSkipFirst&&
-        alpha!=kCGImageAlphaNoneSkipLast) continue;
-    NFReplayGrid *grid=[NFReplayGrid new];
-    grid.image=[UIImage imageWithCGImage:image];
-    grid.rect=frame;
-    [samples addObject:grid];
+    // Accept native premultiplied images that actually contain opaque
+    // pixels. Full-resolution comparison still checks all alpha channels.
+    // Split large references without resampling; cover each native pixel.
+    if (w<5||h<5||!opaqueImage(image)) continue;
+    const size_t step=1024;
+    for (size_t y=0;y<h && samples.count<64;y+=step) {
+      size_t bottom=MIN(y+step,h);
+      if (h-bottom<5) bottom=h;
+      for (size_t x=0;x<w && samples.count<64;x+=step) {
+        size_t right=MIN(x+step,w);
+        if (w-right<5) right=w;
+        CGImageRef crop=CGImageCreateWithImageInRect(image,CGRectMake(x,y,right-x,bottom-y));
+        if (!crop) continue;
+        NFReplayGrid *grid=[NFReplayGrid new];
+        grid.image=[UIImage imageWithCGImage:crop];
+        grid.rect=CGRectMake(frame.origin.x+x/xScale,frame.origin.y+y/yScale,
+                             (right-x)/xScale,(bottom-y)/yScale);
+        CGImageRelease(crop);
+        [samples addObject:grid];
+        if (right==w) break;
+      }
+      if (bottom==h) break;
+    }
     if (samples.count==64) break;
 #else
     CGRect inImage=CGRectMake((overlap.origin.x-frame.origin.x)*xScale,
@@ -787,7 +808,16 @@ static BOOL replayRevisionMatches(CALayer *page,NFViewportState *state) {
   DrawPayload live={0};
   return page&&page.superlayer&&state.replayContainer.superlayer==page&&
 #if NF_ENABLE_INDEPENDENT_COMPARE
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+    // Camera activity advances native preview work without necessarily
+    // changing the document. Input/edit invalidation and both retained
+    // snapshot identities remain mandatory, including during a pinch.
+    (previewRevisionFor(page)==state.replayPreview ||
+     (!inputBlocksReplay() && (zoomFlag(page)||pinchTouch||
+      (state.changed>0 && CACurrentMediaTime()-state.changed<.20))))&&
+#else
     previewRevisionFor(page)==state.replayPreview&&
+#endif
 #endif
     objectField(page,0x101b64ca8)==state.replayContainer&&
     CGRectEqualToRect(page.bounds,state.replayBounds)&&payloadFor(page,&live)&&
@@ -909,7 +939,10 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
 #if NF_ENABLE_INDEPENDENT_HANDOFF
           ev(93,live,matched,report.comparedSamples,report.rejectedSamples,report.texturedSamples);
-          if (!matched||inputBlocksReplay()) return;
+          if (!matched||inputBlocksReplay()) {
+            state.replayRetry=CACurrentMediaTime()+.5;
+            return;
+          }
           state.completePageVerified=YES;
           __weak NFViewportState *weakState=state;
           state.presenter=[[NFDrawablePresenter alloc] initWithIndependentPage:scene device:device
@@ -1015,7 +1048,10 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   BOOL snapshotChanged=!sameReplayToken(token,s.replayToken)||s.replayPage!=payload.storage[0]||
       ![s.replayStyle isEqualToData:style]||s.replayContainer!=container||!CGRectEqualToRect(s.replayBounds,l.bounds);
   BOOL previewChanged=preview!=s.replayPreview;
-#if !NF_ENABLE_INDEPENDENT_COMPARE
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+  if (!snapshotChanged && !inputBlocksReplay() && (zoom||pinchTouch||
+      (s.changed>0 && now-s.changed<.20))) previewChanged=NO;
+#elif !NF_ENABLE_INDEPENDENT_COMPARE
   previewChanged=previewChanged&&!zoom&&(!s.changed||now-s.changed>.45);
 #endif
   s.replayPreview=preview;
