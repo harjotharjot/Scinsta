@@ -315,6 +315,19 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
     id<MTLBuffer> _primitives,_curves,_bins,_indices;
     std::vector<Reference> _references;
     MTLClearColor _background;
+    NSArray<NFVectorScene *> *_chunks;
+    CGRect _coverage;
+}
+
+// Cache immutable geometry blocks, not pixels. Complete blocks survive edits.
+static NSCache *geometryBlocks(id<MTLDevice> device) {
+    static NSMapTable *devices; static dispatch_once_t once;
+    dispatch_once(&once, ^{ devices=[NSMapTable weakToStrongObjectsMapTable]; });
+    @synchronized(devices) {
+        NSCache *cache=[devices objectForKey:device];
+        if (!cache) { cache=[NSCache new]; cache.totalCostLimit=96*1024*1024; cache.countLimit=512; [devices setObject:cache forKey:device]; }
+        return cache;
+    }
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device paints:(NSArray<NFVectorPaint *> *)paints
@@ -324,6 +337,27 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
     if (!convertColor(background,&clear)||clear.a!=1) return nil;
     _background=MTLClearColorMake(clear.r,clear.g,clear.b,1);
     _device=device;
+    _coverage=CGRectNull;
+    // Preserve paint order and compositing; never rescale a cached bitmap.
+    const NSUInteger blockSize=64;
+    if (paints.count>blockSize) {
+        NSMutableArray *parts=[NSMutableArray array];
+        NSCache *cache=geometryBlocks(device);
+        for(NSUInteger i=0;i<paints.count;i+=blockSize) {
+            NSUInteger n=MIN(blockSize,paints.count-i);
+            NSArray *part=[paints subarrayWithRange:NSMakeRange(i,n)];
+            // Background is part of the key: the first block may clear the target.
+            NSArray *key=@[part,@(clear.r),@(clear.g),@(clear.b)];
+            NFVectorScene *chunk=n==blockSize?[cache objectForKey:key]:nil;
+            if (!chunk) {
+                chunk=[[NFVectorScene alloc] initWithDevice:device paints:part background:background error:error];
+                if (!chunk) return nil;
+                if(n==blockSize) [cache setObject:chunk forKey:key cost:chunk.residentGeometryBytes];
+            }
+            [parts addObject:chunk]; _coverage=CGRectUnion(_coverage,chunk->_coverage);
+        }
+        _chunks=[parts copy];return self;
+    }
     std::vector<Primitive> primitives;
     std::vector<Curve> curves;
     std::vector<nf::Bin> bins;
@@ -333,6 +367,7 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
         if (!finiteRect(bounds)) return nil;
         CGRect clip=CGRectIsNull(paint.clip)?bounds:CGRectIntersection(paint.clip,bounds);
         if (CGRectIsEmpty(clip)) continue;
+        _coverage=CGRectUnion(_coverage,clip);
         simd_float4 color;
         if (!convertColor(paint.color,&color)) return nil;
         if (CGPathIsRect(paint.outline,NULL)) {
@@ -380,7 +415,9 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
 }
 
 - (NSUInteger)residentGeometryBytes {
-    return _primitives.length+_curves.length+_bins.length+_indices.length;
+    NSUInteger bytes=_primitives.length+_curves.length+_bins.length+_indices.length;
+    for(NFVectorScene *chunk in _chunks) bytes+=chunk.residentGeometryBytes;
+    return bytes;
 }
 
 - (BOOL)encodeViewport:(CGRect)viewport texture:(id<MTLTexture>)texture
@@ -395,6 +432,16 @@ static NFVectorPipelines *devicePipelines(id<MTLDevice> device,NSError **error) 
         texture.sampleCount!=1 || !(texture.usage&MTLTextureUsageRenderTarget)) return NO;
     double sx=texture.width/viewport.size.width,sy=texture.height/viewport.size.height;
     if (!isfinite(sx)||!isfinite(sy)||sx>1e5||sy>1e5) return NO;
+    if (_chunks) {
+        BOOL loaded=loadBackground;
+        CGRect expanded=CGRectInset(viewport,-1/sx,-1/sy);
+        for(NFVectorScene *chunk in _chunks) {
+            if (loaded && !CGRectIntersectsRect(chunk->_coverage,expanded)) continue;
+            if (![chunk encodeViewport:viewport texture:texture commandBuffer:commands loadBackground:loaded]) return NO;
+            loaded=YES;
+        }
+        return YES;
+    }
     Camera camera={{(float)(1/sx),(float)(1/sy)},{(float)(2./texture.width),(float)(2./texture.height)}};
     std::vector<VisiblePaint> visible;
     std::vector<std::pair<uint32_t,NFVectorBlend>> groups;
