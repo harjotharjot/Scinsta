@@ -362,7 +362,12 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     NFPDFFrame *pdfFrame=prepared.frame;
     const uint64_t reservation=prepared.reservation;
     id<MTLSharedEvent> transfer=pdfFrame.transferDone;
-    if (pdfFrame.quartz) {
+    BOOL useFused=YES;
+#if defined(NF_BACKDROP_AB_TEST) && NF_BACKDROP_AB_TEST
+    // Standalone benchmark only; production builds do not read an environment option.
+    useFused=![[NSProcessInfo.processInfo.environment objectForKey:@"NF_FUSED_BACKDROP"] isEqualToString:@"0"];
+#endif
+    if (pdfFrame.quartz && useFused) {
         // Avoid a full target copy followed by an attachment load. The
         // backdrop stays reserved until the render pass has finished reading.
         if (![_scene encodeViewport:prepared.viewport texture:texture commandBuffer:commands

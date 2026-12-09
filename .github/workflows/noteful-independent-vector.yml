@@ -30,7 +30,7 @@ jobs:
             noteful-presenter/tests/CGDisplayListABI.c -o "$RUNNER_TEMP/nf-display-list-abi"
           "$RUNNER_TEMP/nf-display-list-abi" > out/coregraphics-abi.txt
           for file in noteful-presenter/vector/NFIndependentPage.m noteful-presenter/vector/NFQuartzMetalSurface.m noteful-presenter/vector/NFVectorDisplayList.m noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
-            xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -c "$file" \
+            xcrun clang -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -DNF_BACKDROP_AB_TEST=1 -c "$file" \
               -o "$RUNNER_TEMP/$(basename "$file" .m).o"
           done
           xcrun clang++ -std=c++17 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
@@ -43,6 +43,32 @@ jobs:
             -o /tmp/nf-independent-vector
           set -o pipefail
           /tmp/nf-independent-vector 2>&1 | tee out/vector-comparison.txt
+          for pair in 1 2 3; do
+            if [[ "$pair" == 2 ]]; then variants=(1 0); else variants=(0 1); fi
+            for variant in "${variants[@]}"; do
+              NF_FUSED_BACKDROP="$variant" /tmp/nf-independent-vector 2>&1 | tee "out/backdrop-pair-$pair-$variant.txt"
+            done
+          done
+          python3 - <<'PY'
+          import re, statistics
+          from pathlib import Path
+          for orientation in ('landscape', 'portrait'):
+              for workload in ('complex_pdf', 'complex_pdf_gpu'):
+                  pattern = re.compile(r'^sustained_' + workload + r' orientation=' + orientation + r' frames=240 p50_ms=([\d.]+) p95_ms=([\d.]+) p99_ms=([\d.]+) max_ms=([\d.]+) over_16_7ms=(\d+)', re.M)
+                  pairs = []
+                  for pair in (1, 2, 3):
+                      values = []
+                      for variant in (0, 1):
+                          match = pattern.search(Path(f'out/backdrop-pair-{pair}-{variant}.txt').read_text())
+                          assert match, (pair, variant, orientation, workload)
+                          values.append(tuple(map(float, match.groups())))
+                      pairs.append(values)
+                  print('paired_backdrop', orientation, workload,
+                        'median_p95_delta_ms=', statistics.median(b[1]-a[1] for a,b in pairs),
+                        'median_p99_delta_ms=', statistics.median(b[2]-a[2] for a,b in pairs),
+                        'baseline_misses=', int(sum(a[4] for a,b in pairs)),
+                        'fused_misses=', int(sum(b[4] for a,b in pairs)))
+          PY
       - name: Compile the independent encoder for iOS arm64
         run: |
           xcrun --sdk iphoneos clang++ -std=c++17 -arch arm64 -miphoneos-version-min=16.4 \
