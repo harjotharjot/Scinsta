@@ -74,6 +74,7 @@ final class ExternalDisplay {
     @ObservationIgnored private var stage: PresentationStageController?
     @ObservationIgnored private weak var presenter: AnyObject?
     @ObservationIgnored private var screenObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private let telemetry = HDMIPacingTelemetry()
 
     private init() {
         let center = NotificationCenter.default
@@ -168,6 +169,7 @@ final class ExternalDisplay {
     private func open() {
         guard window == nil else { return }
         let stage = PresentationStageController()
+        stage.telemetry = telemetry
         let window: UIWindow
         if let scene = scenes.first {
             let screen = scene.screen
@@ -205,6 +207,22 @@ final class ExternalDisplay {
         screen.overscanCompensation = .none
     }
 
+    func shareDiagnostics() {
+        telemetry.flush(now: ProcessInfo.processInfo.systemUptime)
+        guard let url = telemetry.export() else { return }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.session.role == .windowApplication && $0.activationState == .foregroundActive }),
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else { return }
+        var presenter = root
+        while let next = presenter.presentedViewController { presenter = next }
+        let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let popover = share.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+            popover.permittedArrowDirections = []
+        }
+        presenter.present(share, animated: true)
+    }
+
     private func close() {
         stage?.stopLive()
         window?.isHidden = true
@@ -240,10 +258,13 @@ final class PresentationStageController: UIViewController {
     private var draftDirty = false
     private var live = false
     private var liveLink: CADisplayLink?
+    var telemetry: HDMIPacingTelemetry? {
+        didSet { liveView.telemetry = telemetry }
+    }
     private let trail = LaserTrailView()
     private var pageSize = CGSize.zero
     var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
-        didSet { if viewport != oldValue { place() } }
+        didSet { if viewport != oldValue { telemetry?.viewportChange(); place() } }
     }
 
     override func viewDidLoad() {
@@ -291,6 +312,7 @@ final class PresentationStageController: UIViewController {
     func showLive(_ page: NotebookPage, ink: PKDrawing, assets: URL, links: LinkTitles?, lifted: Set<UUID>) {
         loadViewIfNeeded()
         live = true
+        telemetry?.contentChange(strokes: ink.strokes.count)
         pageSize = page.size
         pageView.isHidden = true
         liveView.isHidden = false
@@ -301,7 +323,9 @@ final class PresentationStageController: UIViewController {
         liveView.draftMarker = nil
         liveView.content = .init(page: page, ink: ink, assets: assets, links: links, lifted: lifted)
         if liveLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(presentFrame))
+            let screen = view.window?.windowScene?.screen ?? view.window?.screen
+            telemetry?.start(now: ProcessInfo.processInfo.systemUptime, maximumFPS: screen?.maximumFramesPerSecond ?? 60, pixels: screen?.currentMode?.size ?? .zero)
+            let link = screen?.displayLink(withTarget: self, selector: #selector(presentFrame(_:))) ?? CADisplayLink(target: self, selector: #selector(presentFrame(_:)))
             link.preferredFramesPerSecond = 60
             link.add(to: .main, forMode: .common)
             liveLink = link
@@ -309,12 +333,18 @@ final class PresentationStageController: UIViewController {
         place()
     }
 
-    @objc private func presentFrame() {
-        liveView.presentIfDirty()
+    @objc private func presentFrame(_ link: CADisplayLink) {
+        let started = ProcessInfo.processInfo.systemUptime
+        let wasDirty = liveView.presentIfDirty()
+        let hadVector = draftDirty && draftStroke?.ink.inkType != .marker && draftStroke != nil
         positionVectorWet()
+        telemetry?.tick(timestamp: link.timestamp, target: link.targetTimestamp, now: started,
+                        requestedDraw: wasDirty, vectorUpdate: hadVector,
+                        work: ProcessInfo.processInfo.systemUptime - started)
     }
 
     func previewStroke(_ stroke: PKStroke) {
+        telemetry?.preview(marker: stroke.ink.inkType == .marker)
         draftStroke = stroke
         draftDirty = true
         if stroke.ink.inkType == .marker {
@@ -356,11 +386,13 @@ final class PresentationStageController: UIViewController {
     }
 
     func stopLive() {
+        if liveLink != nil { telemetry?.stop(now: ProcessInfo.processInfo.systemUptime) }
         liveLink?.invalidate()
         liveLink = nil
     }
 
     func wetInk(_ points: [CGPoint], color: UIColor, width: CGFloat) {
+        telemetry?.nativePreview()
         wetPoints = points
         wetWidth = width
         wetLayer.strokeColor = color.cgColor
@@ -425,9 +457,15 @@ private final class LivePageSurface: UIView {
         let lifted: Set<UUID>
     }
     private var dirty = true
+    weak var telemetry: HDMIPacingTelemetry?
     var content: Content? { didSet { dirty = true } }
     var draftMarker: PKStroke? { didSet { dirty = true } }
-    func presentIfDirty() { if dirty { dirty = false; setNeedsDisplay() } }
+    @discardableResult func presentIfDirty() -> Bool {
+        guard dirty else { return false }
+        dirty = false
+        setNeedsDisplay()
+        return true
+    }
     var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
         didSet { if oldValue != viewport { dirty = true } }
     }
@@ -449,6 +487,8 @@ private final class LivePageSurface: UIView {
         if let screen = window?.windowScene?.screen { contentScaleFactor = screen.scale }
     }
     override func draw(_ rect: CGRect) {
+        let started = ProcessInfo.processInfo.systemUptime
+        defer { telemetry?.drawCompleted(seconds: ProcessInfo.processInfo.systemUptime - started) }
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         ctx.setFillColor(UIColor.white.cgColor)
         ctx.fill(bounds)
@@ -477,5 +517,110 @@ private final class LivePageSurface: UIView {
         ctx.restoreGState()
         PageRenderer.drawOverInk(page, assets: content.assets, in: ctx, size: page.size, lifted: content.lifted)
         ctx.restoreGState()
+    }
+}
+
+
+/// In-app pacing measurements: display-link callbacks and CPU drawing, not
+/// physical HDMI scanout. All recording is main-actor isolated and bounded.
+@MainActor
+final class HDMIPacingTelemetry {
+    private struct Window {
+        var callbacks = 0, missed = 0, requestedDraws = 0, completedDraws = 0, vectors = 0
+        var viewportChanges = 0, markerSamples = 0, penSamples = 0, nativeSamples = 0, contentChanges = 0
+        var callbackWork = 0.0, drawWork = 0.0, maxDraw = 0.0, maxGap = 0.0
+        var gaps: [Double] = []
+    }
+    private var rows: [String] = []
+    private var window = Window()
+    private var started: Double?
+    private var lastTick: Double?
+    private var session = 0
+    private var maximumFPS = 60
+    private var pixels = CGSize.zero
+    private var strokeCount = 0
+
+    func start(now: Double, maximumFPS: Int, pixels: CGSize) {
+        flush(now: now)
+        session += 1
+        self.maximumFPS = maximumFPS
+        self.pixels = pixels
+        started = now
+        lastTick = nil
+        window = Window()
+    }
+    func stop(now: Double) {
+        flush(now: now)
+        started = nil
+        lastTick = nil
+    }
+    func viewportChange() { if started != nil { window.viewportChanges += 1 } }
+    func preview(marker: Bool) {
+        guard started != nil else { return }
+        if marker { window.markerSamples += 1 } else { window.penSamples += 1 }
+    }
+    func nativePreview() { if started != nil { window.nativeSamples += 1 } }
+    func contentChange(strokes: Int) {
+        strokeCount = strokes
+        if started != nil { window.contentChanges += 1 }
+    }
+    func drawCompleted(seconds: Double) {
+        guard started != nil else { return }
+        window.completedDraws += 1
+        window.drawWork += seconds
+        window.maxDraw = max(window.maxDraw, seconds)
+    }
+
+    func tick(timestamp: Double, target: Double, now: Double, requestedDraw: Bool, vectorUpdate: Bool, work: Double) {
+        guard let begin = started else { return }
+        if let previous = lastTick {
+            let gap = timestamp - previous
+            if gap > 0 && gap.isFinite {
+                window.gaps.append(gap)
+                window.maxGap = max(window.maxGap, gap)
+                window.missed += max(0, Int((min(gap, 60) * 60).rounded()) - 1)
+            }
+        }
+        lastTick = timestamp
+        window.callbacks += 1
+        if requestedDraw { window.requestedDraws += 1 }
+        if vectorUpdate { window.vectors += 1 }
+        window.callbackWork += work
+        if now - begin >= 1 { flush(now: now) }
+    }
+
+    func flush(now: Double) {
+        guard let begin = started, now - begin > 0.001 else { return }
+        let elapsed = now - begin
+        if window.callbacks > 0 || window.completedDraws > 0 {
+            let sorted = window.gaps.sorted()
+            func percentile(_ fraction: Double) -> Double {
+                guard !sorted.isEmpty else { return 0 }
+                return sorted[min(sorted.count - 1, Int((Double(sorted.count - 1) * fraction).rounded(.up)))] * 1000
+            }
+            let columns: [String] = [
+                String(session), String(format: "%.3f", elapsed), String(maximumFPS),
+                String(Int(pixels.width)), String(Int(pixels.height)), String(strokeCount),
+                String(window.callbacks), String(format: "%.2f", Double(window.callbacks)/elapsed), String(window.missed),
+                String(format: "%.3f", percentile(0.50)), String(format: "%.3f", percentile(0.95)),
+                String(format: "%.3f", percentile(0.99)), String(format: "%.3f", window.maxGap*1000),
+                String(window.requestedDraws), String(window.completedDraws), String(window.vectors),
+                String(window.viewportChanges), String(window.markerSamples), String(window.penSamples), String(window.nativeSamples), String(window.contentChanges),
+                String(format: "%.3f", window.callbackWork*1000), String(format: "%.3f", window.drawWork*1000), String(format: "%.3f", window.maxDraw*1000)
+            ]
+            rows.append(columns.joined(separator: ","))
+            if rows.count > 3600 { rows.removeFirst(rows.count - 3600) }
+        }
+        window = Window()
+        started = now
+    }
+
+    func export() -> URL? {
+        let header = "session,seconds,screen_max_fps,width,height,stroke_count,display_callbacks,callback_fps,estimated_missed_60hz_intervals,p50_gap_ms,p95_gap_ms,p99_gap_ms,max_gap_ms,draw_requests,completed_draws,vector_updates,viewport_changes,marker_samples,pen_samples,native_samples,content_changes,callback_cpu_ms,draw_cpu_ms,max_draw_ms"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("OwlLuna-HDMI-\(UUID().uuidString).csv")
+        do {
+            try ([header] + rows).joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch { return nil }
     }
 }
