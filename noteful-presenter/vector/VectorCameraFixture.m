@@ -29,6 +29,8 @@
     NSMutableArray<NSNumber *> *_cameraSampleTimes;
     NSMutableArray<NSDictionary *> *_presentationEvents;
     CFTimeInterval _start;
+    CFTimeInterval _warmupStart;
+    NSInteger _thermalStateAtStart;
     NSMutableArray<NSNumber *> *_presentations;
     NSMutableArray<NSNumber *> *_cameraAges;
     NSMutableArray<NSNumber *> *_submissionAges;
@@ -115,6 +117,9 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
     NSArray<NSString *> *arguments=NSProcessInfo.processInfo.arguments;
     BOOL complexPDF=![arguments containsObject:@"--vector-pdf"];
     _abruptReversals=[arguments containsObject:@"--abrupt-reversals"];
+    // The vector scene only writes its drawable as a render attachment.
+    // Retain read/write access in the hybrid path for its exact blit fallback.
+    _view.framebufferOnly=!complexPDF;
     CGPDFDocumentRef document=fixturePDF(complexPDF);
     CGPDFPageRef pdf=CGPDFDocumentGetPage(document,1);
     CGRect modelBounds=CGRectMake(0,0,840,1050);
@@ -230,7 +235,23 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
 }
 
 - (void)moveCameraAtTime:(CFTimeInterval)time {
-    if (!_start) _start=time;
+    // Exclude launch/compositor transition and pipeline startup from the
+    // measured motion interval. Exercise native resolution during warmup.
+    if (!_warmupStart) _warmupStart=time;
+    if (!_start && time-_warmupStart<1.0) {
+        double t=time-_warmupStart;
+        double zoom=1.5+0.5*sin(t*9.0);
+        double w=840/zoom,h=1050/zoom;
+        _view.viewport=CGRectMake((840-w)*.5,(1050-h)*.5,w,h);
+        return;
+    }
+    if (!_start) {
+        _start=time;
+        _thermalStateAtStart=NSProcessInfo.processInfo.thermalState;
+        _completedFrames=_failedCommands=0;
+        for (NSUInteger i=0;i<=NFVectorFrameSkipGPUBackpressure;i++) _skips[i]=0;
+        for (NSUInteger i=0;i<=NFIndependentFrameInkEncodingFailed;i++) _encodingFailures[i]=0;
+    }
     double elapsed=time-_start;
     if (elapsed>4) {
         if (!_settling) {
@@ -289,7 +310,13 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                 @"p95_ms":samples[(samples.count-1)*95/100],@"max_ms":samples.lastObject};
         }
         report[@"stage_timings"]=stageReport;
-        report[@"test_version"]=@"v3-single-clock";
+        report[@"test_version"]=@"v4-warmup-framebuffer";
+        report[@"warmup_seconds"]=@(_start-_warmupStart);
+        report[@"thermal_state_at_start"]=@(_thermalStateAtStart);
+        report[@"thermal_state_at_end"]=@(NSProcessInfo.processInfo.thermalState);
+        report[@"drawable_width"]=@(_view.drawableSize.width);
+        report[@"drawable_height"]=@(_view.drawableSize.height);
+        report[@"framebuffer_only"]=@(_view.framebufferOnly);
         report[@"camera_sampling_clock"]=@"MTKView_draw_callback";
         report[@"camera_sample_times_ms"]=_cameraSampleTimes;
         report[@"presentation_events"]=_presentationEvents;
