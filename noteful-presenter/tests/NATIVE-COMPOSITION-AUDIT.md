@@ -58,6 +58,9 @@ executable as well.
   when their parent has a live page preview. They also store that revision in
   the coordinator. The comparison invalidates a recording on this counter
   even during zoom and rechecks it when the asynchronous comparison returns.
+  The trace ending in `1796719311` sampled revisions 5 through 267 at ten
+  replay resets. The counter tracks preview work and cannot distinguish
+  document edits from other preview updates by itself.
 - The replay adapter calls the `PageDrawable` witness at `0x100a42388`
   for both flags. It receives a page and its snapshots. It has no operation
   descriptor and cannot receive the extra drawable at the call above.
