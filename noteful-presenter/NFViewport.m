@@ -364,7 +364,7 @@ static void cancelMailbox(uint64_t number){
 @property(nonatomic) uint64_t replaySerial,replayPreview;
 @property(nonatomic) uintptr_t replayPage;
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-@property(nonatomic,copy) NSArray<NSValue *> *certifiedRegions;
+@property(nonatomic) BOOL completePageVerified;
 #endif
 #endif
 @end
@@ -382,7 +382,7 @@ static void resetReplay(NFViewportState *s) {
   s.replayRetry=0;
   s.replaySerial++;
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-  s.certifiedRegions=nil;
+  s.completePageVerified=NO;
 #endif
 }
 #endif
@@ -720,6 +720,20 @@ static NSArray<NFReplayGrid *> *tileGrids(CALayer *container,CGRect visible,CGFl
     size_t w=CGImageGetWidth(image),h=CGImageGetHeight(image);
     CGFloat xScale=w/frame.size.width,yScale=h/frame.size.height;
     if (xScale<sx*.98||yScale<sy*.98) continue;
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+    // One-time full-page reference capture. Compare the actual native image,
+    // including its boundary pixels; never use cropped tile interiors as a
+    // proxy for whole-page coverage. These images are not presentation inputs.
+    if (w<32||h<32||w>2048||h>2048||w*h>2000000) continue;
+    CGImageAlphaInfo alpha=CGImageGetAlphaInfo(image);
+    if (alpha!=kCGImageAlphaNone&&alpha!=kCGImageAlphaNoneSkipFirst&&
+        alpha!=kCGImageAlphaNoneSkipLast) continue;
+    NFReplayGrid *grid=[NFReplayGrid new];
+    grid.image=[UIImage imageWithCGImage:image];
+    grid.rect=frame;
+    [samples addObject:grid];
+    if (samples.count==64) break;
+#else
     CGRect inImage=CGRectMake((overlap.origin.x-frame.origin.x)*xScale,
                              (overlap.origin.y-frame.origin.y)*yScale,
                              overlap.size.width*xScale,overlap.size.height*yScale);
@@ -737,6 +751,7 @@ static NSArray<NFReplayGrid *> *tileGrids(CALayer *container,CGRect visible,CGFl
     CGImageRelease(crop);
     [samples addObject:grid];
     if (samples.count==4) break;
+#endif
   }
   return samples;
 }
@@ -806,6 +821,15 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
     NFContentToken *token,NSArray<NFReplayGrid *> *grids,CGFloat scale) {
   dispatch_queue_t renderQueue=nativeQueue(layer);
   if (!renderQueue||replayBuildPending||!grids.count) return;
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+  NSMutableArray<NSValue *> *referenceRegions=[NSMutableArray arrayWithCapacity:grids.count];
+  for (NFReplayGrid *grid in grids) [referenceRegions addObject:[NSValue valueWithCGRect:grid.rect]];
+  if (!NFSourceRegionsCoverRect(referenceRegions,state.replayBounds)) {
+    // A viewport-only reference cannot approve the entire page.
+    state.replayRetry=CACurrentMediaTime()+.5;
+    return;
+  }
+#endif
   replayBuildPending=YES;
   // Verify once per retained snapshot, away from active gestures.
   state.replayRetry=INFINITY;
@@ -835,23 +859,13 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           [[NFIndependentPage alloc] initWithDevice:device bounds:bounds paper:white paperRecording:paper ink:paints error:NULL]:nil;
         if (white) CGColorRelease(white);
         NSMutableArray<NFSourcePageSample *> *samples=[NSMutableArray array];
-        NSMutableArray<NSValue *> *certified=[NSMutableArray array];
         for (NFReplayGrid *grid in grids) {
           CGImageRef image=grid.image.CGImage;
           if (!image) continue;
           [samples addObject:[[NFSourcePageSample alloc] initWithImage:image viewport:grid.rect]];
-          // Certify only sampled opaque tile interiors. Never fill gaps or
-          // extrapolate sampled coverage to the remainder of the page.
-          CGImageAlphaInfo alpha=CGImageGetAlphaInfo(image);
-          if (alpha==kCGImageAlphaNone||alpha==kCGImageAlphaNoneSkipFirst||alpha==kCGImageAlphaNoneSkipLast) {
-            CGFloat dx=2*grid.rect.size.width/CGImageGetWidth(image);
-            CGFloat dy=2*grid.rect.size.height/CGImageGetHeight(image);
-            CGRect region=CGRectInset(grid.rect,dx,dy);
-            if (validRect(region)) [certified addObject:[NSValue valueWithCGRect:region]];
-          }
         }
         NFSourceFidelityReport report={0};
-        BOOL matched=scene&&NFSourceComparePage(scene,device,samples,&report);
+        BOOL matched=scene&&samples.count==grids.count&&NFSourceComparePage(scene,device,samples,&report);
         NFNativeTileComparison result=report.totals;
 #else
         NFNativeTileComparison result=compareIndependentTiles(paints,paper,grids,bounds);
@@ -864,8 +878,8 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           ev(87,live,result.pixels,result.different,result.interior,result.textured);
           if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-          if (!matched||!certified.count||inputBlocksReplay()) return;
-          state.certifiedRegions=[certified copy];
+          if (!matched||inputBlocksReplay()) return;
+          state.completePageVerified=YES;
           state.presenter=[[NFDrawablePresenter alloc] initWithIndependentPage:scene device:device
               report:^(NFDrawableResult value,uint64_t frame,CFTimeInterval request,CFTimeInterval presented,double detail) {
                 if (!capturing||request<epoch) return;
@@ -973,7 +987,12 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     ev(78,l,replayBuildPending?4:5,0,0,0);
     if (!zoom&&now-s.replayStableSince>.15&&now>=s.replayRetry&&
         !replayBuildPending) {
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+      NSArray<NFReplayGrid *> *grids=tileGrids(container,l.bounds,sx,sy);
+      (void)visible;
+#else
       NSArray<NFReplayGrid *> *grids=tileGrids(container,visible,sx,sy);
+#endif
       if (grids.count) {
 #if NF_ENABLE_INDEPENDENT_COMPARE
         compareIndependentPage(l,s,payload,token,grids,MAX(sx,sy));
@@ -985,21 +1004,16 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     }
     return;
   }
+  #if !NF_ENABLE_INDEPENDENT_HANDOFF
   if (!zoom&&(!s.changed||now-s.changed>.20)) {[s.presenter hide];return;}
+  #endif
   CALayer *window=s.window.layer;
   CGRect viewport=[l convertRect:window.bounds fromLayer:window];
   CGSize size=replayPixelSize(s.window);
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-  CGRect onPage=CGRectIntersection(viewport,l.bounds);
-  if (!validRect(onPage)||!NFSourceRegionsCoverRect(s.certifiedRegions,onPage)) {
-    [s.presenter hide];
-    if (!zoom&&s.changed&&now-s.changed>.15) {
-      s.presenter=nil;
-      s.certifiedRegions=nil;
-      s.replayRetry=now+.5;
-    }
-    return;
-  }
+  if (!s.completePageVerified) {[s.presenter hide];return;}
+  // From this point on, the entire immutable page is available to the
+  // independent encoder. Camera movement never requests reference tiles.
 #endif
   ev(79,l,link.targetTimestamp,sx,sy,zoom);
   __weak CALayer *weakLayer=l;
