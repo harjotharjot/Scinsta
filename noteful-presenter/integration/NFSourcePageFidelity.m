@@ -56,7 +56,7 @@ BOOL NFSourceComparePage(NFIndependentPage *page, id<MTLDevice> device,
             NSMutableData *pixels = [NSMutableData dataWithLength:w*h*4];
             [texture getBytes:pixels.mutableBytes bytesPerRow:w*4
                 fromRegion:MTLRegionMake2D(0,0,w,h) mipmapLevel:0];
-            NFNativeTileComparison c = NFCompareNativeTilePixels(image,pixels,w*4);
+            NFNativeTileComparison c = NFCompareNativeTilePixelsFull(image,pixels,w*4);
             if (!c.pixels) {
                 ++result.rejectedSamples;
                 continue;
