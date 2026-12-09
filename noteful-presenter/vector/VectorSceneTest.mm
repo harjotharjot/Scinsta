@@ -305,6 +305,32 @@ static void checkBackdropCancellation(NFIndependentPage *page,id<MTLCommandQueue
     [commands waitUntilCompleted];
     assert(commands.status==MTLCommandBufferStatusCompleted);
     printf("checked_backdrop_slot_release_after_cancel_and_single_submission\n");
+
+    id<MTLSharedEvent> reached=[texture.device newSharedEvent];
+    id<MTLSharedEvent> gate=[texture.device newSharedEvent];
+    if (!reached || !gate) return;
+    for (NSUInteger i=0;i<3;i++) {
+        NFPreparedBackdrop *slot=[page rasterizeBackdropForViewport:camera width:texture.width
+                                                              height:texture.height result:&result];
+        assert(slot && result==NFIndependentFrameEncoded);
+        [prepared addObject:slot];
+    }
+    commands=[queue commandBuffer];
+    assert([page encodePreparedBackdrop:prepared.firstObject texture:texture
+                          commandBuffer:commands]==NFIndependentFrameEncoded);
+    [commands encodeSignalEvent:reached value:1];
+    [commands encodeWaitForEvent:gate value:1];
+    [commands commit];
+    CFTimeInterval deadline=CACurrentMediaTime()+3;
+    while (reached.signaledValue==0 && CACurrentMediaTime()<deadline)
+        [NSThread sleepForTimeInterval:.001];
+    BOOL reachedGate=reached.signaledValue==1;
+    NFPreparedBackdrop *reused=reachedGate?[page rasterizeBackdropForViewport:camera width:texture.width
+                                                 height:texture.height result:&result]:nil;
+    gate.signaledValue=1;
+    [commands waitUntilCompleted];
+    assert(reachedGate && reused && result==NFIndependentFrameEncoded && commands.status==MTLCommandBufferStatusCompleted);
+    printf("checked_backdrop_slot_reuse_before_command_completion\n");
 }
 
 static NSArray<NFVectorPaint *> *pdfPaints(CGPDFDocumentRef *document) {

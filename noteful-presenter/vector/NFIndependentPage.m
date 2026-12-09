@@ -16,7 +16,6 @@
 @interface NFPDFBackdrop : NSObject
 @property(nonatomic,readonly) id<MTLDevice> device;
 @property(nonatomic,readonly) NSArray<NFNativeDisplayList *> *recordings;
-@property(nonatomic,readonly) MTLSharedEventListener *transferListener;
 - (instancetype)initWithDevice:(id<MTLDevice>)device recordings:(NSArray<NFNativeDisplayList *> *)recordings;
 - (NFPDFFrame *)acquireFrameForWidth:(NSUInteger)width height:(NSUInteger)height
                              result:(NFIndependentFrameResult *)result;
@@ -32,8 +31,6 @@
     _device=device;
     _recordings=recordings;
     _frames=[NSMutableArray arrayWithCapacity:3];
-    dispatch_queue_t events=dispatch_queue_create("noteful.pdf-transfer-events",DISPATCH_QUEUE_SERIAL);
-    _transferListener=[[MTLSharedEventListener alloc] initWithDispatchQueue:events];
     return self;
 }
 
@@ -41,6 +38,9 @@
                              result:(NFIndependentFrameResult *)result {
     @synchronized (_frames) {
         for (NFPDFFrame *frame in _frames) {
+            // Reuse a completed upload even if its completion callback is
+            // delayed. Only the command for this reservation can signal it.
+            if (frame.inFlight&&frame.transferDone.signaledValue>=frame.reservation) frame.inFlight=NO;
             if (!frame.inFlight && frame.target.width==width && frame.target.height==height) {
                 frame.inFlight=YES;
                 frame.reservation++;
@@ -296,7 +296,6 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
                                       commandBuffer:(id<MTLCommandBuffer>)commands {
     if (prepared.page!=self||prepared.encoded||!texture||texture.device!=_device||!commands||commands.device!=_device)
         return NFIndependentFrameInvalidTarget;
-    NFPDFBackdrop *backdrop=prepared.backdrop;
     NFPDFFrame *pdfFrame=prepared.frame;
     const uint64_t reservation=prepared.reservation;
     if (![pdfFrame.target encodeBlitToTexture:texture commandBuffer:commands])
@@ -307,15 +306,6 @@ static NSArray<NFNativeDisplayList *> *recordPDF(CGPDFPageRef pdf,CGRect bounds,
     if (![_scene encodeViewport:prepared.viewport texture:texture commandBuffer:commands loadBackground:YES])
         return NFIndependentFrameInkEncodingFailed;
     prepared.encoded=YES;
-    if (transfer) {
-        __weak NFPDFBackdrop *weakBackdrop=backdrop;
-        __weak NFPDFFrame *weakFrame=pdfFrame;
-        [transfer notifyListener:backdrop.transferListener atValue:reservation
-                           block:^(__unused id<MTLSharedEvent> event,uint64_t value) {
-            NFPDFFrame *frame=weakFrame;
-            if (frame && value>=reservation) [weakBackdrop releaseFrame:frame reservation:reservation];
-        }];
-    }
     [commands addCompletedHandler:^(__unused id<MTLCommandBuffer> complete) {
         // Keep the reservation alive through completion on devices without
         // shared events and when a command fails before reaching its signal.
