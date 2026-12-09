@@ -8,6 +8,12 @@
 #import <dlfcn.h>
 #import <stdio.h>
 #import <os/lock.h>
+#ifndef NF_ENABLE_INDEPENDENT_HANDOFF
+#define NF_ENABLE_INDEPENDENT_HANDOFF 0
+#endif
+#if NF_ENABLE_INDEPENDENT_HANDOFF && (!NF_ENABLE_INDEPENDENT_LAYER || !NF_ENABLE_INDEPENDENT_COMPARE || !NF_ENABLE_DRAWABLE_REPLAY)
+#error Independent handoff requires the existing independent comparison and layer presentation backends
+#endif
 #ifndef NF_ENABLE_INDEPENDENT_COMPARE
 #define NF_ENABLE_INDEPENDENT_COMPARE 0
 #endif
@@ -21,6 +27,9 @@
 #import "vector/NFIndependentPage.h"
 #import "vector/NFQuartzMetalSurface.h"
 #import "vector/NFVectorDisplayList.h"
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+#import "integration/NFSourcePageFidelity.h"
+#endif
 #endif
 #endif
 #endif
@@ -354,6 +363,9 @@ static void cancelMailbox(uint64_t number){
 @property(nonatomic) CFTimeInterval replayStableSince,replayRetry;
 @property(nonatomic) uint64_t replaySerial,replayPreview;
 @property(nonatomic) uintptr_t replayPage;
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+@property(nonatomic) CGRect certifiedRegion;
+#endif
 #endif
 @end
 @implementation NFViewportState
@@ -369,6 +381,9 @@ static void resetReplay(NFViewportState *s) {
   s.replayStableSince=0;
   s.replayRetry=0;
   s.replaySerial++;
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+  s.certifiedRegion=CGRectNull;
+#endif
 }
 #endif
 static void clear(NFViewportState *s) {
@@ -739,6 +754,7 @@ static CGSize replayPixelSize(UIWindow *window) {
   return CGSizeMake(ceil(window.bounds.size.width*scale),ceil(window.bounds.size.height*scale));
 }
 #if NF_ENABLE_INDEPENDENT_COMPARE
+#if !NF_ENABLE_INDEPENDENT_HANDOFF
 static NFNativeTileComparison compareIndependentTiles(NSArray<NFVectorPaint *> *paints,
     NFNativeDisplayList *background,NSArray<NFReplayGrid *> *grids,CGRect bounds) {
   NFNativeTileComparison total={0};
@@ -781,6 +797,7 @@ static NFNativeTileComparison compareIndependentTiles(NSArray<NFVectorPaint *> *
   }
   return total;
 }
+#endif
 
 static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPayload payload,
     NFContentToken *token,NSArray<NFReplayGrid *> *grids,CGFloat scale) {
@@ -806,7 +823,37 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
       ((void(*)(void *))NFADDR(0x10138e240))(page);
       double decodeMs=(CACurrentMediaTime()-started)*1000;
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+        id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+        CGColorSpaceRef rgb=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGColorRef white=rgb?CGColorCreate(rgb,(CGFloat[]){1,1,1,1}):NULL;
+        if (rgb) CGColorSpaceRelease(rgb);
+        NFIndependentPage *scene=white&&device&&paper&&paints?
+          [[NFIndependentPage alloc] initWithDevice:device bounds:bounds paper:white paperRecording:paper ink:paints error:NULL]:nil;
+        if (white) CGColorRelease(white);
+        NSMutableArray<NFSourcePageSample *> *samples=[NSMutableArray array];
+        CGRect certified=CGRectNull;
+        for (NFReplayGrid *grid in grids) {
+          CGImageRef image=grid.image.CGImage;
+          if (!image) continue;
+          [samples addObject:[[NFSourcePageSample alloc] initWithImage:image viewport:grid.rect]];
+          // Limit experimental presentation to the interior of one sampled
+          // opaque native tile. Never extrapolate sampled coverage to a page.
+          CGImageAlphaInfo alpha=CGImageGetAlphaInfo(image);
+          if (alpha==kCGImageAlphaNone||alpha==kCGImageAlphaNoneSkipFirst||alpha==kCGImageAlphaNoneSkipLast) {
+            CGFloat dx=2*grid.rect.size.width/CGImageGetWidth(image);
+            CGFloat dy=2*grid.rect.size.height/CGImageGetHeight(image);
+            CGRect region=CGRectInset(grid.rect,dx,dy);
+            if (validRect(region)&&(CGRectIsNull(certified)||region.size.width*region.size.height>certified.size.width*certified.size.height))
+              certified=region;
+          }
+        }
+        NFSourceFidelityReport report={0};
+        BOOL matched=scene&&NFSourceComparePage(scene,device,samples,&report);
+        NFNativeTileComparison result=report.totals;
+#else
         NFNativeTileComparison result=compareIndependentTiles(paints,paper,grids,bounds);
+#endif
         dispatch_async(dispatch_get_main_queue(),^{
           replayBuildPending=NO;
           CALayer *live=weakLayer;
@@ -814,6 +861,19 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           ev(86,live,paints!=nil,paints.count,paper.entryCount,decodeMs);
           ev(87,live,result.pixels,result.different,result.interior,result.textured);
           if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+          if (!matched||CGRectIsNull(certified)||inputBlocksReplay()) return;
+          state.certifiedRegion=certified;
+          state.presenter=[[NFDrawablePresenter alloc] initWithIndependentPage:scene device:device
+              report:^(NFDrawableResult value,uint64_t frame,CFTimeInterval request,CFTimeInterval presented,double detail) {
+                if (!capturing||request<epoch) return;
+                unsigned event=value>=NFDrawableCommitted?
+                    80+(unsigned)(value-NFDrawableCommitted):70+(unsigned)value;
+                ev(event,weakLayer,frame,request,presented,detail);
+                if (value==NFDrawablePresented&&presented>0) successes++;
+                if (value==NFDrawableUnavailable||value==NFDrawableSuperseded) failures++;
+              }];
+#endif
         });
       });
     }
@@ -927,6 +987,12 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   CALayer *window=s.window.layer;
   CGRect viewport=[l convertRect:window.bounds fromLayer:window];
   CGSize size=replayPixelSize(s.window);
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+  CGRect onPage=CGRectIntersection(viewport,l.bounds);
+  if (!validRect(onPage)||CGRectIsNull(s.certifiedRegion)||!CGRectContainsRect(s.certifiedRegion,onPage)) {
+    [s.presenter hide];return;
+  }
+#endif
   ev(79,l,link.targetTimestamp,sx,sy,zoom);
   __weak CALayer *weakLayer=l;
   __weak NFViewportState *weakState=s;
@@ -1004,6 +1070,11 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
     if(zoom)s.changed=now;
 #if NF_ENABLE_DRAWABLE_REPLAY
     if (capturing) tickReplay(l,s,container,r,sx,sy,zoom,link,l==primary);
+#if NF_ENABLE_INDEPENDENT_HANDOFF
+    // Keep the stock tile path underneath the independent presenter. Avoid
+    // simultaneous legacy viewport covers during the comparison session.
+    if (capturing) continue;
+#endif
 #if !NF_ENABLE_INDEPENDENT_COMPARE
     continue;
 #endif
@@ -1074,7 +1145,7 @@ static void start(void) {
   if(!pageMetadata){initStatus=4;ev(4,nil,0,0,0,0);return;}
   states=[NSMapTable weakToStrongObjectsMapTable];controller=[NFViewportController new];
 #if NF_ENABLE_DRAWABLE_REPLAY
-  if (!NF_ENABLE_INDEPENDENT_COMPARE) {
+  if (!NF_ENABLE_INDEPENDENT_COMPARE || NF_ENABLE_INDEPENDENT_HANDOFF) {
     Method sendEvent=class_getInstanceMethod(UIWindow.class,@selector(sendEvent:));
     if (sendEvent) nativeSendEvent=method_setImplementation(sendEvent,(IMP)replaySendEvent);
   }
