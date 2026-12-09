@@ -364,7 +364,7 @@ static void cancelMailbox(uint64_t number){
 @property(nonatomic) uint64_t replaySerial,replayPreview;
 @property(nonatomic) uintptr_t replayPage;
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-@property(nonatomic) CGRect certifiedRegion;
+@property(nonatomic,copy) NSArray<NSValue *> *certifiedRegions;
 #endif
 #endif
 @end
@@ -382,7 +382,7 @@ static void resetReplay(NFViewportState *s) {
   s.replayRetry=0;
   s.replaySerial++;
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-  s.certifiedRegion=CGRectNull;
+  s.certifiedRegions=nil;
 #endif
 }
 #endif
@@ -835,20 +835,19 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           [[NFIndependentPage alloc] initWithDevice:device bounds:bounds paper:white paperRecording:paper ink:paints error:NULL]:nil;
         if (white) CGColorRelease(white);
         NSMutableArray<NFSourcePageSample *> *samples=[NSMutableArray array];
-        CGRect certified=CGRectNull;
+        NSMutableArray<NSValue *> *certified=[NSMutableArray array];
         for (NFReplayGrid *grid in grids) {
           CGImageRef image=grid.image.CGImage;
           if (!image) continue;
           [samples addObject:[[NFSourcePageSample alloc] initWithImage:image viewport:grid.rect]];
-          // Limit experimental presentation to the interior of one sampled
-          // opaque native tile. Never extrapolate sampled coverage to a page.
+          // Certify only sampled opaque tile interiors. Never fill gaps or
+          // extrapolate sampled coverage to the remainder of the page.
           CGImageAlphaInfo alpha=CGImageGetAlphaInfo(image);
           if (alpha==kCGImageAlphaNone||alpha==kCGImageAlphaNoneSkipFirst||alpha==kCGImageAlphaNoneSkipLast) {
             CGFloat dx=2*grid.rect.size.width/CGImageGetWidth(image);
             CGFloat dy=2*grid.rect.size.height/CGImageGetHeight(image);
             CGRect region=CGRectInset(grid.rect,dx,dy);
-            if (validRect(region)&&(CGRectIsNull(certified)||region.size.width*region.size.height>certified.size.width*certified.size.height))
-              certified=region;
+            if (validRect(region)) [certified addObject:[NSValue valueWithCGRect:region]];
           }
         }
         NFSourceFidelityReport report={0};
@@ -865,8 +864,8 @@ static void compareIndependentPage(CALayer *layer,NFViewportState *state,DrawPay
           ev(87,live,result.pixels,result.different,result.interior,result.textured);
           if (reason) NSLog(@"[NFViewport] Independent comparison unavailable: %@",reason);
 #if NF_ENABLE_INDEPENDENT_HANDOFF
-          if (!matched||CGRectIsNull(certified)||inputBlocksReplay()) return;
-          state.certifiedRegion=certified;
+          if (!matched||!certified.count||inputBlocksReplay()) return;
+          state.certifiedRegions=[certified copy];
           state.presenter=[[NFDrawablePresenter alloc] initWithIndependentPage:scene device:device
               report:^(NFDrawableResult value,uint64_t frame,CFTimeInterval request,CFTimeInterval presented,double detail) {
                 if (!capturing||request<epoch) return;
@@ -992,8 +991,14 @@ static void tickReplay(CALayer *l,NFViewportState *s,CALayer *container,CGRect v
   CGSize size=replayPixelSize(s.window);
 #if NF_ENABLE_INDEPENDENT_HANDOFF
   CGRect onPage=CGRectIntersection(viewport,l.bounds);
-  if (!validRect(onPage)||CGRectIsNull(s.certifiedRegion)||!CGRectContainsRect(s.certifiedRegion,onPage)) {
-    [s.presenter hide];return;
+  if (!validRect(onPage)||!NFSourceRegionsCoverRect(s.certifiedRegions,onPage)) {
+    [s.presenter hide];
+    if (!zoom&&s.changed&&now-s.changed>.15) {
+      s.presenter=nil;
+      s.certifiedRegions=nil;
+      s.replayRetry=now+.5;
+    }
+    return;
   }
 #endif
   ev(79,l,link.targetTimestamp,sx,sy,zoom);
