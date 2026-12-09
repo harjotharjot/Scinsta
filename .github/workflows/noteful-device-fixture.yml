@@ -41,7 +41,7 @@ jobs:
               'BOOL complexPDF=![arguments containsObject:@"--vector-pdf"];':
                   'BOOL complexPDF=' + ('YES' if mode == 'complex' else 'NO') + '; (void)arguments;',
               '_abruptReversals=[arguments containsObject:@"--abrupt-reversals"];':
-                  '_abruptReversals=YES;',
+                  '_abruptReversals=NO;',
           }
           for old, new in replacements.items():
               assert code.count(old) == 1, old
@@ -70,7 +70,7 @@ jobs:
           }
           pathlib.Path(app, 'Info.plist').write_bytes(plistlib.dumps(info))
           PY
-            xcrun --sdk iphoneos clang "${flags[@]}" -DNF_FIXTURE_DURATION_SECONDS=60.0 -I "$vec" \
+            xcrun --sdk iphoneos clang "${flags[@]}" -DNF_FIXTURE_DURATION_SECONDS=30.0 -DNF_FIXTURE_MANUAL_INPUT=1 -I "$vec" \
               -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText \
               -framework Metal -framework MetalKit -framework QuartzCore \
               "$vec/NFVectorCameraView.m" "$root/Fixture.m" \
@@ -89,8 +89,9 @@ jobs:
           cat > out/README.txt <<'EOF'
           Independent renderer physical-device fixture, not a modified Noteful editor.
           Install either IPA through your normal development signing / SideStore process.
-          Open in portrait or landscape. The deterministic abrupt camera test runs
-          automatically for 60 seconds after a one-second warmup, then stops.\n          Keep the app visible and the device awake. Export VectorCameraResults.json
+          Open in portrait or landscape. After the warmup, pinch to start a 30-second
+          real-touch test. Rapidly pinch in and out until the test finishes.
+          Keep the app visible and the device awake. Export VectorCameraResults.json
           from the app's Documents folder in Files (On My iPad). Repeat in the other
           orientation by terminating and relaunching. The complex fixture exercises
           raster PDF backdrop plus ink; the vector fixture exercises vector PDF plus ink.

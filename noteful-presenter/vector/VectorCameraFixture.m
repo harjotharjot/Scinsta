@@ -6,6 +6,9 @@
 #ifndef NF_FIXTURE_DURATION_SECONDS
 #define NF_FIXTURE_DURATION_SECONDS 4.0
 #endif
+#ifndef NF_FIXTURE_MANUAL_INPUT
+#define NF_FIXTURE_MANUAL_INPUT 0
+#endif
 
 // Drive camera input and submission from the same scheduled MTKView tick.
 // Only the test harness changes; the renderer and its native pixel grid do not.
@@ -14,8 +17,15 @@
 @end
 @interface NFSynchronizedFixtureView : NFVectorCameraView
 @property(nonatomic,copy,nullable) void (^beforeDraw)(CFTimeInterval time);
+@property(nonatomic,copy,nullable) void (^cameraChanged)(CFTimeInterval time,CGRect viewport);
 @end
 @implementation NFSynchronizedFixtureView
+- (void)setViewport:(CGRect)viewport {
+    CFTimeInterval previous=self.currentCameraTime;
+    [super setViewport:viewport];
+    if (self.currentCameraTime!=previous && self.cameraChanged)
+        self.cameraChanged(self.currentCameraTime,self.viewport);
+}
 - (void)drawInMTKView:(MTKView *)view {
     void (^tick)(CFTimeInterval)=self.beforeDraw;
     if (tick) tick(CACurrentMediaTime());
@@ -26,6 +36,7 @@
 @interface NFVectorFixtureApp : UIResponder <UIApplicationDelegate>
 @property(nonatomic,strong) UIWindow *window;
 - (void)moveCameraAtTime:(CFTimeInterval)time;
+- (void)beginMeasurementAtTime:(CFTimeInterval)time;
 @end
 
 @implementation NFVectorFixtureApp {
@@ -55,6 +66,9 @@
     CFTimeInterval _activeElapsed;
     CFTimeInterval _settleStart;
     NSUInteger _settleSubmissions;
+    BOOL _manualReady;
+    UILabel *_statusLabel;
+    NSMutableArray<NSDictionary *> *_inputEvents;
 }
 
 static CGColorRef fixtureColor(CGFloat r,CGFloat g,CGFloat b,CGFloat a) {
@@ -237,8 +251,38 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         NFVectorFixtureApp *s=weakSelf;
         if (s && reason<=NFIndependentFrameInkEncodingFailed) s->_encodingFailures[reason]++;
     };
+    if (NF_FIXTURE_MANUAL_INPUT) {
+        _inputEvents=[NSMutableArray array];
+        _statusLabel=[[UILabel alloc] initWithFrame:CGRectMake(16,40,MAX(0,frame.size.width-32),44)];
+        _statusLabel.autoresizingMask=UIViewAutoresizingFlexibleWidth;
+        _statusLabel.backgroundColor=[UIColor colorWithWhite:0 alpha:.75];
+        _statusLabel.textColor=UIColor.whiteColor;
+        _statusLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+        _statusLabel.textAlignment=NSTextAlignmentCenter;
+        _statusLabel.text=@"Preparing renderer";
+        _statusLabel.userInteractionEnabled=NO;
+        [controller.view addSubview:_statusLabel];
+        _view.cameraChanged=^(CFTimeInterval time,CGRect viewport) {
+            NFVectorFixtureApp *s=weakSelf;
+            if (!s || !s->_manualReady || s->_settling) return;
+            if (!s->_start) [s beginMeasurementAtTime:time];
+            s->_cameraUpdates++;
+            [s->_cameraSampleTimes addObject:@((time-s->_start)*1000)];
+            [s->_inputEvents addObject:@{@"camera_ms":@((time-s->_start)*1000),
+                @"x":@(viewport.origin.x),@"y":@(viewport.origin.y),
+                @"width":@(viewport.size.width),@"height":@(viewport.size.height)}];
+        };
+    }
     _view.beforeDraw=^(CFTimeInterval time) { [weakSelf moveCameraAtTime:time]; };
     return YES;
+}
+
+- (void)beginMeasurementAtTime:(CFTimeInterval)time {
+    _start=time;
+    _thermalStateAtStart=NSProcessInfo.processInfo.thermalState;
+    _completedFrames=_failedCommands=0;
+    for (NSUInteger i=0;i<=NFVectorFrameSkipGPUBackpressure;i++) _skips[i]=0;
+    for (NSUInteger i=0;i<=NFIndependentFrameInkEncodingFailed;i++) _encodingFailures[i]=0;
 }
 
 - (void)moveCameraAtTime:(CFTimeInterval)time {
@@ -252,18 +296,21 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         _view.viewport=CGRectMake((840-w)*.5,(1050-h)*.5,w,h);
         return;
     }
-    if (!_start) {
-        _start=time;
-        _thermalStateAtStart=NSProcessInfo.processInfo.thermalState;
-        _completedFrames=_failedCommands=0;
-        for (NSUInteger i=0;i<=NFVectorFrameSkipGPUBackpressure;i++) _skips[i]=0;
-        for (NSUInteger i=0;i<=NFIndependentFrameInkEncodingFailed;i++) _encodingFailures[i]=0;
+    if (!_start && NF_FIXTURE_MANUAL_INPUT) {
+        if (!_manualReady) {
+            _view.viewport=CGRectMake(0,0,840,1050);
+            _manualReady=YES;
+            _statusLabel.text=@"Pinch to start. Rapidly zoom in and out for 30 seconds.";
+        }
+        return;
     }
+    if (!_start) [self beginMeasurementAtTime:time];
     double elapsed=time-_start;
     if (!_settling && elapsed>=_nextThermalSampleSecond) {
         [_thermalSamples addObject:@{@"elapsed_seconds":@(elapsed),
             @"thermal_state":@(NSProcessInfo.processInfo.thermalState)}];
         _nextThermalSampleSecond=(NSUInteger)elapsed+1;
+        if (NF_FIXTURE_MANUAL_INPUT) _statusLabel.text=[NSString stringWithFormat:@"Keep pinching | %.0f seconds remaining",fmax(0,ceil(NF_FIXTURE_DURATION_SECONDS-elapsed))];
     }
     if (elapsed>NF_FIXTURE_DURATION_SECONDS) {
         if (!_settling) {
@@ -272,7 +319,11 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
             _settleStart=time;
             // A last unpredictable camera change after motion ends must
             // reach the GPU, even if the preceding preparation was busy.
-            _view.viewport=CGRectMake(211.125,347.375,97.5,121.875);
+            if (NF_FIXTURE_MANUAL_INPUT) {
+                // Drain the last real camera without injecting synthetic motion.
+                for (UIGestureRecognizer *gesture in _view.gestureRecognizers) gesture.enabled=NO;
+                _statusLabel.text=@"Finishing test";
+            } else _view.viewport=CGRectMake(211.125,347.375,97.5,121.875);
             return;
         }
         if (time-_settleStart<.75) return;
@@ -322,9 +373,14 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
                 @"p95_ms":samples[(samples.count-1)*95/100],@"max_ms":samples.lastObject};
         }
         report[@"stage_timings"]=stageReport;
-        report[@"test_version"]=@"v6-endurance-v5-renderer";
+        report[@"test_version"]=NF_FIXTURE_MANUAL_INPUT?@"v7-real-touch-v5-renderer":@"v6-endurance-v5-renderer";
+        report[@"manual_input"]=@(NF_FIXTURE_MANUAL_INPUT);
+        if (NF_FIXTURE_MANUAL_INPUT) {
+            report[@"camera_input_events"]=_inputEvents;
+            report[@"display_gap_interpretation"]=@"Includes intentional idle periods; compare with actual camera input timestamps.";
+        }
         report[@"target_duration_seconds"]=@(NF_FIXTURE_DURATION_SECONDS);
-        report[@"expected_revision_changes"]=@((NSUInteger)(NF_FIXTURE_DURATION_SECONDS/4.0)*3);
+        report[@"expected_revision_changes"]=@(NF_FIXTURE_MANUAL_INPUT?0:(NSUInteger)(NF_FIXTURE_DURATION_SECONDS/4.0)*3);
         report[@"thermal_samples"]=_thermalSamples;
         report[@"warmup_seconds"]=@(_start-_warmupStart);
         report[@"thermal_state_at_start"]=@(_thermalStateAtStart);
@@ -332,7 +388,7 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
         report[@"drawable_width"]=@(_view.drawableSize.width);
         report[@"drawable_height"]=@(_view.drawableSize.height);
         report[@"framebuffer_only"]=@(_view.framebufferOnly);
-        report[@"camera_sampling_clock"]=@"MTKView_draw_callback";
+        report[@"camera_sampling_clock"]=NF_FIXTURE_MANUAL_INPUT?@"actual_viewport_changes":@"MTKView_draw_callback";
         report[@"camera_sample_times_ms"]=_cameraSampleTimes;
         report[@"presentation_events"]=_presentationEvents;
         report[@"camera_cohort_distinct_presented_per_second"]=@(_presentedCameras.count/_activeElapsed);
@@ -375,8 +431,10 @@ static CGPDFDocumentRef fixturePDF(BOOL needsRasterization) {
             report[@"displayed_revisions"]=breakdown;
         }
         [self writeReport:report];
+        if (NF_FIXTURE_MANUAL_INPUT) _statusLabel.text=@"Test finished. Export VectorCameraResults.json.";
         return;
     }
+    if (NF_FIXTURE_MANUAL_INPUT) return;
     // Repeat the original four-second workload without restarting the view.
     // Revision IDs always increase; a missed transition remains measurable.
     NSUInteger cycle=(NSUInteger)(elapsed/4.0);
