@@ -9,6 +9,7 @@ on:
       - 'noteful-presenter/NFNativeDisplayList.*'
       - 'noteful-presenter/NFNativeTileCheck.*'
       - 'noteful-presenter/NFViewport.m'
+      - 'noteful-presenter/tests/CGDisplayListABI.c'
 permissions:
   contents: read
 concurrency:
