@@ -79,7 +79,7 @@ def remove_promotional_link(data):
             (offset,) = struct.unpack_from("<I", raw, 8)
             if offset < 24 or offset >= length:
                 raise ValueError("Invalid library name offset")
-            match = raw[offset:].split(b"\\0", 1)[0] == PROMOTION_LINK
+            match = raw[offset:].split(b"\0", 1)[0] == PROMOTION_LINK
         if match:
             removed += 1
         else:
