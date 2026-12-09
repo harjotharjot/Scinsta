@@ -8,6 +8,7 @@ typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
     NFVectorFrameSkipEncodingFailed,
     NFVectorFrameSkipSupersededRevision,
     NFVectorFrameSkipExpiredCamera,
+    NFVectorFrameSkipGPUBackpressure,
 };
 
 @interface NFVectorCameraView : MTKView
@@ -16,6 +17,7 @@ typedef NS_ENUM(NSUInteger,NFVectorFrameSkip) {
 // Updated on the main thread. Older builds and duplicate revisions are ignored.
 - (BOOL)installPage:(nullable NFIndependentPage *)page revision:(uint64_t)revision;
 @property(nonatomic) CGRect viewport;
+@property(nonatomic,readonly) NSUInteger peakInFlightFrames;
 @property(nonatomic,copy,nullable) void (^didPresentFrame)(uint64_t revision,
     CFTimeInterval cameraTime,CFTimeInterval presentedTime);
 @property(nonatomic,copy,nullable) void (^didCompleteFrame)(BOOL successful);

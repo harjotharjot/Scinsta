@@ -17,7 +17,7 @@ permissions:
   contents: read
 concurrency:
   group: noteful-vector-ios18-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   vector:
     runs-on: macos-15
@@ -187,6 +187,12 @@ jobs:
               fi
               sleep 1
             done
+            if [[ ! -s "$report" ]]; then
+              echo "::error::Camera fixture failed to produce a report for trial $trial"
+              xcrun simctl spawn "$device" log show --last 2m --style compact --predicate 'process == "NFVectorCamera"' > "results/camera-$trial.log" 2>&1 || true
+              xcrun simctl io "$device" screenshot "results/camera-$trial.png" || true
+              exit 1
+            fi
             cp "$report" "results/VectorCameraResults-$trial.json"
           done
           xcrun simctl io "$device" screenshot results/vector-camera.png
@@ -206,6 +212,7 @@ jobs:
               assert r['raster_pdf'] == (mode not in {'vector', 'abrupt'}), r
               assert r['abrupt_reversals'] == (mode == 'abrupt') and r['camera_updates'] > 0, r
               assert r['encoding_failures']['pdf_slots_busy'] == 0, r
+              assert 0 < r['peak_in_flight_frames'] <= 2, r
           PY
       - uses: actions/upload-artifact@v4
         if: always()

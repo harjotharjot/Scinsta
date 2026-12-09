@@ -23,6 +23,8 @@
     BOOL _preparing;
     BOOL _deliveringPreparedFrame;
     BOOL _quartzDrawableRejected;
+    NSUInteger _inFlightFrames;
+    NSUInteger _peakInFlightFrames;
     NFPreparedCameraFrame *_readyFrame;
     uint64_t _nextSequence;
     uint64_t _requestedRevision;
@@ -55,6 +57,7 @@
 }
 
 - (CGRect)viewport { return _viewport; }
+- (NSUInteger)peakInFlightFrames { return _peakInFlightFrames; }
 
 - (void)setViewport:(CGRect)viewport {
     if (!NSThread.isMainThread||CGRectIsEmpty(viewport)||CGRectIsInfinite(viewport)||
@@ -103,13 +106,20 @@
 
 - (void)submit:(id<MTLCommandBuffer>)commands drawable:(id<CAMetalDrawable>)frame
       revision:(uint64_t)revision cameraTime:(CFTimeInterval)cameraTime {
+    // Limit queued drawables so a burst of camera samples cannot build up
+    // a long presentation backlog. Release the reservation on every GPU exit.
+    ++_inFlightFrames;
+    _peakInFlightFrames=MAX(_peakInFlightFrames,_inFlightFrames);
     void (^completed)(BOOL)=self.didCompleteFrame;
-    if (completed) {
-        [commands addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-            BOOL ok=buffer.status==MTLCommandBufferStatusCompleted;
-            dispatch_async(dispatch_get_main_queue(),^{completed(ok);});
-        }];
-    }
+    __weak NFVectorCameraView *weakView=self;
+    [commands addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+        BOOL ok=buffer.status==MTLCommandBufferStatusCompleted;
+        dispatch_async(dispatch_get_main_queue(),^{
+            NFVectorCameraView *strongView=weakView;
+            if (strongView&&strongView->_inFlightFrames) --strongView->_inFlightFrames;
+            if (completed) completed(ok);
+        });
+    }];
 #if !TARGET_OS_SIMULATOR
     void (^presented)(uint64_t,CFTimeInterval,CFTimeInterval)=self.didPresentFrame;
     if (presented) {
@@ -233,6 +243,10 @@
     NFIndependentPage *page=self.page;
     CGRect camera=self.viewport;
     if (!page || CGRectIsEmpty(camera)) return;
+    if (_inFlightFrames>=2) {
+        [self skip:NFVectorFrameSkipGPUBackpressure];
+        return;
+    }
     BOOL quartz=page.supportsDirectQuartzBackdrop&&!_quartzDrawableRejected;
     if (page.requiresBackdropRasterization&&!quartz) {
         [self presentPreparedFrameInView:view];
