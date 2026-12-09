@@ -56,9 +56,10 @@ static BOOL NFValidViewport(CGRect r) {
                                  CFTimeInterval presentedTime) {
         [weakSelf handlePresentation:revision cameraTime:cameraTime presentedTime:presentedTime];
     };
-    _camera.didCompleteFrame = ^(BOOL success) {
-        if (!success) [weakSelf rejectCurrentPage];
-    };
+    // The validated driver may finish an older revision's command after a
+    // document update. The watchdog and current encoding failures govern
+    // fallback; an unscoped completion callback must not reject a new page.
+    _camera.didCompleteFrame = nil;
     _camera.didFailEncoding = ^(NFIndependentFrameResult result) {
         // A temporarily occupied upload slot is handled by the watchdog.
         if (result != NFIndependentFramePDFSlotsBusy) [weakSelf rejectCurrentPage];
@@ -149,7 +150,7 @@ static BOOL NFValidViewport(CGRect r) {
             NSString *reason = nil;
             NFIndependentPage *candidate = NFSourceBuildPage(device,bounds,retainedColor,paper,objects,&reason);
             CGColorRelease(retainedColor);
-            BOOL approved = candidate && NFSourceComparePage(candidate,device,references,&report);
+            BOOL approved = candidate && NFSourceCompareWholePage(candidate,device,references,&report);
             if (!approved && !reason) reason = @"Native composition comparison rejected page";
             dispatch_async(dispatch_get_main_queue(), ^{
                 NFSourceRenderCoordinator *owner = weakSelf;
