@@ -16,6 +16,8 @@ static BOOL NFValidViewport(CGRect r) {
     UIView *_nativeView;
     NFVectorCameraView *_camera;
     NSTimer *_watchdog;
+    dispatch_queue_t _pagePreparation;
+    BOOL _pagePreparationBusy;
     uint64_t _token;
     uint64_t _rendererRevision;
     CFTimeInterval _lastPresentedCamera;
@@ -34,6 +36,7 @@ static BOOL NFValidViewport(CGRect r) {
     if (!(self = [super init])) return nil;
     _container = container;
     _nativeView = nativeView;
+    _pagePreparation = dispatch_queue_create("nf.source.page-preparation", DISPATCH_QUEUE_SERIAL);
     _camera = [[NFVectorCameraView alloc] initWithFrame:container.bounds device:device];
     if (!_camera) return nil;
     _camera.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -108,6 +111,50 @@ static BOOL NFValidViewport(CGRect r) {
     _eligible = YES;
     _camera.paused = !_viewportValid;
     return YES;
+}
+
+- (void)preparePaper:(NFNativeDisplayList *)paper
+             objects:(NFNativeDisplayList *)objects
+          paperColor:(CGColorRef)color
+              bounds:(CGRect)bounds
+             samples:(NSArray<NFSourcePageSample *> *)samples
+         updateToken:(uint64_t)token
+  completeComposition:(BOOL)complete
+          completion:(void (^)(BOOL, NFSourceFidelityReport, NSString *))completion {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(NO,(NFSourceFidelityReport){0},@"Preparation must begin on the main thread");
+        });
+        return;
+    }
+    if (_stopped || !token || token != _token || !complete || !color ||
+        !paper || !objects || !samples.count || _pagePreparationBusy) {
+        completion(NO,(NFSourceFidelityReport){0},@"Incomplete, stale or busy page preparation");
+        return;
+    }
+    [self rejectCurrentPage];
+    _pagePreparationBusy = YES;
+    id<MTLDevice> device = _camera.device;
+    NSArray<NFSourcePageSample *> *references = [samples copy];
+    CGColorRef retainedColor = CGColorRetain(color);
+    __weak NFSourceRenderCoordinator *weakSelf = self;
+    dispatch_async(_pagePreparation, ^{
+        @autoreleasepool {
+            NFSourceFidelityReport report = {0};
+            NSString *reason = nil;
+            NFIndependentPage *candidate = NFSourceBuildPage(device,bounds,retainedColor,paper,objects,&reason);
+            CGColorRelease(retainedColor);
+            BOOL approved = candidate && NFSourceComparePage(candidate,device,references,&report);
+            if (!approved && !reason) reason = @"Native composition comparison rejected page";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NFSourceRenderCoordinator *owner = weakSelf;
+                if (owner) owner->_pagePreparationBusy = NO;
+                BOOL installed = owner && approved && [owner installPage:candidate
+                    updateToken:token fidelityApproved:YES];
+                completion(installed,report,installed ? nil : (reason ?: @"Page revision no longer current"));
+            });
+        }
+    });
 }
 
 - (void)updateViewport:(CGRect)viewport {
