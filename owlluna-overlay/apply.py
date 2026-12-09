@@ -1753,3 +1753,16 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
     ("            ctx.translateBy(x: -r.pageRect.minX, y: -r.pageRect.minY)\n            PageRenderer.drawBackground(r.page, assets: r.assets, in: ctx, size: r.page.size, items: false, night: r.night)\n            ctx.saveGState()\n            ctx.translateBy(x: r.pageRect.minX, y: r.pageRect.minY)", "            Self.drawViewportBackground(r, in: ctx)\n            ctx.saveGState()"),
     ("    private nonisolated static func render(_ r: SharpFrameRequest) -> RenderedFrame? {", "    private nonisolated static func drawViewportBackground(_ r: SharpFrameRequest, in ctx: CGContext) {\n        ctx.saveGState()\n        defer { ctx.restoreGState() }\n        if r.page.isBoard {\n            // A whiteboard is 40,000 points square. Only draw its visible\n            // piece and keep the original board-space coordinates for ink.\n            let piece = Whiteboard.piece(of: r.page, in: r.pageRect)\n            PageRenderer.drawBackground(piece, assets: r.assets, in: ctx, size: piece.size,\n                items: true, links: r.links, night: r.night)\n        } else {\n            ctx.translateBy(x: -r.pageRect.minX, y: -r.pageRect.minY)\n            PageRenderer.drawBackground(r.page, assets: r.assets, in: ctx, size: r.page.size,\n                items: true, links: r.links, night: r.night)\n        }\n    }\n\n    private nonisolated static func render(_ r: SharpFrameRequest) -> RenderedFrame? {"),
 ])
+
+# Disable handwriting recognition and remove its toolbar affordances; keep legacy enum decoding compatible.
+
+edit("OwlLuna/Models/ToolPreset.swift", [
+    ("    static let helpers: [ToolExtra] = [.ruler, .shapes, .typing, .zoomWindow]", "    static let helpers: [ToolExtra] = [.ruler, .shapes, .zoomWindow]\n    static let allCases: [ToolExtra] = [.picture, .text, .sticker, .link, .tape, .ruler, .zoomWindow, .shapes]"),
+    ("    var typesHandwriting = false {\n        didSet { if typesHandwriting != oldValue { post() } }\n    }", "    var typesHandwriting: Bool {\n        get { false }\n        set { /* Handwriting recognition is disabled. */ }\n    }"),
+    ("        extras = saved?.extras.map { Set($0.compactMap(ToolExtra.init(rawValue:))) } ?? Set(ToolExtra.starters)", "        extras = saved?.extras.map { Set($0.compactMap(ToolExtra.init(rawValue:)).filter { $0 != .typing }) } ?? Set(ToolExtra.starters)"),
+    ("    func setExtra(_ extra: ToolExtra, shown: Bool) {\n        guard extras.contains(extra) != shown else { return }", "    func setExtra(_ extra: ToolExtra, shown: Bool) {\n        guard extra != .typing, extras.contains(extra) != shown else { return }"),
+])
+
+edit("OwlLuna/Canvas/PageStack.swift", [
+    ("        slot.card == nil && !toolbox.isRulerActive && !toolbox.typesHandwriting && toolbox.shape == nil &&", "        slot.card == nil && !toolbox.isRulerActive && toolbox.shape == nil &&"),
+])
