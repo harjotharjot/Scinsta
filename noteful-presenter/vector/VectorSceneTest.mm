@@ -1,6 +1,7 @@
 #import "NFVectorPDF.h"
 #import "NFInkOutline.h"
 #import "NFIndependentPage.h"
+#import "NFQuartzMetalSurface.h"
 #import "NFVectorDisplayList.h"
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
@@ -333,6 +334,38 @@ static void checkBackdropCancellation(NFIndependentPage *page,id<MTLCommandQueue
     printf("checked_backdrop_slot_reuse_before_command_completion\n");
 }
 
+static void checkQuartzNativeTile(id<MTLDevice> device,id<MTLCommandQueue> queue) {
+    const CGRect bounds=CGRectMake(0,0,64,32);
+    NFNativeDisplayList *recording=[NFNativeDisplayList recordBounds:bounds draw:^BOOL(CGContextRef context) {
+        CGContextSetRGBFillColor(context,1,0,0,.5);
+        CGContextFillRect(context,CGRectMake(8,4,20,9));
+        return YES;
+    }];
+    NFQuartzMetalSurface *surface=[[NFQuartzMetalSurface alloc] initWithDevice:device width:64 height:32 recording:recording];
+    if (!surface) return;
+    const size_t stride=64*4,height=32;
+    id<MTLBuffer> data=[device newBufferWithLength:stride*height options:MTLResourceStorageModeShared];
+    assert(data);
+    for (BOOL shifted:{NO,YES}) {
+        CGRect camera=shifted?CGRectOffset(bounds,34,0):bounds;
+        [surface renderViewport:camera modelYDown:NO clip:bounds background:NULL];
+        id<MTLCommandBuffer> command=[queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
+        [blit copyFromTexture:surface.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                   sourceSize:MTLSizeMake(64,height,1) toBuffer:data destinationOffset:0
+           destinationBytesPerRow:stride destinationBytesPerImage:stride*height];
+        [blit endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        assert(command.status==MTLCommandBufferStatusCompleted);
+        const auto *bytes=static_cast<const uint8_t *>(data.contents);
+        const auto *sample=bytes+24*stride+4*12;
+        assert(bytes[7*stride+4*12+3]==0&&sample[0]==0&&sample[1]==0);
+        assert(shifted?(sample[2]==0&&sample[3]==0):(abs(sample[2]-128)<=1&&abs(sample[3]-128)<=1));
+    }
+    printf("checked_quartz_native_tile_orientation_and_transparent_reuse\n");
+}
+
 static NSArray<NFVectorPaint *> *pdfPaints(CGPDFDocumentRef *document) {
     *document=makePDF(@"0.4 0.2 0.7 rg\n20 80 90 30 re 50 83 15 10 re f*\n"
                                      @"q 1 0 0 1 5 0 cm 28 25 70 60 re W n\n"
@@ -446,6 +479,7 @@ int main(void) {
         id<MTLTexture> texture=[device newTextureWithDescriptor:desc];
         assert(texture && queue);
         checkThinInk(device,queue,texture);
+        checkQuartzNativeTile(device,queue);
         checkNativeVectorRecording(device,queue,texture);
         checkNestedForms(device,queue,texture);
         const CGRect cameras[]={
