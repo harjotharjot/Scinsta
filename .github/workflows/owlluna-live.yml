@@ -36,6 +36,8 @@ jobs:
           from pathlib import Path
           p = Path("OwlLuna.xcodeproj/project.pbxproj")
           s = p.read_text().replace('PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).OwlLuna";','PRODUCT_BUNDLE_IDENTIFIER = com.scinsta.vector-camera-vector;')
+          s = s.replace('PRODUCT_BUNDLE_IDENTIFIER = "$(BUNDLE_ID_PREFIX).OwlLuna.OwlLunaWidgets";', 'PRODUCT_BUNDLE_IDENTIFIER = com.scinsta.vector-camera-vector.OwlLunaWidgets;')
+          assert s.count("PRODUCT_BUNDLE_IDENTIFIER = com.scinsta.vector-camera-vector.OwlLunaWidgets;") == 2
           p.write_text(s)
           PY
           printf 'BUNDLE_ID_PREFIX = com.scinsta\nAPP_ENTITLEMENTS = Config/OwlLuna.entitlements\nMAC_APP_ENTITLEMENTS = Config/OwlLuna-Mac.entitlements\n' > Config/Signing.local.xcconfig
@@ -52,7 +54,8 @@ jobs:
           cp -R "$RUNNER_TEMP/owlluna-build/Build/Products/Release-iphoneos/OwlLuna.app" Payload/
           rm -rf Payload/OwlLuna.app/PlugIns
           cp upstream/LICENSE Payload/OwlLuna.app/OwlLuna-LICENSE.txt
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/OwlLuna.app/Info.plist
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Payload/OwlLuna.app/Info.plist | grep -Fx com.scinsta.vector-camera-vector
+          test ! -d Payload/OwlLuna.app/PlugIns
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' Payload/OwlLuna.app/Info.plist
           file Payload/OwlLuna.app/OwlLuna
           /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload out/OwlLuna-Live.ipa
