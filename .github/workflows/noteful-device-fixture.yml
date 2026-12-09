@@ -1,0 +1,103 @@
+name: Noteful independent renderer device fixture
+on:
+  push:
+    branches: [noteful-device-validation]
+    paths:
+      - '.github/workflows/noteful-device-fixture.yml'
+      - 'noteful-presenter/vector/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  device-fixture:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the existing camera fixture for physical iPad arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          vec=noteful-presenter/vector
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          flags=(-isysroot "$sdk" -arch arm64 -miphoneos-version-min=16.4 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror)
+          mkdir -p out "$RUNNER_TEMP/nf-device"
+          obj="$RUNNER_TEMP/nf-device"
+          for file in "$vec/NFIndependentPage.m" "$vec/NFQuartzMetalSurface.m" "$vec/NFVectorDisplayList.m" noteful-presenter/NFNativeDisplayList.m noteful-presenter/NFParallelDisplayList.m; do
+            xcrun --sdk iphoneos clang "${flags[@]}" -c "$file" -o "$obj/$(basename "$file" .m).o"
+          done
+          for file in "$vec/NFVectorScene.mm" "$vec/NFVectorPDF.mm"; do
+            xcrun --sdk iphoneos clang++ -std=c++17 "${flags[@]}" -c "$file" -o "$obj/$(basename "$file" .mm).o"
+          done
+          for mode in complex vector; do
+            root="$obj/$mode"
+            app="$root/Payload/NFVectorCamera.app"
+            mkdir -p "$app"
+            python3 - "$vec/VectorCameraFixture.m" "$root/Fixture.m" "$mode" "$app" <<'PY'
+          import pathlib, plistlib, sys
+          source, target, mode, app = sys.argv[1:]
+          code = pathlib.Path(source).read_text()
+          replacements = {
+              'BOOL complexPDF=![arguments containsObject:@"--vector-pdf"];':
+                  'BOOL complexPDF=' + ('YES' if mode == 'complex' else 'NO') + '; (void)arguments;',
+              '_abruptReversals=[arguments containsObject:@"--abrupt-reversals"];':
+                  '_abruptReversals=YES;',
+          }
+          for old, new in replacements.items():
+              assert code.count(old) == 1, old
+              code = code.replace(old, new)
+          pathlib.Path(target).write_text(code)
+          name = 'NF Camera ' + mode.title()
+          info = {
+              'CFBundleIdentifier': 'com.scinsta.vector-camera-' + mode,
+              'CFBundleExecutable': 'NFVectorCamera',
+              'CFBundleDisplayName': name,
+              'CFBundleName': name,
+              'CFBundlePackageType': 'APPL',
+              'CFBundleVersion': '1',
+              'CFBundleShortVersionString': '1.0',
+              'CFBundleSupportedPlatforms': ['iPhoneOS'],
+              'MinimumOSVersion': '16.4',
+              'UIDeviceFamily': [2],
+              'UIRequiredDeviceCapabilities': ['arm64', 'metal'],
+              'UISupportedInterfaceOrientations~ipad': [
+                  'UIInterfaceOrientationPortrait', 'UIInterfaceOrientationPortraitUpsideDown',
+                  'UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
+              'UIRequiresFullScreen': True,
+              'UIFileSharingEnabled': True,
+              'LSSupportsOpeningDocumentsInPlace': True,
+              'UILaunchScreen': {},
+          }
+          pathlib.Path(app, 'Info.plist').write_bytes(plistlib.dumps(info))
+          PY
+            xcrun --sdk iphoneos clang "${flags[@]}" -I "$vec" \
+              -framework UIKit -framework Foundation -framework CoreGraphics -framework CoreText \
+              -framework Metal -framework MetalKit -framework QuartzCore \
+              "$vec/NFVectorCameraView.m" "$root/Fixture.m" \
+              "$obj/NFVectorScene.o" "$obj/NFVectorPDF.o" "$obj/NFIndependentPage.o" \
+              "$obj/NFQuartzMetalSurface.o" "$obj/NFNativeDisplayList.o" \
+              "$obj/NFParallelDisplayList.o" "$obj/NFVectorDisplayList.o" \
+              -lc++ -o "$app/NFVectorCamera"
+            codesign --force --sign - "$app"
+            codesign --verify --strict "$app"
+            xcrun vtool -show-build "$app/NFVectorCamera" | tee "out/$mode-build-platform.txt"
+            grep -Eq 'platform IOS$' "out/$mode-build-platform.txt"
+            (cd "$root" && ditto -c -k --keepParent Payload "$GITHUB_WORKSPACE/out/NFVectorCamera-$mode.ipa")
+            unzip -t "out/NFVectorCamera-$mode.ipa"
+          done
+          git rev-parse HEAD > out/commit.txt
+          cat > out/README.txt <<'EOF'
+          Independent renderer physical-device fixture, not a modified Noteful editor.
+          Install either IPA through your normal development signing / SideStore process.
+          Open in portrait or landscape. The deterministic abrupt camera test runs
+          automatically for about five seconds, then stops. Export VectorCameraResults.json
+          from the app's Documents folder in Files (On My iPad). Repeat in the other
+          orientation by terminating and relaunching. The complex fixture exercises
+          raster PDF backdrop plus ink; the vector fixture exercises vector PDF plus ink.
+          These packages contain only repository fixture source and generated test content.
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NFVectorCamera-Device-Fixtures
+          path: out/
+          if-no-files-found: error
