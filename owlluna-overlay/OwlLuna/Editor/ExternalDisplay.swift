@@ -25,6 +25,9 @@ enum PresentationStage {
     static func livePageFrame(pageSize: CGSize, viewport: CGRect, in bounds: CGSize) -> CGRect {
         guard pageSize.width > 0, pageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
         let v = validLiveViewport(viewport)
+        // Fit the iPad's camera into the full HDMI field of view, rather than
+        // fitting a separate subview. Any additional area shows the page
+        // itself where it exists, and pure white outside the sheet.
         let scale = min(bounds.width / (pageSize.width * v.width), bounds.height / (pageSize.height * v.height))
         let size = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
         return CGRect(x: bounds.width/2 - v.midX * size.width,
@@ -37,17 +40,6 @@ enum PresentationStage {
             return CGRect(x: 0, y: 0, width: 1, height: 1)
         }
         return viewport
-    }
-
-    /// Fit the exact iPad camera inside 16:9 without revealing page content
-    /// beyond the camera. Any aspect-ratio difference is pure white padding.
-    static func liveCameraFrame(pageSize: CGSize, viewport: CGRect, in stage: CGRect) -> CGRect {
-        guard pageSize.width > 0, pageSize.height > 0, stage.width > 0, stage.height > 0 else { return stage }
-        let v = validLiveViewport(viewport)
-        let source = CGSize(width: pageSize.width * v.width, height: pageSize.height * v.height)
-        let scale = min(stage.width/source.width, stage.height/source.height)
-        let size = CGSize(width: source.width*scale, height: source.height*scale)
-        return CGRect(x: stage.midX-size.width/2, y: stage.midY-size.height/2, width: size.width, height: size.height)
     }
 
     /// How wide to render a page for a screen of `pixels`: twice what fits, for zooming in, within a sensible memory budget.
@@ -428,8 +420,14 @@ final class PresentationStageController: UIViewController {
         let w = min(b.width, b.height*16/9), h = w*9/16
         let stage = CGRect(x: b.midX-w/2, y: b.midY-h/2, width: w, height: h)
         if live {
-            liveView.frame = PresentationStage.liveCameraFrame(pageSize: pageSize, viewport: viewport, in: stage)
+            // Render across the entire 16:9 stage. Maintain the iPad's
+            // camera center and uniform scale; expand the field of view on
+            // the extra axis instead of drawing a narrower inset camera.
+            if liveView.frame != stage { liveView.frame = stage }
             liveView.viewport = viewport
+            telemetry?.geometry(stage: stage.size, surface: liveView.bounds.size,
+                scale: view.window?.windowScene?.screen.scale ?? view.window?.screen.scale ?? 1,
+                viewport: viewport, pageFrame: liveView.pageFrame)
             draftDirty = true
             wetLayer.masksToBounds = true
             positionWet()
@@ -544,6 +542,18 @@ final class HDMIPacingTelemetry {
     private var maximumFPS = 60
     private var pixels = CGSize.zero
     private var strokeCount = 0
+    private var stagePixels = CGSize.zero
+    private var surfacePixels = CGSize.zero
+    private var camera = CGRect.zero
+    private var outputPage = CGRect.zero
+
+    func geometry(stage: CGSize, surface: CGSize, scale: CGFloat, viewport: CGRect, pageFrame: CGRect) {
+        stagePixels = CGSize(width: stage.width*scale, height: stage.height*scale)
+        surfacePixels = CGSize(width: surface.width*scale, height: surface.height*scale)
+        camera = viewport
+        outputPage = CGRect(x: pageFrame.minX*scale, y: pageFrame.minY*scale,
+                            width: pageFrame.width*scale, height: pageFrame.height*scale)
+    }
 
     func start(now: Double, maximumFPS: Int, pixels: CGSize) {
         flush(now: now)
@@ -611,7 +621,13 @@ final class HDMIPacingTelemetry {
                 String(format: "%.3f", percentile(0.99)), String(format: "%.3f", window.maxGap*1000),
                 String(window.requestedDraws), String(window.completedDraws), String(window.vectors),
                 String(window.viewportChanges), String(window.markerSamples), String(window.penSamples), String(window.nativeSamples), String(window.contentChanges),
-                String(format: "%.3f", window.callbackWork*1000), String(format: "%.3f", window.drawWork*1000), String(format: "%.3f", window.maxDraw*1000)
+                String(format: "%.3f", window.callbackWork*1000), String(format: "%.3f", window.drawWork*1000), String(format: "%.3f", window.maxDraw*1000),
+                String(format: "%.1f", stagePixels.width), String(format: "%.1f", stagePixels.height),
+                String(format: "%.1f", surfacePixels.width), String(format: "%.1f", surfacePixels.height),
+                String(format: "%.6f", camera.minX), String(format: "%.6f", camera.minY),
+                String(format: "%.6f", camera.width), String(format: "%.6f", camera.height),
+                String(format: "%.1f", outputPage.minX), String(format: "%.1f", outputPage.minY),
+                String(format: "%.1f", outputPage.width), String(format: "%.1f", outputPage.height)
             ]
             rows.append(columns.joined(separator: ","))
             if rows.count > 3600 { rows.removeFirst(rows.count - 3600) }
@@ -621,7 +637,7 @@ final class HDMIPacingTelemetry {
     }
 
     func export() -> URL? {
-        let header = "session,seconds,screen_max_fps,width,height,stroke_count,display_callbacks,callback_fps,estimated_missed_60hz_intervals,p50_gap_ms,p95_gap_ms,p99_gap_ms,max_gap_ms,draw_requests,completed_draws,vector_updates,viewport_changes,marker_samples,pen_samples,native_samples,content_changes,callback_cpu_ms,draw_cpu_ms,max_draw_ms"
+        let header = "session,seconds,screen_max_fps,width,height,stroke_count,display_callbacks,callback_fps,estimated_missed_60hz_intervals,p50_gap_ms,p95_gap_ms,p99_gap_ms,max_gap_ms,draw_requests,completed_draws,vector_updates,viewport_changes,marker_samples,pen_samples,native_samples,content_changes,callback_cpu_ms,draw_cpu_ms,max_draw_ms,stage_width_px,stage_height_px,surface_width_px,surface_height_px,ipad_viewport_x,ipad_viewport_y,ipad_viewport_width,ipad_viewport_height,output_page_x_px,output_page_y_px,output_page_width_px,output_page_height_px"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("OwlLuna-HDMI-\(UUID().uuidString).csv")
         do {
             try ([header] + rows).joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
