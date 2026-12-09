@@ -25,7 +25,6 @@
     dispatch_queue_t _preparePDF;
     BOOL _preparing;
     BOOL _preparationKickScheduled;
-    BOOL _deliveringPreparedFrame;
     NSUInteger _inFlightFrames;
     NSUInteger _peakInFlightFrames;
     NFPreparedCameraFrame *_readyFrame;
@@ -206,16 +205,10 @@
     NSAssert(!_readyFrame,@"PDF preparation mailbox already occupied");
     _readyFrame=frame;
     if (self.paused || !self.window) return;
-    // MTKView services an explicit draw synchronously. This gives a ready
-    // frame a chance to reach the next refresh without waiting for the next
-    // scheduled draw callback to acquire its drawable.
-    _deliveringPreparedFrame=YES;
-    [self draw];
-    _deliveringPreparedFrame=NO;
-    // After the immediate draw, recheck the newest camera without waiting
-    // for another display tick. Defer to let this preparation's local
-    // reservation go out of scope before acquiring another slot.
-    [self scheduleLatestPDF];
+    // Publish to the one-frame mailbox only. MTKView's scheduled display
+    // callback is the sole drawable acquisition/submission opportunity.
+    // Explicit synchronous draw from this callback competed with the
+    // display link on device, and can stall the camera sampling thread.
 }
 
 - (void)scheduleLatestPDF {
@@ -328,12 +321,12 @@
         [self skip:NFVectorFrameSkipGPUBackpressure];
         // Preparation can overlap GPU execution, but requestLatestPDF
         // enforces a one-frame mailbox and never queues multiple jobs.
-        if (!_deliveringPreparedFrame) [self requestLatestPDF];
+        [self requestLatestPDF];
         return;
     }
     if (page.requiresBackdropRasterization) {
         [self presentPreparedFrameInView:view];
-        if (!_deliveringPreparedFrame) [self requestLatestPDF];
+        [self requestLatestPDF];
         return;
     }
     // A stationary vector scene is already retained by the compositor.
