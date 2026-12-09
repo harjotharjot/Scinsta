@@ -1,5 +1,8 @@
 #import "NFDrawablePresenter.h"
 #import "NFPageCoverage.h"
+#if NF_ENABLE_INDEPENDENT_LAYER
+#import "vector/NFIndependentPage.h"
+#endif
 #import <QuartzCore/QuartzCore.h>
 #import <math.h>
 
@@ -9,6 +12,9 @@
     dispatch_queue_t _replayQueue;
     NSArray<NFNativeDisplayList *> *_recordings;
     NFParallelDisplayList *_target;
+#if NF_ENABLE_INDEPENDENT_LAYER
+    NFIndependentPage *_independentPage;
+#endif
     CAMetalLayer *_layer;
     NFDrawableReport _report;
     CGRect _pageBounds, _latestViewport, _presentedViewport, _presentedCamera;
@@ -38,11 +44,27 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
 - (instancetype)initWithRecordings:(NSArray<NFNativeDisplayList *> *)recordings
                         pageBounds:(CGRect)bounds
                             report:(NFDrawableReport)report {
-    if (!(self=[super init])) return nil;
-    _device=MTLCreateSystemDefaultDevice();
-    _commands=[_device newCommandQueue];
-    if (!_commands || !recordings.count) return nil;
+    if (!recordings.count) return nil;
+    if (!(self=[self initWithDevice:MTLCreateSystemDefaultDevice() pageBounds:bounds report:report])) return nil;
     _recordings=[recordings copy];
+    return self;
+}
+
+#if NF_ENABLE_INDEPENDENT_LAYER
+- (instancetype)initWithIndependentPage:(NFIndependentPage *)page device:(id<MTLDevice>)device report:(NFDrawableReport)report {
+    if (!page || !device) return nil;
+    if (!(self=[self initWithDevice:device pageBounds:page.bounds report:report])) return nil;
+    _independentPage=page;
+    _layer.name=@"NFIndependentPagePresentation";
+    return self;
+}
+#endif
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device pageBounds:(CGRect)bounds report:(NFDrawableReport)report {
+    if (!(self=[super init])) return nil;
+    _device=device;
+    _commands=[_device newCommandQueue];
+    if (!_commands) return nil;
     _pageBounds=bounds;
     _latestViewport=_presentedViewport=_presentedCamera=CGRectNull;
     _layerFrame=0;
@@ -67,6 +89,9 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
 
 - (void)preparePixelWidth:(NSUInteger)width pixelHeight:(NSUInteger)height {
     if (!validSize(width,height)) return;
+#if NF_ENABLE_INDEPENDENT_LAYER
+    if (_independentPage) return;
+#endif
     width+=2*NFDrawableBorder;
     height+=2*NFDrawableBorder;
     dispatch_async(_replayQueue,^{
@@ -97,7 +122,7 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
           deadline:(CFTimeInterval)deadline
       validContent:(BOOL (^)(void))validContent {
     CFTimeInterval requested=CACurrentMediaTime();
-    if (!validSize(width,height) ||
+    if (!validContent() || !validSize(width,height) ||
         CGRectIsEmpty(viewport) || CGRectIsInfinite(viewport) || tiles.superlayer!=page) {
         [self hide];
         return;
@@ -129,7 +154,11 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
         CGFloat density;
         CGFloat coverage=NFSharpCoverage(_presentedViewport,_presentedCamera,viewport,
                                        _pageBounds,&density);
-        if (coverage<=0) {
+        if (coverage<=0
+#if NF_ENABLE_INDEPENDENT_LAYER
+            || (_independentPage && coverage<.999)
+#endif
+        ) {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             // A hidden CAMetalLayer can discard a drawable when the
@@ -154,21 +183,50 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
     _report(NFDrawableSubmitted,frame,requested,0,(deadline-requested)*1000);
     __weak CALayer *weakPage=page, *weakTiles=tiles;
     dispatch_async(_replayQueue,^{
-        if (self->_target.width!=width || self->_target.height!=height) {
-            self->_target=[[NFParallelDisplayList alloc] initWithWidth:width height:height
-                    recordings:self->_recordings metalDevice:self->_device];
-        }
         CFTimeInterval begin=CACurrentMediaTime();
-        BOOL rendered=[self->_target renderViewport:renderRect modelYDown:YES clip:self->_pageBounds];
+        BOOL rendered=NO;
+#if NF_ENABLE_INDEPENDENT_LAYER
+        NFIndependentPage *independent=self->_independentPage;
+        NFPreparedBackdrop *prepared=nil;
+        if (independent) {
+            if (independent.requiresBackdropRasterization) {
+                NFIndependentFrameResult result=NFIndependentFrameInvalidTarget;
+                prepared=[independent rasterizeBackdropForViewport:renderRect width:width height:height result:&result];
+                rendered=prepared!=nil && result==NFIndependentFrameEncoded;
+            } else rendered=YES;
+        } else
+#endif
+        {
+            if (self->_target.width!=width || self->_target.height!=height) {
+                self->_target=[[NFParallelDisplayList alloc] initWithWidth:width height:height
+                        recordings:self->_recordings metalDevice:self->_device];
+            }
+            rendered=[self->_target renderViewport:renderRect modelYDown:YES clip:self->_pageBounds];
+        }
         double renderMs=(CACurrentMediaTime()-begin)*1000;
         CFTimeInterval acquireStart=CACurrentMediaTime();
         id<CAMetalDrawable> drawable=rendered ? [self->_layer nextDrawable] : nil;
         double acquireMs=(CACurrentMediaTime()-acquireStart)*1000;
         id<MTLCommandBuffer> buffer=drawable ? [self->_commands commandBuffer] : nil;
-        if (!drawable || !buffer || ![self->_target encodeBlitToTexture:drawable.texture commandBuffer:buffer]) {
+        BOOL encoded=NO;
+        if (drawable && buffer) {
+#if NF_ENABLE_INDEPENDENT_LAYER
+            if (independent) {
+                NFIndependentFrameResult result=prepared ?
+                    [independent encodePreparedBackdrop:prepared texture:drawable.texture commandBuffer:buffer] :
+                    [independent prepareViewport:renderRect texture:drawable.texture commandBuffer:buffer];
+                encoded=result==NFIndependentFrameEncoded;
+            } else
+#endif
+            encoded=[self->_target encodeBlitToTexture:drawable.texture commandBuffer:buffer];
+        }
+        if (!encoded) {
             dispatch_async(dispatch_get_main_queue(),^{
                 self->_busy=NO;
                 self->_retryAfter=CACurrentMediaTime()+.25;
+#if NF_ENABLE_INDEPENDENT_LAYER
+                if (independent && generation==self->_generation) [self hide];
+#endif
                 self->_report(NFDrawableUnavailable,frame,requested,0,renderMs);
             });
             return;
@@ -197,7 +255,11 @@ static BOOL sameCamera(CGRect a, CGRect b, CGFloat width, CGFloat height) {
                    NFSharpCoverage(self->_presentedViewport,self->_presentedCamera,
                                    camera,self->_pageBounds,&previousDensity):0;
                 self->_report(NFDrawableAcquired,frame,requested,0,acquireMs);
-                if (coverage<=0 || (coverage<.999&&coverage<previous)) {
+                if (coverage<=0 || (coverage<.999&&coverage<previous)
+#if NF_ENABLE_INDEPENDENT_LAYER
+                    || (independent && coverage<.999)
+#endif
+                ) {
                     self->_report(NFDrawableSuperseded,frame,requested,0,renderMs);
                     return;
                 }
