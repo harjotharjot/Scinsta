@@ -268,6 +268,10 @@ final class PresentationStageController: UIViewController {
         pageView.accessibilityIdentifier = "presentation.stage.page"
         view.addSubview(pageView)
         liveView.isHidden = true
+        liveView.onCommittedFrame = { [weak self] in
+            guard let self, self.draftStroke == nil else { return }
+            CATransaction.withoutActions { self.vectorWet.path = nil }
+        }
         view.addSubview(liveView)
         wetLayer.fillColor = nil
         wetLayer.lineCap = .round
@@ -310,8 +314,13 @@ final class PresentationStageController: UIViewController {
         liveView.isHidden = false
         wetPoints.removeAll(keepingCapacity: true)
         wetLayer.path = nil
+        // Keep the previous fountain preview until the corresponding
+        // committed bitmap arrives; clear it immediately on page changes.
+        if liveView.content?.page.id != page.id || liveView.content?.page.inkRect != page.inkRect {
+            vectorWet.path = nil
+        }
         draftStroke = nil
-        vectorWet.path = nil
+        draftDirty = false
         liveView.draftMarker = nil
         liveView.content = .init(page: page, ink: ink, assets: assets, links: links, lifted: lifted)
         if liveLink == nil {
@@ -424,6 +433,7 @@ final class PresentationStageController: UIViewController {
             // camera center and uniform scale; expand the field of view on
             // the extra axis instead of drawing a narrower inset camera.
             if liveView.frame != stage { liveView.frame = stage }
+            if liveView.viewport != viewport && draftStroke == nil { vectorWet.path = nil }
             liveView.viewport = viewport
             telemetry?.geometry(stage: stage.size, surface: liveView.bounds.size,
                 scale: view.window?.windowScene?.screen.scale ?? view.window?.screen.scale ?? 1,
@@ -452,77 +462,234 @@ final class PresentationStageController: UIViewController {
 
 @MainActor
 private final class LivePageSurface: UIView {
-    struct Content {
+    struct Content: @unchecked Sendable {
         let page: NotebookPage
         let ink: PKDrawing
         let assets: URL
         let links: LinkTitles?
         let lifted: Set<UUID>
     }
-    private var dirty = true
-    weak var telemetry: HDMIPacingTelemetry?
-    var content: Content? { didSet { dirty = true } }
-    var draftMarker: PKStroke? { didSet { dirty = true } }
-    @discardableResult func presentIfDirty() -> Bool {
-        guard dirty else { return false }
-        dirty = false
-        setNeedsDisplay()
-        return true
+
+    // One render at a time. Snapshot inputs on the main actor; render only
+    // the required page region on a worker. Never queue a backlog of frames.
+    private struct Request: @unchecked Sendable {
+        let id: UInt64
+        let epoch: UInt64
+        let revision: UInt64
+        let content: Content
+        let marker: PKStroke?
+        let rect: CGRect
+        let density: CGFloat
+        let even: Bool
     }
+    private final class Frame: @unchecked Sendable {
+        let request: Request
+        let image: CGImage
+        let background: CGImage
+        let duration: Double
+        init(_ request: Request, image: CGImage, background: CGImage, duration: Double) {
+            self.request = request
+            self.image = image
+            self.background = background
+            self.duration = duration
+        }
+    }
+
+    private let pixelsLayer = CALayer()
+    private var dirty = true
+    private var active = false
+    private var pending: Request?
+    private var lastFrame: Frame?
+    private var nextID: UInt64 = 0
+    private var epoch: UInt64 = 0
+    private var revision: UInt64 = 0
+    private var presentedID: UInt64 = 0
+    private var lastBounds = CGRect.zero
+    weak var telemetry: HDMIPacingTelemetry?
+    var onCommittedFrame: (() -> Void)?
+
+    var content: Content? {
+        didSet {
+            revision &+= 1
+            if oldValue?.page.id != content?.page.id || oldValue?.page.inkRect != content?.page.inkRect {
+                epoch &+= 1
+                pending = nil
+                lastFrame = nil
+                CATransaction.withoutActions { pixelsLayer.contents = nil }
+            }
+            dirty = true
+        }
+    }
+    var draftMarker: PKStroke? { didSet { dirty = true } }
     var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
-        didSet { if oldValue != viewport { dirty = true } }
+        didSet {
+            if oldValue != viewport {
+                dirty = true
+                placePixels()
+            }
+        }
     }
     var pageFrame: CGRect {
         guard let content else { return .zero }
         return PresentationStage.livePageFrame(pageSize: content.page.size, viewport: viewport, in: bounds.size)
     }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isOpaque = true
         clipsToBounds = true
         backgroundColor = .white
-        contentMode = .redraw
         isUserInteractionEnabled = false
+        pixelsLayer.contentsGravity = .resize
+        pixelsLayer.minificationFilter = .linear
+        pixelsLayer.magnificationFilter = .linear
+        layer.addSublayer(pixelsLayer)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if let screen = window?.windowScene?.screen { contentScaleFactor = screen.scale }
+        dirty = true
     }
-    override func draw(_ rect: CGRect) {
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds != lastBounds {
+            lastBounds = bounds
+            dirty = true
+            placePixels()
+        }
+    }
+
+    private func placePixels() {
+        guard let frame = lastFrame, let content, content.page.id == frame.request.content.page.id else { return }
+        let page = pageFrame
+        guard page.width > 0, content.page.size.width > 0 else { return }
+        let scale = page.width / content.page.size.width
+        let rect = frame.request.rect
+        CATransaction.withoutActions {
+            pixelsLayer.frame = CGRect(x: page.minX + rect.minX*scale, y: page.minY + rect.minY*scale,
+                                       width: rect.width*scale, height: rect.height*scale)
+        }
+    }
+
+    @discardableResult func presentIfDirty() -> Bool {
+        guard dirty, let content, bounds.width > 0, bounds.height > 0 else { return false }
+        dirty = false
+        let page = pageFrame
+        guard page.width > 0, page.height > 0, content.page.size.width > 0 else { return false }
+        let visible = page.intersection(bounds)
+        guard !visible.isNull, !visible.isEmpty else { pending = nil; return false }
+        let factor = page.width / content.page.size.width
+        let density = factor * max(1, contentScaleFactor)
+        let rect = CGRect(x: (visible.minX-page.minX)/factor, y: (visible.minY-page.minY)/factor,
+                          width: visible.width/factor, height: visible.height/factor)
+        let even = EvenHighlights.isOn
+        // No redraw during a pan inside an already sharp, unchanged frame.
+        if draftMarker == nil, let frame = lastFrame, frame.request.marker == nil,
+           frame.request.epoch == epoch, frame.request.revision == revision,
+           frame.request.even == even, frame.request.rect.contains(rect), frame.request.density >= density {
+            pending = nil
+            return false
+        }
+        let work = rect.insetBy(dx: -rect.width*0.10, dy: -rect.height*0.10)
+            .intersection(CGRect(origin: .zero, size: content.page.size))
+        guard !work.isEmpty, density.isFinite, density > 0 else { return false }
+        nextID &+= 1
+        let request = Request(id: nextID, epoch: epoch, revision: revision, content: content,
+                              marker: draftMarker, rect: work, density: density, even: even)
+        if pending != nil { telemetry?.coalescedRender() }
+        pending = request
+        launch()
+        return true
+    }
+
+    private func launch() {
+        guard !active, let request = pending else { return }
+        pending = nil
+        active = true
+        let cached = lastFrame
+        Task { @MainActor [weak self] in
+            let frame = await Task.detached(priority: .userInitiated) {
+                Self.render(request, cached: cached)
+            }.value
+            guard let self else { return }
+            self.active = false
+            if let frame {
+                self.telemetry?.drawCompleted(seconds: frame.duration)
+                self.accept(frame)
+            }
+            self.launch()
+        }
+    }
+
+    private func accept(_ frame: Frame) {
+        let request = frame.request
+        guard request.epoch == epoch, request.id > presentedID,
+              request.content.page.id == content?.page.id else {
+            telemetry?.discardedRender()
+            return
+        }
+        // Do not replace a newer committed page with an earlier revision.
+        if let current = lastFrame, current.request.revision > request.revision {
+            telemetry?.discardedRender()
+            return
+        }
+        presentedID = request.id
+        lastFrame = frame
+        CATransaction.withoutActions {
+            pixelsLayer.contents = frame.image
+            placePixels()
+        }
+        telemetry?.presentedRender()
+        if request.revision == revision && request.marker == nil && draftMarker == nil {
+            onCommittedFrame?()
+        }
+    }
+
+    private nonisolated static func render(_ r: Request, cached: Frame?) -> Frame? {
         let started = ProcessInfo.processInfo.systemUptime
-        defer { telemetry?.drawCompleted(seconds: ProcessInfo.processInfo.systemUptime - started) }
-        guard let ctx = UIGraphicsGetCurrentContext() else { return }
-        ctx.setFillColor(UIColor.white.cgColor)
-        ctx.fill(bounds)
-        guard let content else { return }
-        let frame = pageFrame, page = content.page
-        guard frame.width > 0, frame.height > 0 else { return }
-        let factor = frame.width / max(page.size.width, 1)
-        let visible = frame.intersection(bounds)
-        guard !visible.isEmpty else { return }
-        ctx.saveGState()
-        ctx.clip(to: visible)
-        ctx.translateBy(x: frame.minX, y: frame.minY)
-        ctx.scaleBy(x: factor, y: factor)
-        PageRenderer.drawBackground(page, assets: content.assets, in: ctx, size: page.size, links: content.links)
-        let ir = page.inkRect
-        let inkRect = CGRect(x: ir.minX + (visible.minX-frame.minX)*ir.width/frame.width,
-                             y: ir.minY + (visible.minY-frame.minY)*ir.height/frame.height,
-                             width: visible.width*ir.width/frame.width, height: visible.height*ir.height/frame.height)
-        let strokes = content.ink.strokes + (draftMarker.map { [$0] } ?? [])
-        let ink = PKDrawing(strokes: strokes.filter { $0.renderBounds.intersects(inkRect.insetBy(dx: -4, dy: -4)) })
-        let style = InkVectors.Style(appearance: page.inkAppearance(night: false), multipliesHighlighter: !page.isDark(night: false),
-                                     pictureScale: max(1, factor * contentScaleFactor), evenHighlights: EvenHighlights.isOn)
-        ctx.saveGState()
-        ctx.translateBy(x: (visible.minX-frame.minX)/factor, y: (visible.minY-frame.minY)/factor)
-        InkVectors.draw(ink, from: inkRect, in: ctx, size: CGSize(width: visible.width/factor, height: visible.height/factor), style: style)
-        ctx.restoreGState()
-        PageRenderer.drawOverInk(page, assets: content.assets, in: ctx, size: page.size, lifted: content.lifted)
-        ctx.restoreGState()
+        let page = r.content.page
+        let format = UIGraphicsImageRendererFormat(scale: r.density, opaque: true)
+        let renderer = UIGraphicsImageRenderer(size: r.rect.size, format: format)
+        let background: CGImage
+        // The PDF, paper and under-ink objects are unchanged while the
+        // marker moves. Cache only the exact page region and pixel density.
+        if let cached, cached.request.epoch == r.epoch, cached.request.revision == r.revision,
+           cached.request.rect == r.rect, cached.request.density == r.density {
+            background = cached.background
+        } else {
+            guard let image = renderer.image(actions: { output in
+                let ctx = output.cgContext
+                ctx.setFillColor(UIColor.white.cgColor)
+                ctx.fill(CGRect(origin: .zero, size: r.rect.size))
+                ctx.translateBy(x: -r.rect.minX, y: -r.rect.minY)
+                if page.isBoard {
+                    let board = Whiteboard.piece(of: page, in: r.rect.offsetBy(dx: page.inkRect.minX, dy: page.inkRect.minY))
+                    ctx.translateBy(x: r.rect.minX, y: r.rect.minY)
+                    PageRenderer.drawBackground(board, assets: r.content.assets, in: ctx, size: board.size, links: r.content.links)
+                } else {
+                    PageRenderer.drawBackground(page, assets: r.content.assets, in: ctx, size: page.size, links: r.content.links)
+                }
+            }).cgImage else { return nil }
+            background = image
+        }
+
+        let image = renderer.image { output in
+            let ctx = output.cgContext
+            UIImage(cgImage: background, scale: r.density, orientation: .up).draw(at: .zero)
+            let inkRect = r.rect.offsetBy(dx: page.inkRect.minX, dy: page.inkRect.minY)
+            let strokes = r.content.ink.strokes + (r.marker.map { [$0] } ?? [])
+            let ink = PKDrawing(strokes: strokes.filter { $0.renderBounds.intersects(inkRect.insetBy(dx: -4, dy: -4)) })
+            let style = InkVectors.Style(appearance: page.inkAppearance(night: false),
+                multipliesHighlighter: !page.isDark(night: false), pictureScale: max(1, r.density), evenHighlights: r.even)
+            InkVectors.draw(ink, from: inkRect, in: ctx, size: r.rect.size, style: style)
+            ctx.translateBy(x: -r.rect.minX, y: -r.rect.minY)
+            PageRenderer.drawOverInk(page, assets: r.content.assets, in: ctx, size: page.size, lifted: r.content.lifted)
+        }.cgImage
+        guard let image else { return nil }
+        return Frame(r, image: image, background: background, duration: ProcessInfo.processInfo.systemUptime-started)
     }
 }
-
 
 /// In-app pacing measurements: display-link callbacks and CPU drawing, not
 /// physical HDMI scanout. All recording is main-actor isolated and bounded.
@@ -532,6 +699,7 @@ final class HDMIPacingTelemetry {
         var callbacks = 0, missed = 0, requestedDraws = 0, completedDraws = 0, vectors = 0
         var viewportChanges = 0, markerSamples = 0, penSamples = 0, nativeSamples = 0, contentChanges = 0
         var callbackWork = 0.0, drawWork = 0.0, maxDraw = 0.0, maxGap = 0.0
+        var coalesced = 0, discarded = 0, presented = 0
         var gaps: [Double] = []
     }
     private var rows: [String] = []
@@ -579,6 +747,10 @@ final class HDMIPacingTelemetry {
         strokeCount = strokes
         if started != nil { window.contentChanges += 1 }
     }
+    func coalescedRender() { if started != nil { window.coalesced += 1 } }
+    func discardedRender() { if started != nil { window.discarded += 1 } }
+    func presentedRender() { if started != nil { window.presented += 1 } }
+
     func drawCompleted(seconds: Double) {
         guard started != nil else { return }
         window.completedDraws += 1
@@ -627,7 +799,8 @@ final class HDMIPacingTelemetry {
                 String(format: "%.6f", camera.minX), String(format: "%.6f", camera.minY),
                 String(format: "%.6f", camera.width), String(format: "%.6f", camera.height),
                 String(format: "%.1f", outputPage.minX), String(format: "%.1f", outputPage.minY),
-                String(format: "%.1f", outputPage.width), String(format: "%.1f", outputPage.height)
+                String(format: "%.1f", outputPage.width), String(format: "%.1f", outputPage.height),
+                String(window.coalesced), String(window.discarded), String(window.presented)
             ]
             rows.append(columns.joined(separator: ","))
             if rows.count > 3600 { rows.removeFirst(rows.count - 3600) }
@@ -637,7 +810,7 @@ final class HDMIPacingTelemetry {
     }
 
     func export() -> URL? {
-        let header = "session,seconds,screen_max_fps,width,height,stroke_count,display_callbacks,callback_fps,estimated_missed_60hz_intervals,p50_gap_ms,p95_gap_ms,p99_gap_ms,max_gap_ms,draw_requests,completed_draws,vector_updates,viewport_changes,marker_samples,pen_samples,native_samples,content_changes,callback_cpu_ms,draw_cpu_ms,max_draw_ms,stage_width_px,stage_height_px,surface_width_px,surface_height_px,ipad_viewport_x,ipad_viewport_y,ipad_viewport_width,ipad_viewport_height,output_page_x_px,output_page_y_px,output_page_width_px,output_page_height_px"
+        let header = "session,seconds,screen_max_fps,width,height,stroke_count,display_callbacks,callback_fps,estimated_missed_60hz_intervals,p50_gap_ms,p95_gap_ms,p99_gap_ms,max_gap_ms,draw_requests,completed_draws,vector_updates,viewport_changes,marker_samples,pen_samples,native_samples,content_changes,callback_cpu_ms,draw_cpu_ms,max_draw_ms,stage_width_px,stage_height_px,surface_width_px,surface_height_px,ipad_viewport_x,ipad_viewport_y,ipad_viewport_width,ipad_viewport_height,output_page_x_px,output_page_y_px,output_page_width_px,output_page_height_px,coalesced_render_requests,discarded_render_results,presented_render_results"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("OwlLuna-HDMI-\(UUID().uuidString).csv")
         do {
             try ([header] + rows).joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
