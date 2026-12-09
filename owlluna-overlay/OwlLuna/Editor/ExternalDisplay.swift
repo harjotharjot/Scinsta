@@ -1,0 +1,335 @@
+import UIKit
+import PencilKit
+
+extension Notification.Name {
+    static let owlLunaExternalDisplayChanged = Notification.Name("owlLunaExternalDisplayChanged")
+}
+
+enum LaserEvent {
+    /// Where the laser is on the presented page, as a fraction of its width and height.
+    case began(CGPoint), moved(CGPoint)
+    case ended, cleared
+}
+
+/// Where a page sits on the second screen so that the part showing on the iPad fills it.
+enum PresentationStage {
+    /// `viewport` is the part of the page to show, as fractions of the page. The result is the whole page's frame.
+    static func pageFrame(pageSize: CGSize, viewport: CGRect, in bounds: CGSize) -> CGRect {
+        guard pageSize.width > 0, pageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
+        let shown = viewport.width > 0.01 && viewport.height > 0.01 ? viewport : CGRect(x: 0, y: 0, width: 1, height: 1)
+        let scale = min(bounds.width / (shown.width * pageSize.width), bounds.height / (shown.height * pageSize.height))
+        let size = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+        return CGRect(x: bounds.width / 2 - shown.midX * size.width, y: bounds.height / 2 - shown.midY * size.height, width: size.width, height: size.height)
+    }
+
+    static func livePageFrame(pageSize: CGSize, viewport: CGRect, in bounds: CGSize) -> CGRect {
+        guard pageSize.width > 0, pageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
+        let v = viewport.width > 0.001 ? viewport : CGRect(x: 0, y: 0, width: 1, height: 1)
+        let scale = bounds.width / (pageSize.width * min(1, max(0.001, v.width)))
+        let size = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
+        let x = min(0, max(bounds.width - size.width, bounds.width/2 - v.midX * size.width))
+        let y = size.height <= bounds.height ? (bounds.height-size.height)/2 : min(0, max(bounds.height-size.height, -v.minY*size.height))
+        return CGRect(origin: CGPoint(x: x, y: y), size: size)
+    }
+
+    /// How wide to render a page for a screen of `pixels`: twice what fits, for zooming in, within a sensible memory budget.
+    static func renderWidth(pageSize: CGSize, pixels: CGSize) -> CGFloat {
+        guard pageSize.width > 0, pageSize.height > 0 else { return 1 }
+        let fit = min(pixels.width / pageSize.width, pixels.height / pageSize.height)
+        let budget = (12_000_000 / (pageSize.width * pageSize.height)).squareRoot()
+        return (pageSize.width * min(fit * 2, budget)).rounded()
+    }
+}
+
+/// A screen the iPad is plugged into or sending to. OwlLuna only takes it over while a notebook is being presented:
+/// then it shows the page and the laser, and nothing else. The rest of the time it is left to mirror the iPad.
+@MainActor
+@Observable
+final class ExternalDisplay {
+    static let shared = ExternalDisplay()
+
+    private(set) var isConnected = false
+    /// True while a presentation is on the second screen.
+    private(set) var isShowing = false
+    @ObservationIgnored private var scenes: [UIWindowScene] = []
+    @ObservationIgnored private var window: UIWindow?
+    @ObservationIgnored private var stage: PresentationStageController?
+    @ObservationIgnored private weak var presenter: AnyObject?
+
+    func connect(_ scene: UIWindowScene) {
+        guard !scenes.contains(scene) else { return }
+        scenes.append(scene)
+        isConnected = true
+        if presenter != nil { open() }
+    }
+
+    func disconnect(_ scene: UIScene) {
+        scenes.removeAll { $0 === scene }
+        isConnected = !scenes.isEmpty
+        if window?.windowScene === scene || window?.windowScene == nil {
+            close()
+            if presenter != nil { open() }
+        }
+    }
+
+    /// The pixels the page is rendered for, or nil when there is no second screen to show it on.
+    func pixelSize(for presenter: AnyObject) -> CGSize? {
+        guard presenter === self.presenter, let stage, let scene = window?.windowScene else { return nil }
+        let scale = scene.screen.scale
+        return CGSize(width: stage.view.bounds.width * scale, height: stage.view.bounds.height * scale)
+    }
+
+    func begin(for presenter: AnyObject) {
+        self.presenter = presenter
+        open()
+    }
+
+    func end(for presenter: AnyObject) {
+        guard presenter === self.presenter else { return }
+        self.presenter = nil
+        close()
+    }
+
+    func show(_ image: UIImage, pageSize: CGSize, by presenter: AnyObject) {
+        guard presenter === self.presenter else { return }
+        stage?.show(image, pageSize: pageSize)
+    }
+
+    func showLive(_ page: NotebookPage, ink: PKDrawing, assets: URL, links: LinkTitles?, lifted: Set<UUID>, by presenter: AnyObject) {
+        guard presenter === self.presenter else { return }
+        stage?.showLive(page, ink: ink, assets: assets, links: links, lifted: lifted)
+    }
+
+    func wetInk(_ points: [CGPoint], color: UIColor, width: CGFloat, by presenter: AnyObject) {
+        guard presenter === self.presenter else { return }
+        stage?.wetInk(points, color: color, width: width)
+    }
+
+    func setViewport(_ viewport: CGRect, by presenter: AnyObject) {
+        guard presenter === self.presenter else { return }
+        stage?.viewport = viewport
+    }
+
+    func laser(_ event: LaserEvent, color: UIColor, by presenter: AnyObject) {
+        guard presenter === self.presenter else { return }
+        stage?.laser(event, color: color)
+    }
+
+    private func open() {
+        guard window == nil else { return }
+        let stage = PresentationStageController()
+        let window: UIWindow
+        if let scene = scenes.first {
+            let screen = scene.screen
+            if let mode = screen.availableModes.first(where: { $0.size == CGSize(width: 1920, height: 1080) }), screen.currentMode != mode {
+                screen.currentMode = mode
+            }
+            screen.overscanCompensation = .none
+            window = UIWindow(windowScene: scene)
+        } else {
+            #if DEBUG
+            guard let inset = SecondScreenInset.window() else { return }
+            window = inset
+            #else
+            return
+            #endif
+        }
+        window.rootViewController = stage
+        window.isHidden = false
+        self.window = window
+        self.stage = stage
+        isShowing = true
+        NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil)
+    }
+
+    private func close() {
+        window?.isHidden = true
+        window = nil
+        stage = nil
+        guard isShowing else { return }
+        isShowing = false
+        NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil)
+    }
+}
+
+final class ExternalDisplaySceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        ExternalDisplay.shared.connect(scene)
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        ExternalDisplay.shared.disconnect(scene)
+    }
+}
+
+/// What the audience sees: the page on black, and the laser.
+final class PresentationStageController: UIViewController {
+    private let pageView = UIImageView()
+    private let liveView = LivePageSurface(frame: .zero)
+    private let wetLayer = CAShapeLayer()
+    private var wetPoints: [CGPoint] = []
+    private var wetWidth: CGFloat = 0
+    private var live = false
+    private let trail = LaserTrailView()
+    private var pageSize = CGSize.zero
+    var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
+        didSet { if viewport != oldValue { place() } }
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        view.clipsToBounds = true
+        view.accessibilityIdentifier = "presentation.stage"
+        pageView.contentMode = .scaleToFill
+        pageView.accessibilityIdentifier = "presentation.stage.page"
+        view.addSubview(pageView)
+        liveView.isHidden = true
+        view.addSubview(liveView)
+        wetLayer.fillColor = nil
+        wetLayer.lineCap = .round
+        wetLayer.lineJoin = .round
+        view.layer.addSublayer(wetLayer)
+        trail.frame = view.bounds
+        trail.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(trail)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // A dot sized for a tablet at arm's length is lost on a projector.
+        trail.weight = max(1, min(view.bounds.width, view.bounds.height) / 480)
+        place()
+    }
+
+    func show(_ image: UIImage, pageSize: CGSize) {
+        loadViewIfNeeded()
+        self.pageSize = pageSize
+        live = false
+        liveView.isHidden = true
+        pageView.isHidden = false
+        wetLayer.path = nil
+        pageView.image = image
+        place()
+    }
+
+    func showLive(_ page: NotebookPage, ink: PKDrawing, assets: URL, links: LinkTitles?, lifted: Set<UUID>) {
+        loadViewIfNeeded()
+        live = true
+        pageSize = page.size
+        pageView.isHidden = true
+        liveView.isHidden = false
+        liveView.content = .init(page: page, ink: ink, assets: assets, links: links, lifted: lifted)
+        place()
+    }
+
+    func wetInk(_ points: [CGPoint], color: UIColor, width: CGFloat) {
+        wetPoints = points
+        wetWidth = width
+        wetLayer.strokeColor = color.cgColor
+        positionWet()
+    }
+
+    private func positionWet() {
+        let frame = liveView.pageFrame.offsetBy(dx: liveView.frame.minX, dy: liveView.frame.minY)
+        guard live, let first = wetPoints.first else { wetLayer.path = nil; return }
+        let path = CGMutablePath()
+        func point(_ p: CGPoint) -> CGPoint { CGPoint(x: frame.minX + p.x*frame.width, y: frame.minY + p.y*frame.height) }
+        path.move(to: point(first))
+        for p in wetPoints.dropFirst() { path.addLine(to: point(p)) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        wetLayer.frame = view.bounds
+        wetLayer.lineWidth = max(0.5, wetWidth*frame.width)
+        wetLayer.path = path
+        CATransaction.commit()
+    }
+
+    private func place() {
+        guard isViewLoaded else { return }
+        let b = view.bounds
+        let w = min(b.width, b.height*16/9), h = w*9/16
+        let stage = CGRect(x: b.midX-w/2, y: b.midY-h/2, width: w, height: h)
+        if live {
+            liveView.frame = stage
+            liveView.viewport = viewport
+            positionWet()
+        } else {
+            pageView.frame = PresentationStage.pageFrame(pageSize: pageSize, viewport: viewport, in: stage.size).offsetBy(dx: stage.minX, dy: stage.minY)
+        }
+    }
+
+    func laser(_ event: LaserEvent, color: UIColor) {
+        loadViewIfNeeded()
+        trail.color = color
+        let frame = live ? liveView.pageFrame.offsetBy(dx: liveView.frame.minX, dy: liveView.frame.minY) : pageView.frame
+        func point(_ unit: CGPoint) -> CGPoint { CGPoint(x: frame.minX + unit.x * frame.width, y: frame.minY + unit.y * frame.height) }
+        switch event {
+        case .began(let unit): trail.begin(at: point(unit))
+        case .moved(let unit): trail.move(to: point(unit))
+        case .ended: trail.end()
+        case .cleared: trail.clear()
+        }
+    }
+}
+
+@MainActor
+private final class LivePageSurface: UIView {
+    struct Content {
+        let page: NotebookPage
+        let ink: PKDrawing
+        let assets: URL
+        let links: LinkTitles?
+        let lifted: Set<UUID>
+    }
+    var content: Content? { didSet { setNeedsDisplay() } }
+    var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
+        didSet { if oldValue != viewport { setNeedsDisplay() } }
+    }
+    var pageFrame: CGRect {
+        guard let content else { return .zero }
+        return PresentationStage.livePageFrame(pageSize: content.page.size, viewport: viewport, in: bounds.size)
+    }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = true
+        clipsToBounds = true
+        backgroundColor = .black
+        contentMode = .redraw
+        isUserInteractionEnabled = false
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if let screen = window?.windowScene?.screen { contentScaleFactor = screen.scale }
+    }
+    override func draw(_ rect: CGRect) {
+        guard let content, let ctx = UIGraphicsGetCurrentContext() else { return }
+        ctx.setFillColor(UIColor.black.cgColor)
+        ctx.fill(bounds)
+        let frame = pageFrame, page = content.page
+        guard frame.width > 0, frame.height > 0 else { return }
+        let factor = frame.width / max(page.size.width, 1)
+        let visible = frame.intersection(bounds)
+        guard !visible.isEmpty else { return }
+        ctx.saveGState()
+        ctx.clip(to: visible)
+        ctx.translateBy(x: frame.minX, y: frame.minY)
+        ctx.scaleBy(x: factor, y: factor)
+        PageRenderer.drawBackground(page, assets: content.assets, in: ctx, size: page.size, links: content.links)
+        let ir = page.inkRect
+        let inkRect = CGRect(x: ir.minX + (visible.minX-frame.minX)*ir.width/frame.width,
+                             y: ir.minY + (visible.minY-frame.minY)*ir.height/frame.height,
+                             width: visible.width*ir.width/frame.width, height: visible.height*ir.height/frame.height)
+        let ink = PKDrawing(strokes: content.ink.strokes.filter { $0.renderBounds.intersects(inkRect.insetBy(dx: -4, dy: -4)) })
+        let style = InkVectors.Style(appearance: page.inkAppearance(night: false), multipliesHighlighter: !page.isDark(night: false),
+                                     pictureScale: max(1, factor * contentScaleFactor), evenHighlights: EvenHighlights.isOn)
+        ctx.saveGState()
+        ctx.translateBy(x: (visible.minX-frame.minX)/factor, y: (visible.minY-frame.minY)/factor)
+        InkVectors.draw(ink, from: inkRect, in: ctx, size: CGSize(width: visible.width/factor, height: visible.height/factor), style: style)
+        ctx.restoreGState()
+        PageRenderer.drawOverInk(page, assets: content.assets, in: ctx, size: page.size, lifted: content.lifted)
+        ctx.restoreGState()
+    }
+}
