@@ -5,6 +5,7 @@ on:
     paths:
       - 'noteful-presenter/integration/**'
       - 'noteful-presenter/NFDrawablePresenter.*'
+      - 'noteful-presenter/NFViewport.m'
       - '.github/workflows/noteful-source-integration.yml'
 permissions:
   contents: read
@@ -39,6 +40,14 @@ jobs:
             -framework CoreText -framework Metal -framework MetalKit -framework QuartzCore \
             -Wl,-force_load,out/libNFSourceIntegration.a -lc++ \
             "$RUNNER_TEMP/nf-link.c" -o "$RUNNER_TEMP/nf-link"
+      - name: Compile V4 viewport handoff
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.4 \
+            -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+            -DNF_ENABLE_NATIVE_DISPLAY_CAPTURE=1 -DNF_ENABLE_DRAWABLE_REPLAY=1 \
+            -DNF_ENABLE_INDEPENDENT_COMPARE=1 -DNF_ENABLE_INDEPENDENT_LAYER=1 \
+            -DNF_ENABLE_INDEPENDENT_HANDOFF=1 \
+            -c noteful-presenter/NFViewport.m -o "$RUNNER_TEMP/NFViewportHandoff.o"
       - uses: actions/upload-artifact@v4
         with:
           name: NFSourceIntegration-iOS-arm64
