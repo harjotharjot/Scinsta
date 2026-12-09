@@ -964,7 +964,8 @@ edit("OwlLuna/Canvas/PageStack.swift", [
  '''    private var wetPage: UUID?
     private var customStroke: FountainStrokeBuilder?
     private var customStrokePage: UUID?
-    private var customTouch: ObjectIdentifier?'''),
+    private var customTouch: ObjectIdentifier?
+    private var markerHoldTask: Task<Void, Never>?'''),
 ('''        strokeHold.onPencilSamples = { [weak self] points, phase in
             self?.sendWetInk(points, phase: phase)
             self?.previewSharpInk(points, phase: phase)
@@ -1010,6 +1011,8 @@ edit("OwlLuna/Canvas/PageStack.swift", [
     }
 
     private func cancelCustomStroke() {
+        markerHoldTask?.cancel()
+        markerHoldTask = nil
         if let id = customStrokePage { slots[id]?.sharpSurface?.setCustomPreview(nil) }
         customStroke = nil
         customStrokePage = nil
@@ -1034,6 +1037,23 @@ edit("OwlLuna/Canvas/PageStack.swift", [
         guard let key = customTouch, ObjectIdentifier(touch) == key,
               let id = customStrokePage, let slot = slots[id], let builder = customStroke else { return }
         if phase == .cancelled { cancelCustomStroke(); if liveOutput { mirrored = nil; mirrorPresentation() }; return }
+        if phase == .began, toolbox.pen?.inkType == .marker {
+            markerHoldTask?.cancel()
+            markerHoldTask = Task { @MainActor [weak self, weak builder] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    guard !Task.isCancelled, let self, let builder,
+                          self.customStroke === builder, self.customStrokePage == id else { return }
+                    if builder.snapMarkerIfHeld() {
+                        self.slots[id]?.sharpSurface?.setCustomPreview(builder.stroke)
+                        if self.liveOutput, let stroke = builder.stroke {
+                            ExternalDisplay.shared.previewStroke(stroke, by: self)
+                        }
+                        return
+                    }
+                }
+            }
+        }
         for sample in event.coalescedTouches(for: touch) ?? [touch] {
             let p = slot.convert(sample.location(in: strokeHold.view), from: strokeHold.view)
             let point = CGPoint(x: p.x / bakedScale, y: p.y / bakedScale)
@@ -1041,6 +1061,8 @@ edit("OwlLuna/Canvas/PageStack.swift", [
             builder.append(point, force: force, timestamp: sample.timestamp, lifting: phase == .ended)
         }
         if phase == .ended {
+            markerHoldTask?.cancel()
+            markerHoldTask = nil
             guard let stroke = builder.stroke, let canvas = slot.canvas else { cancelCustomStroke(); return }
             let drawing = PKDrawing(strokes: canvas.ink.strokes + [stroke])
             customStroke = nil
@@ -1253,7 +1275,15 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
     private var markerLastMove: TimeInterval = 0
     private var markerStraight = false
     private var markerLast: CGPoint?
-    private var markerLastTime: TimeInterval?'''),
+    private var markerLastTime: TimeInterval?
+    private var markerLastMovementClock: TimeInterval = 0
+
+    func snapMarkerIfHeld() -> Bool {
+        guard preset.inkType == .marker, !markerStraight, markerPoints.count >= 2,
+              ProcessInfo.processInfo.systemUptime - markerLastMovementClock >= 0.35 else { return false }
+        markerStraight = true
+        return true
+    }'''),
 ('''        guard raw.x.isFinite, raw.y.isFinite, timestamp.isFinite else { return }
         if let previousTime''',
  '''        guard raw.x.isFinite, raw.y.isFinite, timestamp.isFinite else { return }
@@ -1264,6 +1294,7 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
             markerLastTime = timestamp
             if distance > 0.1 {
                 markerLastMove = timestamp
+                markerLastMovementClock = ProcessInfo.processInfo.systemUptime
                 markerLast = raw
                 markerPoints.append(PKStrokePoint(location: raw, timeOffset: max(0, timestamp-began),
                     size: CGSize(width: diameter, height: diameter), opacity: 1, force: 1,
@@ -1288,6 +1319,8 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
 ('''        customPreview = stroke
         positionCustomPreview()''',
  '''        let wasMarker = customPreview?.ink.inkType == .marker
+        let isMarker = stroke?.ink.inkType == .marker
+        if wasMarker != isMarker { markerEpoch &+= 1 }
         customPreview = stroke
         if wasMarker || stroke?.ink.inkType == .marker {
             // Markers must be rendered together with all other markers. An
@@ -1383,6 +1416,15 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
     private var requestID = 0
     private var committedID = -1
     private var lastRequest: SharpFrameRequest?
+    private var markerEpoch = 0
+    private var renderedMarkerEpoch = -1
+    private var reusedFrames = 0
+    private var coalescedFrames = 0
+    private var staleCompletions = 0
+    private var acceptedFrames = 0
+    private var undersampledRequests = 0
+    private var renderSeconds: Double = 0
+    private var peakRenderSeconds: Double = 0
     private var previewPoints'''),
 ('''    func place(viewport: CGRect, bakedScale: CGFloat, outerScale: CGFloat, deviceScale: CGFloat,
                assets: URL, night: Bool) {''',
@@ -1400,6 +1442,7 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
         var night: Bool
         var even: Bool
         var revision: Int
+        var markerEpoch: Int
     }
 
     private func redrawLastViewport() {
@@ -1442,27 +1485,8 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
             positionCustomPreview()
         }''',
  '''        let marker = customPreview?.ink.inkType == .marker ? customPreview : nil
-        if marker == nil, let last = lastRequest, last.pageRect == pageRect,
-           last.density == screenDensity, last.revision == inkRevision,
-           last.night == night, last.even == even, renderedRevision != -1 { return }
-
-        requestID &+= 1
-        // Give the frame modest extra coverage, bounded by the actual page.
-        let padded = pageRect.insetBy(dx: -pageRect.width*0.12, dy: -pageRect.height*0.12)
-            .intersection(CGRect(origin: .zero, size: page.size))
-        guard !padded.isEmpty else { return }
-        let drawing = marker.map { PKDrawing(strokes: ink.strokes + [$0]) } ?? ink
-        let r = SharpFrameRequest(id: requestID, page: page, ink: drawing, viewport: viewport,
-            pageRect: pageRect, bakedScale: bakedScale, outerScale: outerScale,
-            deviceScale: deviceScale, density: screenDensity, assets: assets, night: night, even: even, revision: inkRevision)
-        lastRequest = r
-        var work = r
-        work.pageRect = padded
-        work.viewport = CGRect(x: padded.minX*bakedScale, y: padded.minY*bakedScale,
-                               width: padded.width*bakedScale, height: padded.height*bakedScale)
-        pendingFrame = work
-        // Keep previous pixels on the page at their own coordinate origin,
-        // including when the outer scroll view bakes a new scale.
+        // A retained bitmap is valid only if it covers the requested viewport
+        // at or above the actual current device-pixel density.
         if !lastRect.isNull, scale != bakedScale {
             scale = bakedScale
             CATransaction.withoutActions {
@@ -1472,6 +1496,41 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
                 positionCustomPreview()
             }
         }
+        if !lastRect.isNull, lastDensity < screenDensity { undersampledRequests += 1 }
+        if marker == nil, lastRect.contains(pageRect), lastDensity >= screenDensity,
+           renderedRevision == inkRevision, renderedMarkerEpoch == markerEpoch,
+           lastNight == night, lastEven == even {
+            reusedFrames += 1
+            // Record the current viewport for subsequent edits, not the old
+            // padded bitmap's origin.
+            lastRequest = SharpFrameRequest(id: requestID, page: page, ink: ink,
+                viewport: viewport, pageRect: pageRect, bakedScale: bakedScale,
+                outerScale: outerScale, deviceScale: deviceScale, density: screenDensity,
+                assets: assets, night: night, even: even, revision: inkRevision, markerEpoch: markerEpoch)
+            pendingFrame = nil
+            return
+        }
+        if marker == nil, let last = lastRequest, last.pageRect == pageRect,
+           last.density == screenDensity, last.revision == inkRevision,
+           last.markerEpoch == markerEpoch, last.bakedScale == bakedScale,
+           last.night == night, last.even == even, (activeRender || pendingFrame != nil) { return }
+
+        requestID &+= 1
+        // Give the frame modest extra coverage, bounded by the actual page.
+        let padded = pageRect.insetBy(dx: -pageRect.width*0.12, dy: -pageRect.height*0.12)
+            .intersection(CGRect(origin: .zero, size: page.size))
+        guard !padded.isEmpty else { return }
+        let drawing = marker.map { PKDrawing(strokes: ink.strokes + [$0]) } ?? ink
+        let r = SharpFrameRequest(id: requestID, page: page, ink: drawing, viewport: viewport,
+            pageRect: pageRect, bakedScale: bakedScale, outerScale: outerScale,
+            deviceScale: deviceScale, density: screenDensity, assets: assets, night: night, even: even, revision: inkRevision, markerEpoch: markerEpoch)
+        lastRequest = r
+        var work = r
+        work.pageRect = padded
+        work.viewport = CGRect(x: padded.minX*bakedScale, y: padded.minY*bakedScale,
+                               width: padded.width*bakedScale, height: padded.height*bakedScale)
+        if pendingFrame != nil { coalescedFrames += 1 }
+        pendingFrame = work
         // The initial frame is synchronous to avoid a blank page.
         if layer.contents == nil {
             pendingFrame = nil
@@ -1483,10 +1542,12 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
 
     private final class RenderedFrame: @unchecked Sendable {
         let image: CGImage
-        init(_ image: CGImage) { self.image = image }
+        let duration: Double
+        init(_ image: CGImage, duration: Double) { self.image = image; self.duration = duration }
     }
 
     private nonisolated static func render(_ r: SharpFrameRequest) -> RenderedFrame? {
+        let started = ProcessInfo.processInfo.systemUptime
         let format = UIGraphicsImageRendererFormat(scale: r.density, opaque: true)
         let renderer = UIGraphicsImageRenderer(size: r.pageRect.size, format: format)
         let image = renderer.image { context in
@@ -1500,7 +1561,7 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
             InkVectors.draw(r.ink, from: r.pageRect, in: ctx, size: r.pageRect.size, style: style)
             ctx.restoreGState()
         }
-        return image.cgImage.map(RenderedFrame.init)
+        return image.cgImage.map { RenderedFrame($0, duration: ProcessInfo.processInfo.systemUptime - started) }
     }
 
     private func startRender() {
@@ -1519,8 +1580,28 @@ edit("OwlLuna/Canvas/PageStackViews.swift", [
     private func accept(_ result: RenderedFrame, request r: SharpFrameRequest) {
         guard r.id > committedID, pageID == r.page.id else { return }
         // Never flash an obsolete ink revision back after an erase or undo.
-        guard r.revision == inkRevision else { return }
+        guard r.revision == inkRevision, r.markerEpoch == markerEpoch else {
+            staleCompletions += 1
+            return
+        }
+        // Never replace a sufficient current frame with a lower-quality or
+        // off-viewport completion produced for an earlier gesture position.
+        if let desired = lastRequest, lastRect.contains(desired.pageRect),
+           lastDensity >= desired.density, renderedRevision == inkRevision,
+           renderedMarkerEpoch == markerEpoch, lastNight == desired.night, lastEven == desired.even,
+           customPreview?.ink.inkType != .marker,
+           (!r.pageRect.contains(desired.pageRect) || r.density < desired.density) {
+            staleCompletions += 1
+            return
+        }
+        acceptedFrames += 1
+        renderSeconds += result.duration
+        peakRenderSeconds = max(peakRenderSeconds, result.duration)
+        if acceptedFrames % 60 == 0 {
+            NSLog("OwlLuna viewport: accepted=%d reused=%d coalesced=%d rejected=%d undersampledRequests=%d meanRenderMs=%.2f maxRenderMs=%.2f strokes=%d", acceptedFrames, reusedFrames, coalescedFrames, staleCompletions, undersampledRequests, renderSeconds * 1000 / Double(acceptedFrames), peakRenderSeconds * 1000, r.ink.strokes.count)
+        }
         committedID = r.id
+        renderedMarkerEpoch = r.markerEpoch
         lastRect = r.pageRect
         lastDensity = r.density
         lastNight = r.night
