@@ -40,12 +40,14 @@ The integration requires an opaque native rendering surface and compatible camer
 
 ## Targeted live diagnostic session
 
-Use a normal representative document on the M3 iPad. Capture one continuous trace including opening the page at fit-to-page scale, a brief stationary interval, repeated rapid pinch-in/out, panning, then a stroke edit and undo. Do not substitute the independent fixture. The V4 opt-in adapter logs the following additional CSV events:
+Use a normal representative document on the M3 iPad. Capture one continuous trace including opening the page at fit-to-page scale, a brief stationary interval, repeated rapid pinch-in/out, panning, then draw several strokes in two colors, erase part of a stroke, undo and redo, and immediately pinch after each committed edit. Check that live ink follows the pencil, committed ink remains visible and correctly colored, erased segments stay absent, and the native and independent views do not duplicate ink. Save and reopen the page to verify persistence. Do not substitute the independent fixture. The V4 opt-in adapter logs the following additional CSV events:
 
 - whole_page_reference: a=reference count, b=complete coverage, c/d=page width/height.
 - whole_page_verdict: a=pass, b=compared count, c=rejected count, d=textured count.
 - revision_components: a=bit mask (1 representation, 2 object snapshot, 4 page identity, 8 style, 16 container, 32 bounds), b=preview changed, c=zoom active, d=previously approved.
 - handoff_state: a=full-page verified, b=presenter exists, c=zoom active, d=pinch active. This is eligibility, not proof of actual presentation.
 - input_state: a=pencil, b=single touch, c=pinch, d=remaining edit cooldown seconds.
+- edit_transition: a=pencil active, b=single touch active, c=pinch active, d=possible edit ended. A single touch or key press does not necessarily modify the document.
+- edit_recovery_presented: a=milliseconds from most recent possible edit end to first independently presented frame of the current revision, b=drawable frame, c=revision serial, d=render duration. No recovery event means recovery is not established, not zero delay.
 
 Correlate these with existing drawable_presented, drawable_behind_native, drawable_hidden and drawable_fallback records. A preview-only reset is not proof that the omitted native operation-specific object is absent. The diagnostic code deliberately does not suppress that safety check. A successful compile or eligible handoff is not a pass for visual sharpness or frame cadence. The compiled diagnostic adapter is an object file for an authorized host build, not an installable IPA.
