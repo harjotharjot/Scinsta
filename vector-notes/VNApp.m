@@ -116,6 +116,107 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
 }
 @end
 
+@interface VNLibraryCell : UICollectionViewCell
+@property(nonatomic,strong) UIImageView *cover;
+@property(nonatomic,strong) UILabel *nameLabel;
+@property(nonatomic,strong) UILabel *detail;
+@property(nonatomic,strong) UIButton *menu;
+@property(nonatomic,copy) NSString *representedKey;
+@end
+@implementation VNLibraryCell
+- (instancetype)initWithFrame:(CGRect)frame {
+    if((self=[super initWithFrame:frame])){
+        self.contentView.backgroundColor=UIColor.clearColor;
+        _cover=[UIImageView new];_cover.backgroundColor=UIColor.whiteColor;_cover.contentMode=UIViewContentModeScaleAspectFit;
+        _cover.layer.cornerRadius=5;_cover.layer.borderWidth=.5;_cover.layer.borderColor=[UIColor colorWithWhite:.75 alpha:1].CGColor;
+        _cover.layer.shadowColor=UIColor.blackColor.CGColor;_cover.layer.shadowOpacity=.12;_cover.layer.shadowRadius=4;_cover.layer.shadowOffset=CGSizeMake(0,2);
+        _nameLabel=[UILabel new];_nameLabel.font=[UIFont systemFontOfSize:15 weight:UIFontWeightMedium];_nameLabel.numberOfLines=2;
+        _detail=[UILabel new];_detail.font=[UIFont systemFontOfSize:12];_detail.textColor=UIColor.secondaryLabelColor;
+        _menu=[UIButton buttonWithType:UIButtonTypeSystem];[_menu setImage:[UIImage systemImageNamed:@"ellipsis.circle"] forState:UIControlStateNormal];
+        for(UIView *v in @[_cover,_nameLabel,_detail,_menu])[self.contentView addSubview:v];
+    }return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
+    _cover.frame=CGRectMake(3,3,w-6,h-64);_nameLabel.frame=CGRectMake(3,h-56,w-34,35);_detail.frame=CGRectMake(3,h-20,w-6,17);_menu.frame=CGRectMake(w-30,h-56,30,35);
+}
+- (void)prepareForReuse { [super prepareForReuse];_cover.image=nil;_representedKey=nil; }
+@end
+@interface VNLibrary : UICollectionViewController <UICollectionViewDelegateFlowLayout,UISearchResultsUpdating>
+@property(nonatomic,copy) NSArray<NSDictionary *> *records;
+@property(nonatomic,copy) void (^selected)(NSURL *);
+@property(nonatomic,copy) void (^manage)(NSURL *);
+@property(nonatomic,copy) void (^create)(BOOL);
+@end
+@implementation VNLibrary {
+    NSArray<NSDictionary *> *_filtered;
+    NSCache *_covers;
+    dispatch_queue_t _thumbnailQueue;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];self.title=@"Documents";
+    self.collectionView.backgroundColor=[UIColor colorWithWhite:.95 alpha:1];
+    [self.collectionView registerClass:VNLibraryCell.class forCellWithReuseIdentifier:@"document"];
+    self.collectionView.alwaysBounceVertical=YES;_filtered=self.records;_covers=[NSCache new];_covers.countLimit=100;
+    _thumbnailQueue=dispatch_queue_create("com.scinsta.vectornotes.library-covers",DISPATCH_QUEUE_SERIAL);
+    self.navigationItem.leftBarButtonItem=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
+    UIBarButtonItem *add=[[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(newDocument)];
+    UIBarButtonItem *import=[[UIBarButtonItem alloc] initWithTitle:@"Import" style:UIBarButtonItemStylePlain target:self action:@selector(importDocument)];
+    self.navigationItem.rightBarButtonItems=@[add,import];
+    UISearchController *search=[[UISearchController alloc] initWithSearchResultsController:nil];search.obscuresBackgroundDuringPresentation=NO;search.searchResultsUpdater=self;search.searchBar.placeholder=@"Search documents";
+    self.navigationItem.searchController=search;self.navigationItem.hidesSearchBarWhenScrolling=NO;self.definesPresentationContext=YES;
+}
+- (void)close {[self dismissViewControllerAnimated:YES completion:nil];}
+- (void)newDocument {void (^block)(BOOL)=self.create;[self dismissViewControllerAnimated:YES completion:^{if(block)block(NO);}];}
+- (void)importDocument {void (^block)(BOOL)=self.create;[self dismissViewControllerAnimated:YES completion:^{if(block)block(YES);}];}
+- (void)updateSearchResultsForSearchController:(UISearchController *)search {
+    NSString *q=search.searchBar.text;
+    _filtered=q.length?[self.records filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *d,NSDictionary *bindings){(void)bindings;return [d[@"title"] localizedCaseInsensitiveContainsString:q];}]]:self.records;
+    [self.collectionView reloadData];
+}
+- (NSInteger)collectionView:(UICollectionView *)view numberOfItemsInSection:(NSInteger)section{(void)view;(void)section;return _filtered.count+1;}
+- (CGSize)collectionView:(UICollectionView *)view layout:(UICollectionViewLayout *)layout sizeForItemAtIndexPath:(NSIndexPath *)index{
+    (void)layout;(void)index;CGFloat available=MAX(160,view.bounds.size.width-48);NSUInteger cols=MAX(2,(NSUInteger)floor((available+24)/200));CGFloat width=(available-24*(cols-1))/cols;
+    return CGSizeMake(width,width*1.34+64);
+}
+- (UIEdgeInsets)collectionView:(UICollectionView *)view layout:(UICollectionViewLayout *)layout insetForSectionAtIndex:(NSInteger)section{(void)view;(void)layout;(void)section;return UIEdgeInsetsMake(24,24,24,24);}
+- (CGFloat)collectionView:(UICollectionView *)view layout:(UICollectionViewLayout *)layout minimumLineSpacingForSectionAtIndex:(NSInteger)section{(void)view;(void)layout;(void)section;return 24;}
+- (CGFloat)collectionView:(UICollectionView *)view layout:(UICollectionViewLayout *)layout minimumInteritemSpacingForSectionAtIndex:(NSInteger)section{(void)view;(void)layout;(void)section;return 24;}
+- (UICollectionViewCell *)collectionView:(UICollectionView *)view cellForItemAtIndexPath:(NSIndexPath *)index{
+    VNLibraryCell *cell=[view dequeueReusableCellWithReuseIdentifier:@"document" forIndexPath:index];
+    [cell.menu removeTarget:nil action:NULL forControlEvents:UIControlEventTouchUpInside];
+    cell.menu.hidden=index.item==0;cell.cover.tintColor=[UIColor colorWithRed:.22 green:.39 blue:.65 alpha:1];cell.cover.image=nil;
+    if(!index.item){cell.nameLabel.text=@"New";cell.detail.text=@"Create notebook";cell.cover.image=[UIImage systemImageNamed:@"plus.rectangle.on.rectangle"];cell.cover.contentMode=UIViewContentModeCenter;cell.representedKey=nil;return cell;}
+    NSDictionary *d=_filtered[index.item-1];NSURL *folder=d[@"url"];NSString *key=folder.lastPathComponent;
+    cell.representedKey=key;cell.nameLabel.text=d[@"title"];cell.detail.text=[NSString stringWithFormat:@"%@ pages",d[@"count"]?:@1];cell.cover.contentMode=UIViewContentModeScaleAspectFit;
+    cell.menu.tag=index.item;[cell.menu addTarget:self action:@selector(menu:) forControlEvents:UIControlEventTouchUpInside];
+    UIImage *cached=[_covers objectForKey:key];if(cached){cell.cover.image=cached;return cell;}
+    NSNumber *pdfIndex=d[@"coverPDF"];NSCache *cache=_covers;__weak VNLibraryCell *weakCell=cell;
+    dispatch_async(_thumbnailQueue,^{@autoreleasepool{
+        // Thumbnail-only bitmap. The editor never uses this image.
+        CGSize size=CGSizeMake(180,232);UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat defaultFormat];format.scale=1;
+        UIImage *image=[[[UIGraphicsImageRenderer alloc] initWithSize:size format:format] imageWithActions:^(UIGraphicsImageRendererContext *ctx){
+            [UIColor.whiteColor setFill];UIRectFill(CGRectMake(0,0,size.width,size.height));
+            CGPDFDocumentRef doc=pdfIndex.unsignedIntegerValue?CGPDFDocumentCreateWithURL((__bridge CFURLRef)[folder URLByAppendingPathComponent:@"source.pdf"]):NULL;
+            CGPDFPageRef page=doc?CGPDFDocumentGetPage(doc,pdfIndex.unsignedIntegerValue):NULL;
+            if(page){
+                CGContextRef c=ctx.CGContext;CGContextSaveGState(c);CGContextTranslateCTM(c,0,size.height);CGContextScaleCTM(c,1,-1);
+                CGContextConcatCTM(c,CGPDFPageGetDrawingTransform(page,kCGPDFCropBox,CGRectMake(0,0,size.width,size.height),0,YES));CGContextDrawPDFPage(c,page);CGContextRestoreGState(c);
+            }else{
+                [[UIColor colorWithWhite:.93 alpha:1] setStroke];for(CGFloat y=36;y<size.height;y+=17){UIBezierPath *line=[UIBezierPath bezierPath];[line moveToPoint:CGPointMake(14,y)];[line addLineToPoint:CGPointMake(size.width-14,y)];line.lineWidth=.5;[line stroke];}
+            }
+            if(doc)CGPDFDocumentRelease(doc);
+        }];
+        [cache setObject:image forKey:key];dispatch_async(dispatch_get_main_queue(),^{VNLibraryCell *c=weakCell;if([c.representedKey isEqual:key])c.cover.image=image;});
+    }});return cell;
+}
+- (void)menu:(UIButton *)button{if(button.tag<1||button.tag>_filtered.count)return;NSURL *folder=_filtered[button.tag-1][@"url"];void (^block)(NSURL *)=self.manage;[self dismissViewControllerAnimated:YES completion:^{if(block)block(folder);}];}
+- (void)collectionView:(UICollectionView *)view didSelectItemAtIndexPath:(NSIndexPath *)index{
+    [view deselectItemAtIndexPath:index animated:YES];if(!index.item){[self newDocument];return;}NSURL *folder=_filtered[index.item-1][@"url"];void (^block)(NSURL *)=self.selected;
+    [self dismissViewControllerAnimated:YES completion:^{if(block)block(folder);}];
+}
+@end
+
 @interface VNEditor : UIViewController <UIDocumentPickerDelegate,UIGestureRecognizerDelegate>
 @end
 @implementation VNEditor {
@@ -274,6 +375,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     NSString *last=[NSUserDefaults.standardUserDefaults stringForKey:@"lastNotebook"];
     if (last.length && [NSFileManager.defaultManager fileExistsAtPath:[[_root URLByAppendingPathComponent:last] URLByAppendingPathComponent:@"notes.json"].path]) [self openFolder:[_root URLByAppendingPathComponent:last]];
     else [self newNotebook:nil];
+    dispatch_async(dispatch_get_main_queue(),^{if(self.view.window&&!self.presentedViewController)[self library];});
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -428,6 +530,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
     [_slots removeAllObjects];[_pageRects removeAllObjects];
     CGFloat y=18;for(NSString *key in _pageOrder){CGRect b=[self boundsForKey:key];b.origin=CGPointMake(0,y);[_pageRects addObject:[NSValue valueWithCGRect:b]];y+=b.size.height+18;}
     _documentCamera=CGRectZero;
+    [_canvas installPage:nil revision:++_revision];
 }
 - (VNPageSlot *)makeSlot:(NSUInteger)index canvas:(NFVectorCameraView *)canvas {
     if(index>=_pageOrder.count)return nil;
@@ -455,7 +558,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
         for(NSDictionary *stroke in ink){NSString *ck=[NSString stringWithFormat:@"%@/%@/%@",folder.lastPathComponent,key,stroke[@"id"]];NSArray *p=[cache objectForKey:ck];if(!p){p=VNStrokePaints(stroke,bounds);if(p)[cache setObject:p forKey:ck];}if(!p){ok=NO;break;}[paints addObjectsFromArray:p];}
         NFIndependentPage *scene=ok?[base pageByReplacingInk:paints error:nil]:nil;
         dispatch_async(dispatch_get_main_queue(),^{VNEditor *e=weak;if(!e||generation!=e->_documentGeneration||e->_slots[key]!=slot)return;
-            slot.preparing=NO;if(!scene)return;slot.base=base;slot.scene=scene;[slot.canvas installPage:scene revision:++e->_revision];
+            slot.preparing=NO;if(!scene)return;slot.base=base;slot.scene=scene;slot.canvas.hidden=NO;[slot.canvas installPage:scene revision:++e->_revision];
             [e layoutDocument];
         });
     }});
@@ -470,7 +573,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
         if(!slot){slot=[self makeSlot:i canvas:i+1==_pageNumber?_canvas:nil];if(i+1!=_pageNumber)[self prepareSlot:slot];}
         CGRect rect=CGRectMake((page.origin.x-camera.origin.x)*sx,(page.origin.y-camera.origin.y)*sy,page.size.width*sx,page.size.height*sy);
         CGRect clipped=CGRectIntersection(rect,_documentView.bounds);BOOL shown=!CGRectIsNull(clipped)&&!CGRectIsEmpty(clipped);
-        slot.clip.hidden=!shown;slot.canvas.paused=!shown;
+        slot.clip.hidden=!shown;slot.canvas.paused=!shown;slot.canvas.hidden=!slot.scene;
         if(shown){
             [CATransaction begin];[CATransaction setDisableActions:YES];slot.clip.frame=clipped;
             // The drawable remains viewport-sized even when the page clips.
@@ -570,7 +673,7 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
                         NSUInteger rev=++e->_revision;
                         [e->_canvas installPage:scene revision:rev];
                         e->_scenePageKey=key;e->_installedBuild=generation;
-                        VNPageSlot *slot=e->_slots[key];slot.base=base;slot.scene=scene;
+                        VNPageSlot *slot=e->_slots[key];slot.base=base;slot.scene=scene;slot.canvas.hidden=NO;
                         for(CALayer *l in e->_pendingWet)l.name=[NSString stringWithFormat:@"%lu",(unsigned long)rev];
                         e->_previewRevision=rev;
                         if(external&&outBase==e->_outputBase&&e->_outputCanvas){
@@ -905,15 +1008,21 @@ static NSArray<NFVectorPaint *> *VNStrokePaints(NSDictionary *stroke, CGRect bou
         NSData *raw=[NSData dataWithContentsOfURL:[folder URLByAppendingPathComponent:@"notes.json"]];
         NSDictionary *d=raw?[NSJSONSerialization JSONObjectWithData:raw options:0 error:nil]:nil;
         if(![d isKindOfClass:NSDictionary.class])continue;
-        [records addObject:@{@"url":folder,@"title":[d[@"title"] isKindOfClass:NSString.class]?d[@"title"]:@"Notebook"}];
+        NSArray *order=[d[@"order"] isKindOfClass:NSArray.class]?d[@"order"]:nil;NSString *first=order.firstObject;
+        NSNumber *cover=first&&[d[@"pdfPages"] isKindOfClass:NSDictionary.class]?d[@"pdfPages"][first]:nil;
+        if(!order&&[NSFileManager.defaultManager fileExistsAtPath:[folder URLByAppendingPathComponent:@"source.pdf"].path])cover=@1;
+        [records addObject:@{@"url":folder,@"title":[d[@"title"] isKindOfClass:NSString.class]?d[@"title"]:@"Notebook",@"count":d[@"count"]?:@1,@"coverPDF":cover?:@0}];
     }
     [records sortUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){return [a[@"title"] localizedStandardCompare:b[@"title"]];}];
-    VNList *list=[VNList new];list.title=@"Notebooks";NSMutableArray *names=[NSMutableArray arrayWithObjects:@"＋ New notebook",@"＋ Import PDF",nil];
-    for(NSDictionary *d in records)[names addObject:[NSString stringWithFormat:@"%@%@",[d[@"url"] isEqual:_folder]?@"✓  ":@"",d[@"title"]]];
-    list.names=names;__weak VNEditor *weak=self;
-    list.selected=^(NSUInteger i){if(!i)[weak newNotebook:nil];else if(i==1)[weak importPDF];else [weak openFolder:records[i-2][@"url"]];};
-    list.manage=^(NSUInteger i){if(!i)[weak newNotebook:nil];else if(i==1)[weak importPDF];else [weak notebookActions:records[i-2][@"url"]];};
-    [self showList:list];
+    UICollectionViewFlowLayout *layout=[UICollectionViewFlowLayout new];
+    VNLibrary *library=[[VNLibrary alloc] initWithCollectionViewLayout:layout];library.records=records;
+    __weak VNEditor *weak=self;
+    library.selected=^(NSURL *folder){[weak openFolder:folder];};
+    library.manage=^(NSURL *folder){[weak notebookActions:folder];};
+    library.create=^(BOOL imported){if(imported)[weak importPDF];else [weak newNotebook:nil];};
+    UINavigationController *nav=[[UINavigationController alloc] initWithRootViewController:library];nav.modalPresentationStyle=UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
+
 }
 @end
 @interface VNApp : UIResponder <UIApplicationDelegate>
