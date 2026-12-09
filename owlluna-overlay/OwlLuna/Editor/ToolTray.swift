@@ -12,6 +12,7 @@ struct ToolTray: View {
     var vertical = false
     /// Along the band across the top of an opened iPhone Duo held upright it is the same, in a row.
     var inBand = false
+    var atTop = false
     let use: (ToolExtra) -> Void
     @State private var toolbox = Toolbox.shared
     @State private var hidden: Edge.Set = []
@@ -122,11 +123,12 @@ struct ToolTray: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Tools"))
         .accessibilityIdentifier("editor.tools.tray")
-        .overlay(alignment: .top) {
+        .overlay(alignment: atTop ? .bottom : .top) {
             Group {
                 if toolbox.shape != nil { ShapeStrip(session: session, toolbox: toolbox, button: Self.shapeButton(room: room)).transition(.opacity) }
             }
             .alignmentGuide(.top) { $0[.bottom] + Space.x2 }
+            .alignmentGuide(.bottom) { $0[.top] - Space.x2 }
         }
         .animation(Motion.adaptive(Motion.standard, reduceMotion: reduceMotion), value: toolbox.shape == nil)
     }

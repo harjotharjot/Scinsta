@@ -22,7 +22,7 @@ edit("OwlLuna/Editor/EditorView.swift", [
 ('                pageStack\n                if side == .trailing',
 '''                VStack(spacing: 0) {
                     if session.showsToolTray, !isCovered, !inStrip {
-                        ToolTray(session: session, room: paneWidth, use: use)
+                        ToolTray(session: session, room: paneWidth, atTop: true, use: use)
                             .padding(.vertical, 2)
                             .background(Color.surface)
                     }
