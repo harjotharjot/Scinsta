@@ -49,6 +49,7 @@ jobs:
           xcodebuild -version
           xcodebuild -project OwlLuna.xcodeproj -scheme OwlLuna -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/owlluna-build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_ENTITLEMENTS="" build
       - name: Package for SideStore
+        if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[dev-only]') }}
         run: |
           set -euo pipefail
           mkdir -p Payload out
@@ -67,6 +68,7 @@ jobs:
           git -C customization rev-parse HEAD > out/customization-commit.txt
           git -C upstream rev-parse HEAD > out/upstream-commit.txt
       - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[dev-only]') }}
         with:
           name: Seesu-Notes-Live-iPad-IPA
           path: out/
