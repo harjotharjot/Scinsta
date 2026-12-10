@@ -7,8 +7,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: owlluna-live-${{ github.sha }}
-  cancel-in-progress: false
+  # Stable supersession group, initially matching the running e110b7d build.
+  group: owlluna-live-e110b7dd050cc58d20349271da75e2081307d768
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: xcode-27
