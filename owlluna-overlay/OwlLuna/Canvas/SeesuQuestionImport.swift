@@ -194,6 +194,8 @@ private final class AppearancePDF {
     private func formRef(_ value:CGPDFStreamRef,depth:Int) throws -> Int {
         if let id = refs[value] { return id }
         guard depth < 80, let dict = CGPDFStreamGetDictionary(value) else { throw Failed.invalid }
+        var external: CGPDFObjectRef?
+        guard !CGPDFDictionaryGetObject(dict,"F",&external) else { throw Failed.invalid }
         let id = try reserve(value)
         var format = CGPDFDataFormat.raw
         guard let raw = CGPDFStreamCopyData(value,&format) else { throw Failed.invalid }
@@ -234,7 +236,8 @@ private final class AppearancePDF {
             var v:CGPDFStringRef?
             guard CGPDFObjectGetValue(value,.string,&v), let v else { throw Failed.invalid }
             let count = CGPDFStringGetLength(v)
-            guard count <= limit, count > 0 else { return "<>" }
+            guard count <= limit else { throw Failed.invalid }
+            if count == 0 { return "<>" }
             guard let ptr = CGPDFStringGetBytePtr(v) else { throw Failed.invalid }
             return "<"+UnsafeBufferPointer(start:ptr,count:count).map { String(format:"%02X",Int($0)) }.joined()+">"
         case .array:
