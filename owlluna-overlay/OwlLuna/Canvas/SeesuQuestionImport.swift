@@ -136,7 +136,7 @@ private final class AppearancePDF {
         var values: [(String,CGPDFObjectRef)] = []
     }
     private var objects: [Data?] = Array(repeating:nil,count:4)
-    private var refs: [OpaquePointer:Int] = [:]
+    private var refs: [Data:Int] = [:]
     private var total = 0
     private let limit = 96 * 1024 * 1024
 
@@ -156,7 +156,15 @@ private final class AppearancePDF {
         }.joined()
     }
 
-    private func reserve(_ pointer:OpaquePointer) throws -> Int {
+    // Core Graphics PDF handles are SDK-specific opaque reference types. Preserve their
+    // identity without requiring conversion to OpaquePointer or retaining CF objects.
+    private func identity<T>(_ value:T,kind:UInt8) -> Data {
+        var key = Data([kind])
+        withUnsafeBytes(of:value) { key.append(contentsOf:$0) }
+        return key
+    }
+
+    private func reserve(_ pointer:Data) throws -> Int {
         guard objects.count < 20000 else { throw Failed.invalid }
         objects.append(nil)
         let id = objects.count
@@ -192,11 +200,12 @@ private final class AppearancePDF {
     }
 
     private func formRef(_ value:CGPDFStreamRef,depth:Int) throws -> Int {
-        if let id = refs[value] { return id }
+        let key = identity(value,kind:0)
+        if let id = refs[key] { return id }
         guard depth < 80, let dict = CGPDFStreamGetDictionary(value) else { throw Failed.invalid }
         var external: CGPDFObjectRef?
         guard !CGPDFDictionaryGetObject(dict,"F",&external) else { throw Failed.invalid }
-        let id = try reserve(value)
+        let id = try reserve(key)
         var format = CGPDFDataFormat.raw
         guard let raw = CGPDFStreamCopyData(value,&format) else { throw Failed.invalid }
         let data = raw as Data
@@ -243,8 +252,9 @@ private final class AppearancePDF {
         case .array:
             var a:CGPDFArrayRef?
             guard CGPDFObjectGetValue(value,.array,&a), let a else { throw Failed.invalid }
-            if let id = refs[a] { return "\(id) 0 R" }
-            let id = try reserve(a)
+            let key = identity(a,kind:1)
+            if let id = refs[key] { return "\(id) 0 R" }
+            let id = try reserve(key)
             guard CGPDFArrayGetCount(a) <= 100000 else { throw Failed.invalid }
             var parts:[String] = []
             for i in 0..<CGPDFArrayGetCount(a) {
@@ -257,8 +267,9 @@ private final class AppearancePDF {
         case .dictionary:
             var d:CGPDFDictionaryRef?
             guard CGPDFObjectGetValue(value,.dictionary,&d), let d else { throw Failed.invalid }
-            if let id = refs[d] { return "\(id) 0 R" }
-            let id = try reserve(d)
+            let key = identity(d,kind:2)
+            if let id = refs[key] { return "\(id) 0 R" }
+            let id = try reserve(key)
             try set(id,Self.ascii("<< "+(try dictionary(d,depth:depth+1))+" >>"))
             return "\(id) 0 R"
         case .stream:
