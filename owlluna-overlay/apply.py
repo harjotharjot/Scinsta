@@ -361,7 +361,7 @@ edit("OwlLuna/Canvas/PageStack.swift", [
             canvas.bounces = false'''),
 ('''        let minX = -inset.left, minY = -inset.top
         let maxX = max(minX, scrollView.contentSize.width + inset.right - scrollView.bounds.width)''',
- '''        let minY = -inset.top
+ '''        let minY = pageTopLimit()
         let (minX, maxX) = pageHorizontalLimits()'''),
 ('''    private func clamped(_ offset: CGPoint) -> CGPoint {''',
  '''    // Margins belong to the desk, not the panning bounds of the current sheet.
@@ -382,13 +382,26 @@ edit("OwlLuna/Canvas/PageStack.swift", [
         return (minimum, max(minimum, min(right, upper)))
     }
 
+    // Continuous scrolling is bounded by the first page, not each page.
+    private func pageTopLimit() -> CGFloat {
+        let inset = scrollView.contentInset
+        let lower = -inset.top
+        let upper = max(lower, scrollView.contentSize.height + inset.bottom - scrollView.bounds.height)
+        let index = layout.single == nil ? 0 : currentPage
+        guard !isSolo, !isPresenting, !pages.isEmpty,
+              layout.frames.indices.contains(index), effectiveScale > 0 else { return lower }
+        let top = layout.frames[index].minY * effectiveScale - readableArea.minY
+        return min(max(top, lower), upper)
+    }
+
     private func settleHorizontalPageOffset() {
         guard !isPinching, !scrollView.isZooming, !isBaking else { return }
         let (left, right) = pageHorizontalLimits()
         let offset = scrollView.contentOffset
         let x = min(max(offset.x, left), right)
-        if abs(x - offset.x) > 0.5 {
-            scrollView.setContentOffset(CGPoint(x: x, y: offset.y), animated: !UIAccessibility.isReduceMotionEnabled)
+        let y = max(offset.y, pageTopLimit())
+        if abs(x - offset.x) > 0.5 || abs(y - offset.y) > 0.5 {
+            scrollView.setContentOffset(CGPoint(x: x, y: y), animated: !UIAccessibility.isReduceMotionEnabled)
         }
     }
 
@@ -399,6 +412,7 @@ edit("OwlLuna/Canvas/PageStack.swift", [
         if !isPinching, !scrollView.isZooming, !isSolo, !isPresenting {
             let (left, right) = pageHorizontalLimits()
             targetContentOffset.pointee.x = min(max(targetContentOffset.pointee.x, left), right)
+            targetContentOffset.pointee.y = max(targetContentOffset.pointee.y, pageTopLimit())
         }
     }'''),
 ('''        if let delta = swipedTurn() { turnPage(by: delta) }
@@ -1197,7 +1211,12 @@ final class FountainStrokeBuilder {
         let sensitivity = unit(preset.pressureSensitivity ?? 0.5)
         let sharpness = unit(preset.tipSharpness ?? 0.5)
         let flatness = unit(preset.tipFlatness ?? 0.3)
-        let width = max(CGFloat(preset.width), 0.25)
+        let nominalWidth = max(CGFloat(preset.width), 0.25)
+        // Calibrate only new fountain strokes: 1.5 -> 0.75, blending back
+        // to the original width at 3.0 without changing thicker presets.
+        let width = preset.inkType == .fountainPen
+            ? max(0.25, nominalWidth - 0.75 * min(1, max(0, (3 - nominalWidth) / 1.5)))
+            : nominalWidth
         let angle = distance > 0.001 ? atan2(raw.y - last.y, raw.x - last.x) : .pi / 4
         let cross = abs(sin(angle - .pi / 4))
         let nibFactor = 1 - flatness * 0.75 * (1 - cross)
