@@ -161,11 +161,43 @@ edit("OwlLuna/Canvas/PageStack.swift", [
 ('        case .zoomWindow:\n            if writing { session.setZoomWindow(!session.isZoomWindowOpen) }','        case .zoomWindow:\n            if writing { session.setZoomWindow(!session.isZoomWindowOpen) }\n        case .fitPage:\n            if writing { smoothFitPage() }'),
 ('    func fit(_ fit: PageFit) {',
 '''    private var lastDoubleTapFit: (page: UUID, height: Bool, scale: CGFloat)?
+    private var lastExpandedWidthFit: (page: UUID, crop: CGRect, original: Bool, scale: CGFloat)?
     private func smoothFitPage() {
         catchUpWithWidth()
         guard !pages.isEmpty, layout.frames.indices.contains(currentPage), fitScale > 0 else { return }
         if isSolo { fit(.page); return }
         let index = currentPage, frame = layout.frames[index], area = readableArea
+        let page = pages[index]
+        // The crop window is expressed in the immutable source paper coordinates.
+        // Convert the original paper's center into the expanded page's local space.
+        if let original = page.originalPaperSize, let crop = page.paperCrop,
+           original.width > 0, page.size.width > original.width + 0.01,
+           frame.width > 0, area.width > 0, effectiveScale > 0 {
+            let units = frame.width / page.size.width
+            let originalWidth = original.width * units
+            let originalCenter = frame.minX + (original.width / 2 - crop.minX) * units
+            let actual = effectiveScale / fitScale
+            let wasOriginal = lastExpandedWidthFit.map {
+                $0.page == page.id && $0.crop == crop && $0.original &&
+                abs($0.scale - actual) <= max(0.002, actual * 0.015)
+            } ?? false
+            let toOriginal = !wasOriginal
+            let target = min(area.width / ((toOriginal ? originalWidth : frame.width) * fitScale), maximumZoom)
+            let centerX = toOriginal ? originalCenter : frame.midX
+            let centerY = (scrollView.contentOffset.y + area.midY) / effectiveScale
+            minimumZoom = min(minimumZoom, target)
+            pendingPage = nil
+            bake(zoom: target)
+            scrollView.contentOffset = clamped(CGPoint(x: centerX * bakedScale - area.midX,
+                                                        y: centerY * bakedScale - area.midY))
+            if currentPage != index { pendingPage = index }
+            updateWindow(force: true)
+            session.pageDidChange(index)
+            lastExpandedWidthFit = (page.id, crop, toOriginal, zoom)
+            lastDoubleTapFit = nil
+            return
+        }
+        lastExpandedWidthFit = nil
         let width = min(fitZoom(.width, page: index), maximumZoom)
         let height = min(area.height / ((frame.height + PageStackLayout.margin * 2) * fitScale), maximumZoom)
         let actual = effectiveScale / fitScale
